@@ -279,9 +279,17 @@ pub fn execute_eval(opts: &EvalOptions) -> Result<EvalReport, String> {
         Duration::from_secs(90),
     )?;
     let mut client = NreplClient::connect(session.port, Duration::from_millis(opts.timeout_ms))?;
+    let code_lit = serde_json::to_string(&opts.code)
+        .map_err(|e| format!("failed to encode Clojure code string: {e}"))?;
     let wrapped = format!(
-        "(let [v__ (do\n{}\n)] (binding [*print-length* {} *print-level* {}] (pr-str v__)))",
-        opts.code, opts.max_length, opts.max_depth
+        "(let [rdr (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. {code_lit})) \
+               eof (Object.)] \
+           (loop [last-v nil] \
+             (let [form (clojure.core/read {{:eof eof}} rdr)] \
+               (if (identical? form eof) \
+                 (binding [*print-length* {} *print-level* {}] (pr-str last-v)) \
+                 (recur (clojure.core/eval form))))))",
+        opts.max_length, opts.max_depth
     );
     let mut resp = client.eval(&wrapped, opts.ns.as_deref(), opts.max_bytes)?;
     resp.values = resp
@@ -421,6 +429,7 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
         session.port,
         &removed_ns,
         &unmap_pairs,
+        &changed_ns,
         &plan.reload_order,
         &plan.affected_tests,
         opts.timeout_ms,
@@ -429,9 +438,11 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
         opts.max_bytes,
     )?;
 
-    // Update AST snapshots in managed session state
+    // Update AST snapshots in managed session state only when reload succeeded
     if let Some(st) = state_opt.as_mut() {
-        update_snapshots(st, &graph);
+        if reload_err.is_none() {
+            update_snapshots(st, &graph);
+        }
         touch_activity(&st.touch_path);
         let _ = save_state(&state_path, st);
     }
@@ -493,10 +504,12 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
     } else {
         Vec::new()
     };
+    let explicit_set: BTreeSet<String> = opts.namespaces.iter().cloned().collect();
     let (reload_ms, test_ms, test_results, reload_err) = run_reload_and_tests_via_nrepl(
         session.port,
         &[],
         &[],
+        &explicit_set,
         &reload_list,
         &opts.namespaces,
         opts.timeout_ms,
@@ -560,6 +573,7 @@ fn run_reload_and_tests_via_nrepl(
     port: u16,
     removed_ns: &[String],
     unmap_pairs: &[(String, String)],
+    changed_ns: &BTreeSet<String>,
     reload_order: &[String],
     test_namespaces: &[String],
     timeout_ms: u64,
@@ -568,6 +582,7 @@ fn run_reload_and_tests_via_nrepl(
     max_bytes: usize,
 ) -> Result<(u64, u64, Vec<TestNsResult>, Option<String>), String> {
     let mut client = NreplClient::connect(port, Duration::from_millis(timeout_ms))?;
+    let test_ns_set: BTreeSet<&str> = test_namespaces.iter().map(String::as_str).collect();
 
     // 1. Reload phase
     let t_reload = Instant::now();
@@ -582,7 +597,16 @@ fn run_reload_and_tests_via_nrepl(
             ));
         }
         for ns in reload_order {
-            expr.push_str(&format!("  (require '{ns} :reload)\n"));
+            if changed_ns.contains(ns) || test_ns_set.contains(ns.as_str()) {
+                expr.push_str(&format!("  (require '{ns} :reload)\n"));
+            } else {
+                // Reload intermediate/optional reverse dependents only if already loaded in the JVM;
+                // unloaded optional namespaces (e.g. CLJS-only helpers or Babashka scripts under src/test)
+                // hold no stale vars and may reference libraries absent from the JVM test classpath.
+                expr.push_str(&format!(
+                    "  (when (find-ns '{ns}) (require '{ns} :reload))\n"
+                ));
+            }
         }
         expr.push_str("  :ok)");
         let resp = client.eval(&expr, None, max_bytes)?;

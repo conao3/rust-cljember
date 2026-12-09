@@ -227,6 +227,24 @@ fn unwrap_meta<'a>(mut node: Node<'a>) -> Node<'a> {
 fn symbol_text<'a>(node: Node<'a>, src: &'a str) -> Option<&'a str> {
     let n = unwrap_meta(node);
     if n.kind() == "sym_lit" {
+        let mut cursor = n.walk();
+        let mut start = None;
+        let mut end = None;
+        for child in n.named_children(&mut cursor) {
+            if matches!(
+                child.kind(),
+                "meta_lit" | "old_meta_lit" | "comment" | "dis_expr"
+            ) {
+                continue;
+            }
+            if start.is_none() {
+                start = Some(child.start_byte());
+            }
+            end = Some(child.end_byte());
+        }
+        if let (Some(s), Some(e)) = (start, end) {
+            return Some(&src[s..e]);
+        }
         return Some(node_text(n, src));
     }
     if n.kind() == "quoting_lit"

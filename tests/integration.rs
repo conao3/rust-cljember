@@ -113,6 +113,26 @@ fn ns_graph_prunes_cljs_reader_conditionals_and_parses_prefix_lists() {
         .unwrap();
     let diff3 = diff_defs(&info.defs, &info3.defs);
     assert_eq!(diff3.unmap_syms, vec!["linter-config".to_string()]);
+
+    // Metadata on ns symbol (`^:no-doc`, `^{:deprecated true}`) must be stripped from ns_name
+    let meta_src = r#"
+(ns ^:no-doc malli.dev.cljs-kondo-preload
+  (:require [malli.core :as m]))
+(defn ^:private helper [] :ok)
+"#;
+    let meta_info =
+        parse_clojure_file(Path::new("src/malli/dev/cljs_kondo_preload.cljc"), meta_src)
+            .unwrap()
+            .unwrap();
+    assert_eq!(meta_info.ns_name, "malli.dev.cljs-kondo-preload");
+    assert!(meta_info.defs.contains_key("helper"));
+
+    let meta_map_src = "(ns ^{:deprecated true} malli.instrument.cljs (:require [malli.core]))";
+    let meta_map_info =
+        parse_clojure_file(Path::new("src/malli/instrument/cljs.clj"), meta_map_src)
+            .unwrap()
+            .unwrap();
+    assert_eq!(meta_map_info.ns_name, "malli.instrument.cljs");
 }
 
 #[test]
@@ -221,6 +241,13 @@ fn end_to_end_live_clojure_warm_nrepl_and_selective_tests() {
         "(ns demo.mid (:require [demo.core :as c]))\n(defn double-inc [x] (* 2 (c/inc-val x)))\n",
     )
     .unwrap();
+    // Unloaded optional namespace (with metadata and missing optional dep like cljs.analyzer)
+    // must NOT crash reload when demo.core changes.
+    fs::write(
+        root.join("src/demo/cljs_helper.cljc"),
+        "(ns ^:no-doc demo.cljs-helper (:require [demo.core :as c] [nonexistent.cljs.analyzer]))\n",
+    )
+    .unwrap();
     fs::write(
         root.join("test/demo/mid_test.clj"),
         "(ns demo.mid-test (:require [clojure.test :refer [deftest is]] [demo.mid :as m]))\n(deftest double-inc-test (is (= 6 (m/double-inc 2))) (is (not (.contains (pr-str (range 50)) \"...\"))))\n",
@@ -306,7 +333,7 @@ fn end_to_end_live_clojure_warm_nrepl_and_selective_tests() {
     assert_eq!(j1["Session"]["ColdStarted"], true);
     assert_eq!(
         j1["ReloadedNamespaces"],
-        serde_json::json!(["demo.core", "demo.mid", "demo.mid-test"])
+        serde_json::json!(["demo.core", "demo.cljs-helper", "demo.mid", "demo.mid-test"])
     );
     assert_eq!(
         j1["AffectedTestNamespaces"],
@@ -339,7 +366,7 @@ fn end_to_end_live_clojure_warm_nrepl_and_selective_tests() {
     assert_eq!(j2["Status"], "TEST_FAILED");
     assert_eq!(j2["Session"]["ColdStarted"], false);
 
-    // 3rd call: warm eval-code returns 42
+    // 3rd call: warm eval-code supports sequential top-level forms (require alias then call!)
     let out3 = Command::new(bin)
         .env("XDG_RUNTIME_DIR", runtime.path())
         .args([
@@ -348,7 +375,7 @@ fn end_to_end_live_clojure_warm_nrepl_and_selective_tests() {
             "--project-dir",
             root.to_str().unwrap(),
             "--code",
-            "(+ 20 22)",
+            "(require '[demo.core :as dc] :reload) (dc/inc-val 41)",
             "--output",
             "json",
         ])
@@ -357,7 +384,7 @@ fn end_to_end_live_clojure_warm_nrepl_and_selective_tests() {
     assert!(out3.status.success());
     let j3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
     assert_eq!(j3["Status"], "OK");
-    assert_eq!(j3["Values"], serde_json::json!(["42"]));
+    assert_eq!(j3["Values"], serde_json::json!(["140"]));
     assert_eq!(j3["Session"]["ColdStarted"], false);
 
     // Stop managed daemon cleanly
