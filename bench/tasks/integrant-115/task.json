@@ -1,0 +1,31 @@
+{
+  "id": "integrant-115",
+  "repo": "weavejester/integrant",
+  "scale": "small",
+  "category": "feature",
+  "date": "2025-10-02",
+  "base_commit": "18c35ba2d2",
+  "gold_commit": "0142933635",
+  "test_cmd": [
+    "clojure",
+    "-M:test",
+    "-e",
+    "(require 'clojure.test 'integrant.core-test) (let [{:keys [fail error]} (clojure.test/run-tests 'integrant.core-test)] (System/exit (if (zero? (+ fail error)) 0 1)))"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:test",
+    "-e",
+    "(require 'clojure.test 'integrant.core-test) (let [{:keys [fail error]} (clojure.test/run-tests 'integrant.core-test)] (System/exit (if (zero? (+ fail error)) 0 1)))"
+  ],
+  "target_test_ns": [
+    "integrant.core-test"
+  ],
+  "test_paths": [
+    "test/integrant/core_test.cljc"
+  ],
+  "src_paths": [
+    "src/integrant/core.cljc"
+  ],
+  "prompt": "Support composite keys (vectors of keywords such as `[::init-example ::undefined-composite]`) in the JVM default `integrant.core/init-key` multimethod.\n\nRequirements:\n1. When `(defmethod init-key :default [k v] ...)` receives a vector composite key `k`, look up a matching var via `find-var` across its qualified keyword elements (using the first one that resolves) and invoke it with `v`.\n2. Preserve existing single qualified keyword behavior and throw the same `ex-info` with `{:reason ::missing-init-key :key k :value v}` when no var is found.\n3. `(ig/init {[::init-example ::undefined-composite] \"foo\"})` must evaluate to `{[::init-example ::undefined-composite] \"initfoo\"}`, and all existing tests in `integrant.core-test` must pass."
+}

@@ -1,0 +1,34 @@
+{
+  "id": "malli-1328",
+  "repo": "metosin/malli",
+  "scale": "large",
+  "category": "multi-ns-bugfix",
+  "date": "2026-11-16",
+  "base_commit": "53f2d36b80",
+  "gold_commit": "77db2206a0",
+  "test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner",
+    "--focus",
+    "malli.core-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner"
+  ],
+  "target_test_ns": [
+    "malli.core-test"
+  ],
+  "test_paths": [
+    "test/malli/core_test.cljc"
+  ],
+  "src_paths": [
+    "src/malli/core.cljc",
+    "src/malli/dev/pretty.cljc"
+  ],
+  "prompt": "Improve error reporting when a `:multi` schema's `:dispatch` property requires `sci` evaluation (e.g., string, symbol, or list like `{:dispatch \"type\"}` or `{:dispatch 'type}`) but `sci` is unavailable or disabled via `::m/disable-sci`.\n\nRequirements:\n1. In `src/malli/core.cljc`, catch `:malli.core/sci-not-available` when evaluating `:dispatch` in `-multi-schema` and fail via `(-fail! ::invalid-dispatch-property {:dispatch (:dispatch properties), :reason ::sci-not-available})`.\n2. Function values for `:dispatch` (e.g. `#(get % \"type\")`) must continue to work with `{::m/disable-sci true}`.\n3. In `src/malli/dev/pretty.cljc`, add a `v/-format` method for `::m/invalid-dispatch-property` formatting a helpful Schema Creation Error explaining that strings/symbols/lists require sci and suggesting a keyword or function.\n4. All existing tests in `malli.core-test` and the full test suite must pass."
+}

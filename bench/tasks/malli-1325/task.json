@@ -1,0 +1,33 @@
+{
+  "id": "malli-1325",
+  "repo": "metosin/malli",
+  "scale": "large",
+  "category": "multi-ns-bugfix",
+  "date": "2026-11-02",
+  "base_commit": "91d3c1bb81",
+  "gold_commit": "cbd057b321",
+  "test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner",
+    "--focus",
+    "malli.transform-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner"
+  ],
+  "target_test_ns": [
+    "malli.transform-test"
+  ],
+  "test_paths": [
+    "test/malli/transform_test.cljc"
+  ],
+  "src_paths": [
+    "src/malli/transform.cljc"
+  ],
+  "prompt": "Fix `malli.transform/-interceptor` when compiling a collection of interceptors whose compiled interceptors all return `nil` (empty sequence after `keep`).\n\nRequirements:\n1. `(m/decode :int 42 (mt/transformer {:decoders {:int [{:compile (constantly nil)}]}}))` currently throws an arity exception in `reduce` because the reducing function has no 0-arity; it should return `nil` for the empty compiled chain so decoding returns `42`.\n2. All existing tests in `malli.transform-test` and the full test suite must pass."
+}

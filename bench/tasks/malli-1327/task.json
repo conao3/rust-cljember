@@ -1,0 +1,33 @@
+{
+  "id": "malli-1327",
+  "repo": "metosin/malli",
+  "scale": "large",
+  "category": "feature",
+  "date": "2026-11-16",
+  "base_commit": "cbd057b321",
+  "gold_commit": "53f2d36b80",
+  "test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner",
+    "--focus",
+    "malli.experimental.time-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner"
+  ],
+  "target_test_ns": [
+    "malli.experimental.time-test"
+  ],
+  "test_paths": [
+    "test/malli/experimental/time_test.cljc"
+  ],
+  "src_paths": [
+    "src/malli/experimental/time.cljc"
+  ],
+  "prompt": "Add humanized error messages (via `malli.error/humanize`) for all `malli.experimental.time` schemas, including `:min`/`:max` range constraints and negation (`:not`).\n\nRequirements:\n1. Invalid type messages (`:en`): `:time/duration` -> `\"should be a duration\"`, `:time/period` -> `\"should be a period\"`, `:time/instant` -> `\"should be an instant\"`, `:time/local-date` -> `\"should be a local date\"`, `:time/local-time` -> `\"should be a local time\"`, `:time/local-date-time` -> `\"should be a local date time\"`, `:time/offset-date-time` -> `\"should be an offset date time\"`, `:time/offset-time` -> `\"should be an offset time\"`, `:time/zoned-date-time` -> `\"should be a zoned date time\"`, `:time/zone-id` -> `\"should be a zone id\"`, `:time/zone-offset` -> `\"should be a zone offset\"`.\n2. For temporal schemas with `:min` / `:max`, humanize out-of-range valid-type values as `\"should be at least <min>\"`, `\"should be at most <max>\"`, or `\"should be <min>\"` when `(= min max)` (and still report the type message when the value is not the expected temporal class).\n3. Negation (`[:not (time/-local-date-schema)]` -> `\"should not be a local date\"`, `[:not [(time/-local-date-schema) {:min ...}]]` -> `\"should not be at least ...\"`) and explicit schema `:error/message` overrides must work.\n4. All existing tests in `malli.experimental.time-test` and the full test suite must pass."
+}

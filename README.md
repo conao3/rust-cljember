@@ -60,9 +60,17 @@ test	ok	59	1 tests, 25 pass, 0 fail, 0 error
 clj-kondo	ok	103	0 errors, 0 warnings
 ```
 
-In isolated Claude Code (`sonnet`, `--setting-sources ""`, zero host hooks) runs on `malli-1344` and `malli-1333`:
-- First-turn prompt overhead vs `bare` was **+129 tokens** (`22,419` vs `22,290`), avoiding MCP schema bloat.
-- When the agent relied on `cljember test run-changed` without appending a redundant cold `kaocha.runner` call (`malli-1344`), end-to-end wall time dropped from **51.4 s** (`bare`) to **22.4 s** (`cljember`, **2.3× faster**), passing hidden tests and the full suite.
+In uncontended 4-arm Claude Code (`sonnet`, `--setting-sources ""`, zero host hooks) trials across 4 large/multi-ns `metosin/malli` tasks (`malli-1325`, `malli-1328`, `malli-1333`, `malli-1344`, `k = 3`, **48 total trials**; full details in [`bench/RESULTS.md`](bench/RESULTS.md)):
+
+| Arm | Resolved | Med Wall (s) | IQR (s) | Med FG JVM (s) | Med CLI Wait (s) | Med Tokens | 1st-Turn In | JVM Starts | Paren Err | Total Cost |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bare` | 12/12 (100%) | 63.2 | 10.0 | 45.8 | 0.0 | 97,033 | 22,294 | 22 | 0 | $1.010 |
+| `clojure-mcp` | 12/12 (100%) | 49.4 | 30.5 | 13.8 | 0.0 | 128,261 | 22,701 | 21 | 0 | $1.168 |
+| `clojure-mcp-light` | 12/12 (100%) | 29.9 | 21.9 | 14.7 | 0.0 | 111,648 | 22,567 | 17 | 1 | $0.832 |
+| **`cljember`** | **12/12 (100%)** | **23.4** | **26.7** | **0.0** | **8.7** | **112,852** | **22,532** | **15** | **0** | **$0.866** |
+
+- **2.70× faster** median wall time than `bare`, **2.11× faster** than `clojure-mcp`, and **1.28× faster** than `clojure-mcp-light` (which was bypassed on 24/24 trials when no nREPL was pre-started).
+- **25.9% lower total API cost** and **12.0% fewer median tokens** than `clojure-mcp`, with **0.0 s** median foreground JVM wait and **0** paren errors.
 
 ## Name
 
@@ -87,7 +95,7 @@ The dependency-closure and topological reload planner in [`src/planner.rs`](src/
 
 ## Benchmark
 
-See [`bench/README.md`](bench/README.md) for the reproducible 8-task real-world Clojure OSS benchmark harness (`clj-agent-bench`) comparing `bare`, `clojure-mcp`, `clojure-mcp-light`, and `cljember`.
+See [`bench/README.md`](bench/README.md) and [`bench/RESULTS.md`](bench/RESULTS.md) for the reproducible 12-task real-world Clojure OSS benchmark harness (`clj-agent-bench`) across 6 repositories comparing `bare`, `clojure-mcp`, `clojure-mcp-light`, and `cljember`. Funding roadmap draft: [`docs/clojurists-together-proposal.md`](docs/clojurists-together-proposal.md).
 
 ## Development
 

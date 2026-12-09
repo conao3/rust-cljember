@@ -21,7 +21,9 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -35,14 +37,15 @@ RESULTS_DIR = BENCH_ROOT / "results"
 PINNED_CLOJURE_MCP_SHA = "b74ffa7100aa2562cfff38b34a1fed5ad563a11b"
 DEFAULT_CLOJURE_MCP_CMD = [
     "clojure",
+    "-Srepro",
     "-Sdeps",
     (
-        '{:deps {io.github.bhauman/clojure-mcp '
+        '{:aliases {:__mcp {:replace-deps {io.github.bhauman/clojure-mcp '
         '{:git/url "https://github.com/bhauman/clojure-mcp" '
-        f':git/sha "{PINNED_CLOJURE_MCP_SHA}"}}}}'
+        f':git/sha "{PINNED_CLOJURE_MCP_SHA}"}}}} '
+        ':replace-paths [] :exec-fn clojure-mcp.main/start}}}}'
     ),
-    "-X",
-    "clojure-mcp.main/start",
+    "-X:__mcp",
     ":config-profile",
     ":repl",
     ":fallback-nrepl",
@@ -359,7 +362,8 @@ def build_agent_prompt(task: dict[str, Any], arm: str, harness_name: str, prompt
         base += (
             "\n## Available Tooling (`clojure-mcp`)\n"
             "`clojure-mcp` is connected via MCP (`clojure_eval`, `list_nrepl_ports`, `paren_repair`). "
-            "You can evaluate expressions, reload namespaces (`:reload`), and run `clojure.test/run-tests` in the live nREPL.\n"
+            "Use `clojure_eval` to reload edited namespaces (`:reload`) and run affected `clojure.test/run-tests` in the live nREPL; "
+            "once affected tests pass in the live REPL, you do not need to re-run the slow cold full-suite command.\n"
         )
     elif arm == "clojure-mcp-light":
         base += (
@@ -367,14 +371,17 @@ def build_agent_prompt(task: dict[str, Any], arm: str, harness_name: str, prompt
             "`clj-nrepl-eval` (and `clj-paren-repair`) are installed on PATH.\n"
             "- Discover existing nREPL servers: `clj-nrepl-eval --discover-ports`\n"
             "- If no nREPL is running, you may start one in the background (e.g. `clojure -Sdeps '{:deps {nrepl/nrepl {:mvn/version \"1.3.1\"}}}' -M:test -m nrepl.cmdline --port 0`) and note its port.\n"
-            "- Evaluate code on a running nREPL: `clj-nrepl-eval -p <PORT> '<expr>'` (session persists; use `:reload` when requiring edited namespaces).\n"
+            "- Evaluate code on a running nREPL: `clj-nrepl-eval -p <PORT> '<expr>'` (use `:reload` when requiring edited namespaces); "
+            "once affected tests pass in the live REPL, you do not need to re-run the slow cold full-suite command.\n"
         )
     elif arm == "harness":
         base += (
             f"\n## Available Tooling (`{harness_name}`)\n"
-            f"`{harness_name}` is installed on PATH and manages a persistent project nREPL automatically.\n"
-            f"- Reload changed namespaces, lint (`clj-kondo`), and run affected tests: `{harness_name} test run-changed --output table`\n"
-            f"- Evaluate an expression in the warm project nREPL: `{harness_name} repl eval-code --code '<expr>' --output table`\n"
+            f"`{harness_name}` is installed on PATH and automatically manages a warm project nREPL.\n"
+            f"- Reload changed namespaces & reverse dependents, lint (`clj-kondo`), and run affected tests: `{harness_name} test run-changed --output table`\n"
+            f"- Run explicit test namespace(s) in the warm nREPL: `{harness_name} test run-namespaces --namespaces <ns> --output table`\n"
+            f"- Evaluate an expression in the warm nREPL: `{harness_name} repl eval-code --code '<expr>' --output table`\n"
+            f"- Once `{harness_name} test run-changed` reports `STATUS: OK` with affected tests passing, you do not need to re-run the slow cold full-suite command.\n"
         )
     return base
 
@@ -553,6 +560,7 @@ def _is_long_lived_jvm(args: list[str]) -> bool:
     joined = " ".join(args)
     return (
         "clojure-mcp.main/start" in joined
+        or ":__mcp" in joined
         or "nrepl.cmdline" in joined
         or "nrepl.server/start-server" in joined
         or ":__cljember_nrepl" in joined
@@ -682,19 +690,29 @@ def cmd_run(args: argparse.Namespace) -> None:
         "effort": args.effort,
         "prompt_hint": args.prompt_hint,
         "timeout_s": args.timeout,
+        "repetitions": args.repetitions,
+        "jobs": args.jobs,
         "pinned_clojure_mcp_sha": PINNED_CLOJURE_MCP_SHA if args.arm == "clojure-mcp" else None,
         "tasks": [t["id"] for t in tasks],
     }
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
-    all_metrics = []
-    for t in tasks:
-        tid = t["id"]
-        t_out_dir = run_dir / tid
-        t_out_dir.mkdir(parents=True, exist_ok=True)
-        print(f"[run:{args.arm}] {tid} ({args.agent})...", file=sys.stderr)
+    print_lock = threading.Lock()
+    work_items = [
+        (trial, t)
+        for trial in range(1, args.repetitions + 1)
+        for t in tasks
+    ]
 
-        with tempfile.TemporaryDirectory(prefix=f"cljbench-run-{tid}-") as tmp:
+    def run_one(trial: int, t: dict[str, Any]) -> dict[str, Any]:
+        tid = t["id"]
+        label = f"{tid}#t{trial}" if args.repetitions > 1 else tid
+        t_out_dir = (run_dir / f"trial_{trial}" / tid) if args.repetitions > 1 else (run_dir / tid)
+        t_out_dir.mkdir(parents=True, exist_ok=True)
+        with print_lock:
+            print(f"[run:{args.arm}] {label} ({args.agent})...", file=sys.stderr)
+
+        with tempfile.TemporaryDirectory(prefix=f"cljbench-run-{tid}-t{trial}-") as tmp:
             tmp_path = Path(tmp)
             ws = tmp_path / "repo"
             run_env = base_env.copy()
@@ -722,7 +740,6 @@ def cmd_run(args: argparse.Namespace) -> None:
 
                 run_env["PATH"] = f"{shim_dir}:{run_env['PATH']}"
                 run_env["CLJ_BENCH_TRACE_LOG"] = str(trace_log)
-                # Isolate managed daemon runtime dir per task so daemons never bleed across tasks
                 run_env["XDG_RUNTIME_DIR"] = str(tmp_path / "runtime")
                 (tmp_path / "runtime").mkdir(parents=True, exist_ok=True)
 
@@ -747,7 +764,6 @@ def cmd_run(args: argparse.Namespace) -> None:
                 mcp_cfg_path.write_text(json.dumps(mcp_cfg, indent=2))
 
                 if args.agent == "claude":
-                    # Uniform host isolation across ALL arms: no host hooks, no host CLAUDE.md/AGENTS.md, no host slash commands
                     agent_cmd = [
                         "claude",
                         "-p",
@@ -806,11 +822,9 @@ def cmd_run(args: argparse.Namespace) -> None:
                     timed_out = True
                 agent_ms = now_ms() - t0
 
-                # Capture agent diff before hidden eval patch
                 diff_out = subprocess.check_output(["git", "diff"], cwd=ws, text=True)
                 (t_out_dir / "agent.diff").write_text(diff_out)
 
-                # Reset test files modified by agent, then apply hidden eval_test.patch
                 for tp in t["test_paths"]:
                     subprocess.run(["git", "checkout", "--", tp], cwd=ws, stderr=subprocess.DEVNULL)
                 patch_applied = True
@@ -846,6 +860,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                 resolved = patch_applied and (eval_rc == 0) and (full_eval_rc == 0)
                 metrics = {
                     "id": tid,
+                    "trial": trial,
                     "repo": t["repo"],
                     "scale": t["scale"],
                     "category": t["category"],
@@ -879,17 +894,29 @@ def cmd_run(args: argparse.Namespace) -> None:
                     "shim_cmd_counts": parsed_trace["shim_cmd_counts"],
                 }
                 (t_out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-                all_metrics.append(metrics)
                 status = "RESOLVED" if resolved else ("TIMEOUT" if timed_out else "FAILED")
-                print(
-                    f"  -> {status} | wall={agent_ms/1000:.1f}s | fg_jvm={metrics['foreground_jvm_starts']} "
-                    f"(wait={metrics['blocking_jvm_wait_ms']/1000:.1f}s) | bg_jvm={metrics['background_jvm_starts']} "
-                    f"| cli_wait={metrics['harness_cli_wait_ms']/1000:.1f}s | paren_err={metrics['paren_error_count']} "
-                    f"| hooks={metrics['host_hooks_fired']} | turns={metrics['num_turns']}",
-                    file=sys.stderr,
-                )
+                with print_lock:
+                    print(
+                        f"  [{label}] -> {status} | wall={agent_ms/1000:.1f}s | fg_jvm={metrics['foreground_jvm_starts']} "
+                        f"(wait={metrics['blocking_jvm_wait_ms']/1000:.1f}s) | bg_jvm={metrics['background_jvm_starts']} "
+                        f"| cli_wait={metrics['harness_cli_wait_ms']/1000:.1f}s | paren_err={metrics['paren_error_count']} "
+                        f"| hooks={metrics['host_hooks_fired']} | turns={metrics['num_turns']}",
+                        file=sys.stderr,
+                    )
+                return metrics
             finally:
                 cleanup_workspace_daemons(tmp_path, ws, args.arm, args.harness_bin, run_env)
+
+    all_metrics = []
+    if args.jobs <= 1:
+        for trial, t in work_items:
+            all_metrics.append(run_one(trial, t))
+    else:
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            futs = [pool.submit(run_one, trial, t) for trial, t in work_items]
+            for fut in as_completed(futs):
+                all_metrics.append(fut.result())
+        all_metrics.sort(key=lambda r: (r["trial"], r["id"]))
 
     (run_dir / "summary.json").write_text(json.dumps({"manifest": manifest, "results": all_metrics}, indent=2) + "\n")
     print(f"Run complete: {run_dir}")
@@ -914,6 +941,12 @@ def summarize_run(run_dir: Path) -> dict[str, Any]:
     cli_wait = [r.get("harness_cli_wait_ms", 0) / 1000.0 for r in rows]
     jvms = [r["jvm_cold_starts"] for r in rows]
     parens = [r["paren_error_count"] for r in rows]
+    def iqr(vals: list[float]) -> float:
+        if len(vals) < 4:
+            return 0.0
+        qs = statistics.quantiles(vals, n=4)
+        return qs[2] - qs[0]
+
     return {
         "run_id": data["manifest"]["run_id"],
         "arm": data["manifest"]["arm"],
@@ -922,6 +955,7 @@ def summarize_run(run_dir: Path) -> dict[str, Any]:
         "resolved": resolved,
         "pass_rate": (100.0 * resolved / n) if n else 0.0,
         "median_wall_s": statistics.median(walls) if walls else 0.0,
+        "iqr_wall_s": iqr(walls),
         "median_fg_jvm_s": statistics.median(fg_wait) if fg_wait else 0.0,
         "median_cli_wait_s": statistics.median(cli_wait) if cli_wait else 0.0,
         "median_tokens": int(statistics.median(tot_toks)) if tot_toks else 0,
@@ -929,21 +963,21 @@ def summarize_run(run_dir: Path) -> dict[str, Any]:
         "total_jvm_starts": sum(jvms),
         "total_paren_errors": sum(parens),
         "total_cost_usd": sum(costs) if costs else None,
-        "rows": {r["id"]: r for r in rows},
+        "rows": {f"{r['id']}#t{r.get('trial', 1)}": r for r in rows},
     }
 
 
 def cmd_report(args: argparse.Namespace) -> None:
     summaries = [summarize_run(Path(p)) for p in args.run_dirs]
     print("## Arm Comparison\n")
-    print("| Run | Arm | Resolved | Med Wall (s) | Med FG JVM (s) | Med CLI Wait (s) | Med Tok | 1st-Turn In | JVM Starts | Paren Err | Cost ($) |")
-    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print("| Run | Arm | Resolved | Med Wall (s) | IQR (s) | Med FG JVM (s) | Med CLI Wait (s) | Med Tok | 1st-Turn In | JVM Starts | Paren Err | Cost ($) |")
+    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for s in summaries:
         ft = f"{s['median_first_turn_in']:,}" if s["median_first_turn_in"] is not None else "-"
         cost = f"{s['total_cost_usd']:.3f}" if s["total_cost_usd"] is not None else "-"
         print(
             f"| `{s['run_id']}` | `{s['arm']}` | {s['resolved']}/{s['n']} ({s['pass_rate']:.0f}%) | "
-            f"{s['median_wall_s']:.1f} | {s['median_fg_jvm_s']:.1f} | {s['median_cli_wait_s']:.1f} | "
+            f"{s['median_wall_s']:.1f} | {s['iqr_wall_s']:.1f} | {s['median_fg_jvm_s']:.1f} | {s['median_cli_wait_s']:.1f} | "
             f"{s['median_tokens']:,} | {ft} | "
             f"{s['total_jvm_starts']} | {s['total_paren_errors']} | {cost} |"
         )
@@ -976,6 +1010,8 @@ def main() -> None:
     p_run.add_argument("--light-bin", default=None)
     p_run.add_argument("--mcp-cmd", default=None, help="JSON array overriding pinned clojure-mcp launch command")
     p_run.add_argument("--prompt-hint", default="full", choices=["full", "focused"], help="Give standard full test cmd (realistic) or focused test cmd in prompt")
+    p_run.add_argument("--repetitions", type=int, default=1, help="Number of independent trials per task")
+    p_run.add_argument("--jobs", type=int, default=1, help="Number of concurrent task workers")
     p_run.set_defaults(func=cmd_run)
 
     p_rep = sub.add_parser("report", help="Compare one or more benchmark run directories")
