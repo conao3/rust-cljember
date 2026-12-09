@@ -1,0 +1,29 @@
+{
+  "id": "tools-cli-107",
+  "repo": "clojure/tools.cli",
+  "scale": "small",
+  "category": "feature",
+  "date": "2026-03-06",
+  "base_commit": "a717e0057a881eee8a40f7c96564ff250b99d66d",
+  "gold_commit": "187dd20e4bbe624ef9187d3a7e883687ebc478a2",
+  "test_cmd": [
+    "clojure",
+    "-M:1.12:test:runner",
+    "-n",
+    "clojure.tools.cli-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:1.12:test:runner"
+  ],
+  "target_test_ns": [
+    "clojure.tools.cli-test"
+  ],
+  "test_paths": [
+    "src/test/clojure/clojure/tools/cli_test.cljc"
+  ],
+  "src_paths": [
+    "src/main/clojure/clojure/tools/cli.cljc"
+  ],
+  "prompt": "Add `:subcommand` option support (`:explicit` and `:implicit`) to `clojure.tools.cli/parse-opts` while keeping backward compatibility with `:in-order true`.\n\nRequirements:\n1. `:subcommand :explicit` behaves like the deprecated `:in-order true`: stop option processing at the first non-option argument and collect it plus all following tokens into `:arguments`. An unknown option encountered before any non-option argument still produces an `Unknown option:` error.\n2. `:subcommand :implicit` treats an unknown option as starting a subcommand: stop option processing at the first unknown option (or non-option argument), report no unknown-option error (`:errors nil`), and collect the unknown option and all remaining tokens in order into `:arguments`.\n3. `:in-order true` must continue to work as before.\n4. `tokenize-args` should accept `:subcommand :explicit` and `:subcommand :implicit`, and `parse-option-tokens` may return `[opts errors implicit-args]` (3-tuple) as needed.\n5. All tests in `clojure.tools.cli-test` and the full test suite must pass."
+}

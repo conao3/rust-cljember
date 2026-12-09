@@ -1,0 +1,29 @@
+{
+  "id": "edamame-165",
+  "repo": "borkdude/edamame",
+  "scale": "small",
+  "category": "bugfix",
+  "date": "2026-12-07",
+  "base_commit": "ab8296da8564b65f6c5ac3a4c7649ff484fa1e9b",
+  "gold_commit": "09212595df540a258947ca3a0cced7af64cebfb8",
+  "test_cmd": [
+    "clojure",
+    "-M:test:clj-test-runner",
+    "-n",
+    "edamame.core-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:test:clj-test-runner"
+  ],
+  "target_test_ns": [
+    "edamame.core-test"
+  ],
+  "test_paths": [
+    "test/edamame/core_test.cljc"
+  ],
+  "src_paths": [
+    "src/edamame/impl/parser.cljc"
+  ],
+  "prompt": "Fix location and source metadata handling for forms returned from reader tags and reader conditionals in `edamame`.\n\nRequirements:\n1. When parsing a tagged form such as `#foo\\n(x)` with `{:readers {'foo identity}}`, keep the location metadata (`:row`, `:col`, `:end-row`, `:end-col`) of the tagged inner form `(x)` rather than overwriting it with the outer tag's location.\n2. Similarly, with `:source true`, preserve `:source` of the tagged inner form (e.g. `\"(x)\"`).\n3. When parsing a reader conditional with `:read-cond :allow` (e.g. `#?(:clj\\n (x))` with `{:read-cond :allow :features #{:clj}}`), keep the location metadata of the selected inner form.\n4. If a reader tag function returns a fresh value without location metadata (e.g. `(fn [_] [1])` on `#foo (x)`), attach the outer tagged-form location metadata (`{:row 1 :col 1 :end-row 1 :end-col 9}`).\n5. Existing tests in `edamame.core-test` must continue to pass."
+}

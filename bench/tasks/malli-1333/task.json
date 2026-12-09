@@ -1,0 +1,33 @@
+{
+  "id": "malli-1333",
+  "repo": "metosin/malli",
+  "scale": "large",
+  "category": "refactor",
+  "date": "2026-11-30",
+  "base_commit": "77db2206a0",
+  "gold_commit": "554496e49e",
+  "test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner",
+    "--focus",
+    "malli.clj-kondo-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner"
+  ],
+  "target_test_ns": [
+    "malli.clj-kondo-test"
+  ],
+  "test_paths": [
+    "test/malli/clj_kondo_test.cljc"
+  ],
+  "src_paths": [
+    "src/malli/clj_kondo.cljc"
+  ],
+  "prompt": "Make `malli.clj-kondo` output deterministic and sorted regardless of input/registration order.\n\nRequirements:\n1. In `malli.clj-kondo/linter-config`, sort `[:linters :type-mismatch :namespaces]` by namespace symbol, each namespace's function map by function symbol, and each function's `:arities` map with numeric arities sorted in ascending order followed by `:varargs` last.\n2. `(pr-str (clj-kondo/linter-config xs))` must be identical to `(pr-str (clj-kondo/linter-config (reverse xs)))`.\n3. Union type sets emitted by `malli.clj-kondo/transform` (e.g. `[:or :string :int :keyword :double :boolean :symbol]` and `[:maybe [:or :string :int]]`) must be sorted sets so `(seq ...)` is in sorted keyword order.\n4. All existing tests in `malli.clj-kondo-test` must continue to pass."
+}

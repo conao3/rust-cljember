@@ -1,0 +1,31 @@
+{
+  "id": "fs-285",
+  "repo": "babashka/fs",
+  "scale": "medium",
+  "category": "bugfix",
+  "date": "2026-10-11",
+  "base_commit": "1177e7894c66cd67b6259623f97235235847db92",
+  "gold_commit": "97f1a6c01f88e2b4d9bb2313db6a4497629ae976",
+  "test_cmd": [
+    "clojure",
+    "-M:clj-1.12:test-runner",
+    "-n",
+    "babashka.fs-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:clj-1.12:test-runner",
+    "-n",
+    "babashka.fs-test"
+  ],
+  "target_test_ns": [
+    "babashka.fs-test"
+  ],
+  "test_paths": [
+    "test/babashka/fs_test.cljc"
+  ],
+  "src_paths": [
+    "src/babashka/fs.cljc"
+  ],
+  "prompt": "Fix non-recursive `babashka.fs/glob` and `babashka.fs/match` so they match immediate child directories (not only files).\n\nRequirements:\n1. When `:recursive` is false/falsy (the default for single-segment patterns like `\"*\"` or `\"dirc1\"`), `glob` and `match` must include matching immediate child directories of `root-dir`, without descending deeper than depth 1.\n2. Hidden immediate child directories (e.g. `.hid`) must still be skipped by default on Unix unless `:hidden true` is specified (or the pattern starts with a dot).\n3. Update any existing expectations only if needed for your local verification, and ensure all `babashka.fs` tests pass."
+}

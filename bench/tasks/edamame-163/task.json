@@ -1,0 +1,30 @@
+{
+  "id": "edamame-163",
+  "repo": "borkdude/edamame",
+  "scale": "small",
+  "category": "feature",
+  "date": "2026-09-14",
+  "base_commit": "40c0611bbca3f905674ba71b2aa887ea95e48236",
+  "gold_commit": "ab8296da8564b65f6c5ac3a4c7649ff484fa1e9b",
+  "test_cmd": [
+    "clojure",
+    "-M:test:clj-test-runner",
+    "-n",
+    "edamame.core-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:test:clj-test-runner"
+  ],
+  "target_test_ns": [
+    "edamame.core-test"
+  ],
+  "test_paths": [
+    "test/edamame/core_test.cljc"
+  ],
+  "src_paths": [
+    "src/edamame/core.cljc",
+    "src/edamame/impl/parser.cljc"
+  ],
+  "prompt": "Add input validation for options in `edamame.core/parse-next` and `edamame.impl.parser/normalize-opts`.\n\nRequirements:\n1. `edamame.core/parse-next` (2-arity) must throw an `ex-info` (`ExceptionInfo`) with a message mentioning `normalize-opts` when called with an options map that has not been normalized via `edamame.core/normalize-opts` (e.g., `(edamame.core/parse-next (edamame.core/reader \"(x)\") {})`).\n2. `normalize-opts` must validate that configured location metadata keys are distinct (`:row-key`, `:col-key`, and when `:end-location` is truthy also `:end-row-key` and `:end-col-key`). If duplicates are found (e.g. `{:row-key :pos :col-key :pos}`), throw an `ex-info` with a message mentioning `distinct`.\n3. Existing tests in `edamame.core-test` must continue to pass."
+}

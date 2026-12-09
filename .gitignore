@@ -1,0 +1,9 @@
+/target
+/result
+/result-*
+/lean/.lake
+/audit/.lake
+/bench/.cache
+/bench/results
+/bench/validation_report.json
+/.claude-dev

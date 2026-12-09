@@ -1,0 +1,25 @@
+[package]
+name = "cljember"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-config warm nREPL and changed-namespace test verification CLI for Clojure coding agents"
+license = "Apache-2.0"
+repository = "https://github.com/conao3/rust-cljember"
+readme = "README.md"
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+leanfran = { version = "=0.15.0", default-features = false }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tree-sitter = "0.25"
+tree-sitter-clojure = "0.1.0"
+
+[build-dependencies]
+leanfran-build = "=0.15.0"
+
+[dev-dependencies]
+tempfile = "3"

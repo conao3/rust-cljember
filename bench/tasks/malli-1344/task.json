@@ -1,0 +1,33 @@
+{
+  "id": "malli-1344",
+  "repo": "metosin/malli",
+  "scale": "large",
+  "category": "refactor",
+  "date": "2026-12-07",
+  "base_commit": "ec2717d676e08a809ae1d102d66bfe2e06a56bb5",
+  "gold_commit": "b52da52f112bbb3141de42dda3c2d7bc2520acf6",
+  "test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner",
+    "--focus",
+    "malli.experimental.describe-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner"
+  ],
+  "target_test_ns": [
+    "malli.experimental.describe-test"
+  ],
+  "test_paths": [
+    "test/malli/experimental/describe_test.cljc"
+  ],
+  "src_paths": [
+    "src/malli/experimental/describe.cljc"
+  ],
+  "prompt": "Refactor `malli.experimental.describe/describe` so that a schema with an explicit `:description` (in its properties or type-properties) short-circuits without walking or describing its child schemas.\n\nRequirements:\n1. Previously, `describe` post-walked the entire schema tree and only checked `:description` after describing all descendants, wasting work and invoking `:missing-fn` on unseen children.\n2. Change `-describe` to short-circuit on `:description` before walking children (pre-walk / custom `malli.core/Walker`), while keeping `:description` precedence (`m/properties` before `m/type-properties`).\n3. Describing `[:vector {:description \"top\"} nested]` or `[:map [:a {:description \"entry\"} nested] [:b [:vector {:description \"vec\"} nested]]]` must never invoke `:missing-fn` on undescribed leaf schemas inside `nested`, while undescribed schemas still invoke `:missing-fn` normally.\n4. All existing tests in `malli.experimental.describe-test` must continue to pass."
+}

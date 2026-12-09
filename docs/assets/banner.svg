@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="220" viewBox="0 0 880 220">
+  <rect width="880" height="220" rx="16" fill="#18181b"/>
+  <rect x="2" y="2" width="876" height="216" rx="14" fill="none" stroke="#f97316" stroke-width="2" stroke-opacity="0.45"/>
+  <circle cx="96" cy="110" r="34" fill="#ea580c" fill-opacity="0.22"/>
+  <circle cx="96" cy="110" r="18" fill="#f97316"/>
+  <text x="156" y="104" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="54" font-weight="700" fill="#fafafa">cljember</text>
+  <text x="158" y="146" font-family="system-ui, -apple-system, sans-serif" font-size="21" fill="#d4d4d8">Zero-config warm nREPL and changed-namespace test verification for Clojure AI agents</text>
+</svg>

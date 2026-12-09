@@ -1,0 +1,29 @@
+{
+  "id": "honeysql-595",
+  "repo": "seancorfield/honeysql",
+  "scale": "medium",
+  "category": "feature",
+  "date": "2025-11-20",
+  "base_commit": "524640d8355ae77028a054b4c7cf952f413455e4",
+  "gold_commit": "402bf6509840f2f5d786a4aa2d7ec99d74d821be",
+  "test_cmd": [
+    "clojure",
+    "-M:1.12:test:runner",
+    "-n",
+    "honey.sql-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:1.12:test:runner"
+  ],
+  "target_test_ns": [
+    "honey.sql-test"
+  ],
+  "test_paths": [
+    "test/honey/sql_test.cljc"
+  ],
+  "src_paths": [
+    "src/honey/sql.cljc"
+  ],
+  "prompt": "Add a `:transform-null-equals` option to `honey.sql` to control whether equality/inequality with `nil` is rewritten to `IS NULL` / `IS NOT NULL`.\n\nRequirements:\n1. Default value of `:transform-null-equals` is `true` (preserving existing behavior: `[:= :id nil]` -> `\"id IS NULL\"`, `[:<> :id nil]` -> `\"id IS NOT NULL\"`, `[:= nil nil]` -> `\"NULL IS NULL\"`).\n2. When `:transform-null-equals false` is passed to `honey.sql/format`, `[:= :id nil]` formats to `[\"WHERE id = NULL\"]`, `[:<> :id nil]` to `[\"WHERE id <> NULL\"]`, `[:= nil nil]` to `[\"WHERE NULL = NULL\"]`, and `[:<> nil nil]` to `[\"WHERE NULL <> NULL\"]`.\n3. `:transform-null-equals` must also work globally via `honey.sql/set-options!` and be overridable per-call via local `format` options.\n4. Non-null comparisons (e.g. `[:= :id 42]`) and explicit `:is` / `:is-not` operators must remain unaffected.\n5. Existing tests in `honey.sql-test` must continue to pass."
+}
