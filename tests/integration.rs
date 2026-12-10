@@ -3122,3 +3122,108 @@ fn end_to_end_live_sessions_closed_and_timeouts_interrupted() {
         "sessions should remain closed even after an interrupted timeout"
     );
 }
+
+#[test]
+fn end_to_end_live_removed_cross_ns_defmethod_is_removed() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+
+    fs::write(
+        root.join("src/demo/proto.clj"),
+        "(ns demo.proto)\n(defmulti area :type)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/user.clj"),
+        "(ns demo.user (:require [demo.proto :as dp :refer [area]]))\n(defmethod dp/area :triangle [{:keys [b h]}] (/ (* b h) 2))\n(defmethod area :square [{:keys [s]}] (* s s))\n(defn tag [] :v1)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/user_test.clj"),
+        "(ns demo.user-test (:require [clojure.test :refer [deftest is]] [demo.proto :as dp] [demo.user]))\n(deftest methods-work\n  (is (= 6 (dp/area {:type :triangle :b 3 :h 4})))\n  (is (= 9 (dp/area {:type :square :s 3}))))\n",
+    )
+    .unwrap();
+
+    init_git_repo(root);
+
+    let pdir = root.to_str().unwrap();
+    let _guard = StopGuard {
+        bin,
+        runtime: runtime.path(),
+        pdir,
+    };
+
+    // Initial run loads demo.proto, demo.user, and demo.user-test; both defmethods work.
+    let run1 = Command::new(bin)
+        .args([
+            "test",
+            "run-namespaces",
+            "--namespaces",
+            "demo.user-test",
+            "--output",
+            "json",
+            "--project-dir",
+            pdir,
+        ])
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .output()
+        .unwrap();
+    assert!(
+        run1.status.success(),
+        "initial run-namespaces failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run1.stdout),
+        String::from_utf8_lossy(&run1.stderr)
+    );
+
+    // Now remove both cross-namespace defmethods (qualified `dp/area` and referred `area`)
+    // and update the test to assert both now throw IllegalArgumentException.
+    fs::write(
+        root.join("src/demo/user.clj"),
+        "(ns demo.user (:require [demo.proto :as dp :refer [area]]))\n(defn tag [] :v2)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/user_test.clj"),
+        "(ns demo.user-test (:require [clojure.test :refer [deftest is]] [demo.proto :as dp] [demo.user]))\n(deftest methods-removed\n  (is (thrown? IllegalArgumentException (dp/area {:type :triangle :b 3 :h 4})))\n  (is (thrown? IllegalArgumentException (dp/area {:type :square :s 3}))))\n",
+    )
+    .unwrap();
+
+    let run2 = Command::new(bin)
+        .args([
+            "test",
+            "run-changed",
+            "--output",
+            "json",
+            "--project-dir",
+            pdir,
+        ])
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .output()
+        .unwrap();
+    let stdout2 = String::from_utf8_lossy(&run2.stdout);
+    let stderr2 = String::from_utf8_lossy(&run2.stderr);
+    assert!(
+        run2.status.success(),
+        "run-changed after removing cross-ns defmethods should pass; stdout={stdout2} stderr={stderr2}"
+    );
+    let j2: serde_json::Value = serde_json::from_slice(&run2.stdout).unwrap();
+    assert_eq!(j2["Status"], "OK", "expected OK after removal: {j2}");
+}

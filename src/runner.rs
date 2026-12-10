@@ -558,6 +558,7 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
     );
     changed_ns.extend(deleted_dependents);
     let mut unmap_pairs: Vec<(String, String)> = Vec::new();
+    let mut remove_methods: Vec<(String, String, String)> = Vec::new();
 
     if let Some(st) = &state_opt {
         // AST-diff changed namespaces for deleted def* / modified defmulti / modified defprotocol
@@ -565,6 +566,9 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
             if let Some(diff) = ns_ast_diff(st, &graph, ns) {
                 for sym in diff.unmap_syms {
                     unmap_pairs.push((ns.clone(), sym));
+                }
+                for (sym, dispatch) in diff.remove_methods {
+                    remove_methods.push((ns.clone(), sym, dispatch));
                 }
                 if diff.protocol_or_type_changed && diff.has_defonce {
                     warnings.push(format!(
@@ -633,6 +637,7 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
         &mut client,
         &removed_ns,
         &unmap_pairs,
+        &remove_methods,
         &changed_ns,
         &plan.reload_order,
         &runnable,
@@ -821,6 +826,7 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
         };
         let res = reload_via_nrepl(
             &mut client,
+            &[],
             &[],
             &[],
             &explicit_set,
@@ -1164,10 +1170,16 @@ fn reload_stale_tree(
         collect_removed_and_dependents(st, graph, &diff.deleted_files, active_paths);
     stale_ns.extend(deleted_dependents);
     let mut unmap_pairs = Vec::new();
+    let mut remove_methods = Vec::new();
     if let Some(st) = st {
         for ns in &stale_ns {
             if let Some(d) = ns_ast_diff(st, graph, ns) {
                 unmap_pairs.extend(d.unmap_syms.into_iter().map(|sym| (ns.clone(), sym)));
+                remove_methods.extend(
+                    d.remove_methods
+                        .into_iter()
+                        .map(|(sym, dispatch)| (ns.clone(), sym, dispatch)),
+                );
             }
         }
     }
@@ -1194,6 +1206,7 @@ fn reload_stale_tree(
         client,
         &removed_ns,
         &unmap_pairs,
+        &remove_methods,
         &BTreeSet::new(),
         &plan.reload_order,
         &[],
@@ -1250,10 +1263,12 @@ fn update_snapshots(state: &mut ManagedSessionState, graph: &ProjectNsGraph) {
 
 /// Reload phase: remove deleted namespaces, unmap deleted vars, and reload in topological order.
 /// Returns `(duration_ms, Some(error))` on a compile/load error.
+#[allow(clippy::too_many_arguments)]
 fn reload_via_nrepl(
     client: &mut NreplClient,
     removed_ns: &[String],
     unmap_pairs: &[(String, String)],
+    remove_methods: &[(String, String, String)],
     changed_ns: &BTreeSet<String>,
     reload_order: &[String],
     test_namespaces: &[String],
@@ -1261,7 +1276,11 @@ fn reload_via_nrepl(
 ) -> Result<(u64, Option<String>), String> {
     let test_ns_set: BTreeSet<&str> = test_namespaces.iter().map(String::as_str).collect();
     let t_reload = Instant::now();
-    if !removed_ns.is_empty() || !unmap_pairs.is_empty() || !reload_order.is_empty() {
+    if !removed_ns.is_empty()
+        || !unmap_pairs.is_empty()
+        || !remove_methods.is_empty()
+        || !reload_order.is_empty()
+    {
         let mut expr = String::from("(do\n");
         for ns in removed_ns {
             expr.push_str(&format!("  (when (find-ns '{ns}) (remove-ns '{ns}))\n"));
@@ -1269,6 +1288,12 @@ fn reload_via_nrepl(
         for (ns, sym) in unmap_pairs {
             expr.push_str(&format!(
                 "  (when-let [n (find-ns '{ns})] (ns-unmap n '{sym}))\n"
+            ));
+        }
+        for (ns, sym, dispatch) in remove_methods {
+            let escaped = dispatch.replace('\\', "\\\\").replace('"', "\\\"");
+            expr.push_str(&format!(
+                "  (when-let [n (find-ns '{ns})] (binding [*ns* n] (when-let [m (resolve '{sym})] (when (and (var? m) (instance? clojure.lang.MultiFn @m)) (remove-method @m (eval (read-string \"{escaped}\")))))))\n"
             ));
         }
         for ns in reload_order {
