@@ -105,9 +105,8 @@ To eliminate any full-suite strawman and test genuine multi-turn iteration (`4�
 | `clojure-mcp` | 12/12 (100%) | 97.9 | 99.0 | 14.9 | 84.0 | 1,187.4 | 12.4 | 9,723 | 15 / 27 | 9 | $3.535 |
 | `clojure-mcp-light` | 12/12 (100%) | 89.5 | 85.8 | 23.7 | 62.1 | 1,029.8 | 8.0 | 8,749 | 28 / 31 | 7 | $3.121 |
 | **`cljember`** | **12/12 (100%)** | **67.9** | **65.6** | **8.6** | **57.0** | **787.2** | **7.1** | **7,932** | **0 / 12** | **5** | **$3.067** |
-| *Theoretical lower bound (0 s exec, ~139 tok/s)* | *—* | *—* | *~57.0* | *0.0* | *~57.0* | *~684* | *—* | *~7,900* | *—* | *—* | *—* |
 
-*(Per-trial numbers are averages across 12 trials. Measured against the reducible gap above the `~57.0 s`/trial LLM decode floor — `83.6 s - 57.0 s = 26.6 s`/trial, or `319.7 s` across 12 trials — `cljember` removes **67.7%** of all theoretically reducible time; on `malli-validate`, execution drops from `18.7 s` to `0.9 s`/trial = **95.4%** removed.)*
+*(Per-trial numbers are averages across 12 trials. Sonnet decodes at `131–147 tok/s`, so LLM generation accounts for ~80–87% of wall time; `cljember` cuts both execution time by **-48.4%** (`16.7 s` -> `8.6 s`; `malli-validate` drops `18.7 s` -> `0.9 s` = **-95.4%**) and LLM time by **-14.8%** (`66.9 s` -> `57.0 s`).)*
 
 ### 4.2 Per-Task Breakdown (`hard4-k3`, `k = 3` Medians)
 
@@ -150,10 +149,9 @@ All 6 sessions (3 `bare`, 3 `cljember`) passed all 40 core assertions across Tur
 | Turn 3: Review #2 (`:when` / `:warning`) | 97.4 | 15.4 | 6 | **79.3** | **6.0** | **0 / 0** | **2.6×** |
 | Turn 4: Review #3 (`:max-errors` / msg) | 126.1 | 45.3 | 16 | **109.4** | **29.0** | **0 / 1** | **1.6×** |
 | **4-Turn Session Mean (Med)** | **314.0** (308.1) | **82.8** (88.7) | **29** | **256.5** (**243.4**) | **36.6** (**34.0**) | **0 / 4** | **2.26× (-55.8%)** |
-| *Theoretical lower bound (0 s exec, ~137 tok/s)* | *~219.9* | *0.0* | *—* | *~219.9* | *0.0* | *—* | *—* |
 
-- **Follow-up review turns show the largest warm-JVM payoff**: On Turn 2 (a typical quick PR review tweak), `bare` spent `8.7 s` (`27%` of the turn) cold-booting a JVM, while `cljember` reused the already JIT-hot nREPL in **`0.5 s`** (**17.4× faster execution**, **`1.44×` faster wall time**, eliminating **94%** of reducible overhead above the `21.5 s` LLM floor).
-- **Full 4-turn session**: `cljember` saved **57.5 s mean (`64.7 s` median)** per session, cut **61.1%** of all theoretically reducible overhead above the `~219.9 s` Sonnet decode floor (`94.1 s` -> `36.6 s`), reduced foreground cold JVMs from **29 (`9.7`/session) to 0** (total JVMs **29 -> 4, -86.2%**), and reduced session cost (`$1.800` -> `$1.738`, `-7.2%` output tokens).
+- **Follow-up review turns show the largest warm-JVM payoff**: On Turn 2 (a typical quick PR review tweak), `bare` spent `8.7 s` (`27%` of the turn) cold-booting a JVM, while `cljember` reused the already JIT-hot nREPL in **`0.5 s`** (**17.4× faster execution**, **`1.44×` faster wall time**).
+- **Full 4-turn session**: `cljember` saved **57.5 s mean (`64.7 s` median)** per session, cut execution time by **-55.8%** (`82.8 s` -> `36.6 s`), reduced foreground cold JVMs from **29 (`9.7`/session) to 0** (total JVMs **29 -> 4, -86.2%**), and reduced session cost (`$1.800` -> `$1.738`, `-7.2%` output tokens).
 
 ## 6. Experiment D: Deep Multi-File Compiler & Linter Stress Tests (`deep3-k3`, 18 Uncontended Trials)
 
@@ -171,12 +169,11 @@ To evaluate large multi-file codebases (`babashka/sci` 43 src ns, `clj-kondo/clj
 | | **`cljember`** | **3/3 (3 / 0 TO)** | **370.2** | **367.8** | **114.2** | **253.6** | **20.0** | **27.7** | **0** | **$1.025** |
 | **All 3 Tasks (9 trials / arm)** | `bare` (`focused`) | 9/9 (6 / 3 TO) | 236.1 | 310.3 | 94.0 | 216.3 | 14.4 | 20.3 | 81 | $0.737 |
 | | **`cljember`** | **9/9 (9 / 0 TO)** | **165.0** | **216.5** | **58.5** | **158.0** | 15.2 | **20.0** | **6** | **$0.681** |
-| *Theoretical lower bound (0 s exec, ~137 tok/s)* | *—* | *—* | *—* | *~158.0* | *0.0* | *~158.0* | *—* | *—* | *—* | *—* |
 
 *\*`Turns` counts unique assistant messages directly from `agent_stream.jsonl` (so timed-out runs are included rather than dropped as `0`). Costs on timed-out runs are estimated from exact stream token usage at Sonnet pricing.*
 *†`sci-1146` `bare#t2` hung inside an infinite-recursion probe (`clojure -M:test -i /tmp/sci_recur_probe.clj`) until the 480 s timeout; excluding that timeout, `bare`'s completed trials averaged `124.3 s` LLM time vs `cljember`'s `111.7 s` (`-10.1%`).*
 
-- **Clean sweep across all 3 deep multi-file tasks with zero timeouts**: `cljember` completes **9/9 trials cleanly (0 timeouts)** vs `bare`'s **6/9 (3 timeouts)**, cutting **mean wall time by `-30.2%`** (`310.3 s` -> **`216.5 s`**, **1.43×**, saving `93.8 s`/trial = **61.6%** of all reducible overhead above the `~158.0 s` Sonnet decode floor), **median wall time by `-30.1%`** (`236.1 s` -> `165.0 s`), **execution time by `-37.8%`** (`94.0 s` -> `58.5 s`), **LLM time by `-27.0%`** (`216.3 s` -> `158.0 s`), **foreground JVMs by `-92.6%`** (`81` -> `6`), and **API cost by `-7.5%`** (`$6.633` -> `$6.133`, `0` paren errors).
+- **Clean sweep across all 3 deep multi-file tasks with zero timeouts**: `cljember` completes **9/9 trials cleanly (0 timeouts)** vs `bare`'s **6/9 (3 timeouts)**, cutting **mean wall time by `-30.2%`** (`310.3 s` -> **`216.5 s`**, **1.43×**, saving `93.8 s`/trial), **median wall time by `-30.1%`** (`236.1 s` -> `165.0 s`), **execution time by `-37.8%`** (`94.0 s` -> `58.5 s`), **LLM time by `-27.0%`** (`216.3 s` -> `158.0 s`), **foreground JVMs by `-92.6%`** (`81` -> `6`), and **API cost by `-7.5%`** (`$6.633` -> `$6.133`, `0` paren errors).
 - **Largest 6-file task (`kondo-3070`)**: `bare` hit the 480 s cap on 2/3 trials (`50` fg JVMs, `$1.194`/trial), while `cljember` finished **3/3 cleanly** (`314.2 s`, `370.2 s`, `419.0 s`), cutting turns (`22.3` -> `20.0`), tool calls (`32.0` -> `27.7`), foreground JVMs (`50` -> **`0`**), and cost (`$1.194` -> **`$1.025`**, `-14.2%`).
 - **92-ns type inference (`kondo-3080`)**: All 3 `cljember` trials (`114.4–131.0 s`) beat every `bare` trial (`143.4–236.1 s`), cutting execution time **4.25×** (`63.8 s` -> `15.0 s`) and LLM time `-12.0%` (`123.5 s` -> `108.7 s`).
 
