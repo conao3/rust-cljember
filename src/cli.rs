@@ -6,9 +6,11 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use crate::code_intel::{
-    DEFAULT_CONTEXT_MAX_CHARS, DEFAULT_FIND_REFS_LIMIT, DEFAULT_SHOW_DEF_MAX_BYTES,
+    DEFAULT_CONTEXT_MAX_CHARS, DEFAULT_FIND_REFS_LIMIT, DEFAULT_SEARCH_LIMIT,
+    DEFAULT_SHOW_DEF_MAX_BYTES, MAX_SHOW_DEF_DEPTH, ReplaceDefError, SearchOptions, ShowDefOptions,
     build_repo_context, find_refs, outline_namespace, render_find_refs_text, render_outline_text,
-    render_show_defs_text, show_defs,
+    render_search_text, render_show_defs_text, replace_def, search_defs, show_defs_with,
+    syntax_diagnostics,
 };
 use crate::daemon::{list_sessions, stop_session, warm_up};
 use crate::deps_edn::{ProjectConfig, resolve_project_config};
@@ -38,6 +40,8 @@ pub enum AgentTarget {
 
 #[derive(Copy, Clone, Debug, ValueEnum, PartialEq, Eq)]
 pub enum ScopeArg {
+    /// Direct tests only; falls back to every affected test namespace when there are none
+    Smart,
     /// Direct tests first, then (in parallel) every other affected test namespace
     Affected,
     /// Only test namespaces matching the changed namespaces (`<ns>` / `<ns>-test(s)`)
@@ -103,6 +107,54 @@ pub enum CodeSubcommand {
     ShowDef(ShowDefArgs),
     /// Find definitions, defmethods, protocol impls, and usages of a symbol across src and test
     FindRefs(FindRefsArgs),
+    /// Case-insensitive definition search by name, `ns/name`, docstring, or body
+    Search(SearchArgs),
+    /// Replace one top-level definition; the code and the spliced file are syntax-checked first
+    ReplaceDef(ReplaceDefArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SearchArgs {
+    #[arg(long, required = true)]
+    pub query: String,
+
+    /// Only namespaces starting with this prefix
+    #[arg(long)]
+    pub ns: Option<String>,
+
+    /// Only definitions of this kind (`defn`, `defmulti`, `deftest`, ...)
+    #[arg(long)]
+    pub kind: Option<String>,
+
+    #[arg(long, default_value_t = DEFAULT_SEARCH_LIMIT)]
+    pub limit: usize,
+
+    #[arg(long, default_value = ".")]
+    pub project_dir: PathBuf,
+
+    #[arg(long, num_args = 1..)]
+    pub aliases: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ReplaceDefArgs {
+    /// `ns/name`, `name`, or `ns/multi:dispatch`
+    #[arg(long, required = true)]
+    pub symbol: String,
+
+    /// Replacement source, or file://<path> (use file:///dev/stdin for stdin)
+    #[arg(long, required = true)]
+    pub code: String,
+
+    /// Restrict the lookup to this file (disambiguation)
+    #[arg(long)]
+    pub file: Option<String>,
+
+    #[arg(long, default_value = ".")]
+    pub project_dir: PathBuf,
+
+    #[arg(long, num_args = 1..)]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -135,6 +187,14 @@ pub struct ShowDefArgs {
 
     #[arg(long, default_value_t = DEFAULT_SHOW_DEF_MAX_BYTES)]
     pub max_bytes: usize,
+
+    /// Also include callee definitions up to this many hops (max 2)
+    #[arg(long, default_value_t = 0)]
+    pub depth: usize,
+
+    /// Also include up to 3 `deftest`s referencing the symbols
+    #[arg(long, default_value_t = false)]
+    pub with_tests: bool,
 }
 
 #[derive(Debug, Args)]
@@ -165,13 +225,13 @@ pub struct RunChangedArgs {
     #[arg(long, default_value = ".")]
     pub project_dir: PathBuf,
 
-    #[arg(long, num_args = 1..)]
+    #[arg(long, num_args = 1.., value_delimiter = ',')]
     pub paths: Vec<String>,
 
-    #[arg(long, num_args = 1..)]
+    #[arg(long, num_args = 1.., value_delimiter = ',')]
     pub aliases: Vec<String>,
 
-    #[arg(long, num_args = 1..)]
+    #[arg(long, num_args = 1.., value_delimiter = ',')]
     pub exclude_namespaces: Vec<String>,
 
     #[arg(long, default_value_t = true, overrides_with = "no_lint")]
@@ -205,7 +265,7 @@ pub struct RunChangedArgs {
     pub max_bytes: usize,
 
     /// Which affected test namespaces to run
-    #[arg(long, value_enum, default_value_t = ScopeArg::Affected)]
+    #[arg(long, value_enum, default_value_t = ScopeArg::Smart)]
     pub scope: ScopeArg,
 
     /// Keep running indirect tests even when a direct test fails
@@ -215,8 +275,12 @@ pub struct RunChangedArgs {
 
 #[derive(Debug, Args)]
 pub struct RunNamespacesArgs {
-    #[arg(long, required = true, num_args = 1..)]
+    #[arg(long, required_unless_present = "vars", num_args = 1.., value_delimiter = ',')]
     pub namespaces: Vec<String>,
+
+    /// Run only these `deftest` vars (`ns/test-name`, comma-separated)
+    #[arg(long, num_args = 1.., value_delimiter = ',')]
+    pub vars: Vec<String>,
 
     #[arg(long, default_value = ".")]
     pub project_dir: PathBuf,
@@ -352,6 +416,8 @@ pub enum AgentSubcommand {
     InitConfig(InitConfigArgs),
     /// Claude Code PreToolUse(Bash) hook: redirect cold `clojure -M:test` runners to warm cljember
     HookPreBash,
+    /// Claude Code PostToolUse(Write|Edit) hook: report paren/syntax errors in edited Clojure files
+    HookPostEdit,
 }
 
 #[derive(Debug, Args)]
@@ -443,6 +509,7 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                     max_depth: args.max_depth,
                     max_bytes: args.max_bytes,
                     scope: match args.scope {
+                        ScopeArg::Smart => TestScope::Smart,
                         ScopeArg::Affected => TestScope::Affected,
                         ScopeArg::Direct => TestScope::Direct,
                     },
@@ -460,6 +527,7 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                 let report = execute_run_namespaces(&RunNamespacesOptions {
                     project_dir: args.project_dir,
                     namespaces: args.namespaces,
+                    vars: args.vars,
                     explicit_aliases: args.aliases,
                     reload: args.reload && !args.no_reload,
                     fresh_session: args.fresh_session && !args.no_fresh_session,
@@ -548,32 +616,23 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
             }
             ReplSubcommand::WarmUp(args) if args.context => {
                 let cfg = code_config(&args.project_dir, &args.aliases)?;
+                // Build the map while the daemon spawns (hub scan + fork) on another thread.
                 // Reserve room for the one-line nREPL status appended below.
-                let map =
-                    build_repo_context(&args.project_dir, &cfg, args.max_chars.saturating_sub(100))
-                        .map_err(|e| (EXIT_HOST_ERROR, e))?;
-                let nrepl = if args.project_dir.join("deps.edn").is_file() {
-                    match warm_up(
-                        &args.project_dir,
-                        &cfg,
-                        args.idle_ttl_sec,
-                        args.wait,
-                        std::time::Duration::from_millis(args.timeout_ms),
-                    ) {
-                        Ok(r) => format!("warm nREPL: {} (port {})", r.action, r.port),
-                        Err(e) => format!(
-                            "warm nREPL unavailable: {}",
-                            e.lines()
-                                .next()
-                                .unwrap_or("")
-                                .chars()
-                                .take(70)
-                                .collect::<String>()
-                        ),
-                    }
-                } else {
-                    "warm nREPL: skipped (no deps.edn)".to_string()
-                };
+                let (map, nrepl) = std::thread::scope(|scope| {
+                    let map = scope.spawn(|| {
+                        build_repo_context(
+                            &args.project_dir,
+                            &cfg,
+                            args.max_chars.saturating_sub(100),
+                        )
+                    });
+                    let nrepl = warm_up_status_line(&args, &cfg);
+                    let map = map
+                        .join()
+                        .unwrap_or_else(|_| Err("context worker panicked".to_string()));
+                    (map, nrepl)
+                });
+                let map = map.map_err(|e| (EXIT_HOST_ERROR, e))?;
                 let context = format!("{map}{nrepl}\n");
                 match output {
                     OutputFormat::Json => {
@@ -648,8 +707,17 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
             }
             CodeSubcommand::ShowDef(args) => {
                 let cfg = code_config(&args.project_dir, &args.aliases)?;
-                let report = show_defs(&args.project_dir, &cfg, &args.symbols, args.max_bytes)
-                    .map_err(|e| (EXIT_HOST_ERROR, e))?;
+                let report = show_defs_with(
+                    &args.project_dir,
+                    &cfg,
+                    &args.symbols,
+                    &ShowDefOptions {
+                        max_bytes: args.max_bytes,
+                        depth: args.depth.min(MAX_SHOW_DEF_DEPTH),
+                        with_tests: args.with_tests,
+                    },
+                )
+                .map_err(|e| (EXIT_HOST_ERROR, e))?;
                 match output {
                     OutputFormat::Json => {
                         println!("{}", serde_json::to_string_pretty(&report).unwrap())
@@ -678,6 +746,58 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                 }
                 Ok(EXIT_OK)
             }
+            CodeSubcommand::Search(args) => {
+                let cfg = code_config(&args.project_dir, &args.aliases)?;
+                let report = search_defs(
+                    &args.project_dir,
+                    &cfg,
+                    &SearchOptions {
+                        query: args.query,
+                        ns_prefix: args.ns,
+                        kind: args.kind,
+                        limit: args.limit,
+                    },
+                )
+                .map_err(|e| (EXIT_SYNTAX, e))?;
+                match output {
+                    OutputFormat::Json => {
+                        println!("{}", serde_json::to_string_pretty(&report).unwrap())
+                    }
+                    OutputFormat::Table | OutputFormat::Text => {
+                        print!("{}", render_search_text(&report))
+                    }
+                }
+                Ok(EXIT_OK)
+            }
+            CodeSubcommand::ReplaceDef(args) => {
+                let cfg = code_config(&args.project_dir, &args.aliases)?;
+                let code = resolve_file_param(&args.code).map_err(|e| (EXIT_SYNTAX, e))?;
+                let report = replace_def(
+                    &args.project_dir,
+                    &cfg,
+                    &args.symbol,
+                    &code,
+                    args.file.as_deref(),
+                )
+                .map_err(|e| match e {
+                    ReplaceDefError::Target(m) => (EXIT_TARGET_ERROR, m),
+                    ReplaceDefError::Host(m) => (EXIT_HOST_ERROR, m),
+                })?;
+                match output {
+                    OutputFormat::Json => {
+                        println!("{}", serde_json::to_string_pretty(&report).unwrap())
+                    }
+                    OutputFormat::Table | OutputFormat::Text => println!(
+                        "STATUS: {}\n{} {} {} -> {}",
+                        report.status,
+                        report.file,
+                        report.symbol,
+                        report.old_lines,
+                        report.new_lines
+                    ),
+                }
+                Ok(EXIT_OK)
+            }
         },
         TopCommand::Agent { subcommand } => match subcommand {
             AgentSubcommand::InitConfig(args) => {
@@ -691,15 +811,16 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
 
 Use `cljember` instead of grep/sed/cat over large .clj/.cljc files and instead of cold-starting `clojure -M:test`.
 
-- Navigate code (tree-sitter, no JVM, milliseconds):
+- Explore (1 call, tree-sitter, no JVM):
+  `cljember code search --query <pat> --output text` (defs by name, docstring, or body)
   `cljember code outline --ns <ns> --output text` (requires + every def with signature and line range)
-  `cljember code show-def --symbols <ns/a>,<b>,<ns/multi:dispatch> --output text` (exact source; protocol methods too)
+  `cljember code show-def --symbols <ns/a>,<b> --depth 1 --output text` (exact source + 1-hop callees; `--with-tests` adds deftests)
   `cljember code find-refs --symbol <ns/sym> --output text` (alias/:refer-aware defs, defmethods, impls, usages)
-- After editing, reload changed namespaces & reverse dependents, run affected tests, and lint
-  (failing `deftest` source is inlined): `cljember test run-changed --output table`
-- Fast inner loop, only the changed namespaces' own tests: `cljember test run-changed --scope direct --output table`
-- Run explicit test namespace(s): `cljember test run-namespaces --namespaces <ns> --output table`
-- Evaluate in the warm nREPL: `cljember repl eval-code --code '(+ 1 2)' --ns <ns> --output table`
+- Edit & verify (warm nREPL preloading in the background; do NOT run cold `clojure -M:test`):
+  `cljember code replace-def --symbol <ns/fn> --code file:///path` (syntax-checked before write)
+  `cljember test run-changed --output table` (fast direct tests, failing `deftest` source inlined; `--scope affected` for all reverse dependents)
+  `cljember test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table`
+  `cljember repl eval-code --code '<expr>' --ns <ns> --output table`
 - Pre-boot the warm nREPL and print the project map (returns immediately): `cljember repl warm-up --context`
 "
                 .to_string();
@@ -717,6 +838,13 @@ Use `cljember` instead of grep/sed/cat over large .clj/.cljc files and instead o
                                 "hooks": [{
                                     "type": "command",
                                     "command": "cljember agent hook-pre-bash"
+                                }]
+                            }],
+                            "PostToolUse": [{
+                                "matcher": "Write|Edit",
+                                "hooks": [{
+                                    "type": "command",
+                                    "command": "cljember agent hook-post-edit"
                                 }]
                             }]
                         }
@@ -759,7 +887,43 @@ Use `cljember` instead of grep/sed/cat over large .clj/.cljc files and instead o
                 }
                 Ok(EXIT_OK)
             }
+            AgentSubcommand::HookPostEdit => {
+                let mut buf = String::new();
+                if std::io::stdin().read_to_string(&mut buf).is_err() || buf.trim().is_empty() {
+                    return Ok(EXIT_OK);
+                }
+                if let Some(feedback) = evaluate_post_edit_hook(&buf) {
+                    println!("{feedback}");
+                }
+                Ok(EXIT_OK)
+            }
         },
+    }
+}
+
+/// One-line warm nREPL status for `warm-up --context`.
+fn warm_up_status_line(args: &WarmUpArgs, cfg: &ProjectConfig) -> String {
+    if args.project_dir.join("deps.edn").is_file() {
+        match warm_up(
+            &args.project_dir,
+            cfg,
+            args.idle_ttl_sec,
+            args.wait,
+            std::time::Duration::from_millis(args.timeout_ms),
+        ) {
+            Ok(r) => format!("warm nREPL: {} (port {})", r.action, r.port),
+            Err(e) => format!(
+                "warm nREPL unavailable: {}",
+                e.lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(70)
+                    .collect::<String>()
+            ),
+        }
+    } else {
+        "warm nREPL: skipped (no deps.edn)".to_string()
     }
 }
 
@@ -794,7 +958,7 @@ fn print_run_changed(report: &RunChangedReport, output: OutputFormat) {
                 warm_desc,
                 report.changed_namespaces.len(),
                 report.reloaded_namespaces.len(),
-                report.affected_test_namespaces.len(),
+                report.test_results.len(),
                 report.total_tests,
                 report.total_pass,
                 report.total_fail,
@@ -936,6 +1100,42 @@ Run {replacement} instead (fast warm nREPL; set CLJEMBER_ALLOW_COLD_TEST=1 to by
     )
 }
 
+/// Evaluate a Claude Code `PostToolUse` JSON payload for `Write`/`Edit`.
+/// Returns `PostToolUse` feedback JSON only when the edited `.clj`/`.cljc`/`.edn` file has
+/// syntax (typically unbalanced delimiter) errors; `None` (no output, 0 tokens) otherwise.
+pub fn evaluate_post_edit_hook(stdin_json: &str) -> Option<String> {
+    let payload: serde_json::Value = serde_json::from_str(stdin_json).ok()?;
+    let raw = payload
+        .get("tool_input")
+        .and_then(|ti| ti.get("file_path"))
+        .and_then(|p| p.as_str())?;
+    if ![".clj", ".cljc", ".edn"]
+        .iter()
+        .any(|ext| raw.ends_with(ext))
+    {
+        return None;
+    }
+    let mut path = PathBuf::from(raw);
+    if path.is_relative()
+        && let Some(cwd) = payload.get("cwd").and_then(|c| c.as_str())
+    {
+        path = PathBuf::from(cwd).join(path);
+    }
+    let src = fs::read_to_string(&path).ok()?;
+    let diag = syntax_diagnostics(&src).ok()??;
+    let context =
+        format!("Syntax/paren error in {raw}: {diag}. Fix parentheses before running tests.");
+    Some(
+        serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": context,
+            }
+        })
+        .to_string(),
+    )
+}
+
 fn detect_cold_clojure_test_replacement(command: &str) -> Option<String> {
     if command.contains("CLJEMBER_ALLOW_COLD_TEST=1") {
         return None;
@@ -1030,7 +1230,7 @@ fn detect_cold_clojure_test_replacement(command: &str) -> Option<String> {
             ));
         }
         return Some(
-            "`cljember test run-changed --scope direct --output table` (or `cljember test run-changed --output table` for all reverse dependents)"
+            "`cljember test run-changed --output table` (direct tests; or `cljember test run-changed --scope affected --output table` for all reverse dependents)"
                 .to_string(),
         );
     }

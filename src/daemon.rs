@@ -404,6 +404,26 @@ fn discover_dot_nrepl_port(canon: &Path) -> Option<u16> {
     probe_nrepl(port, Duration::from_secs(2)).then_some(port)
 }
 
+/// Background preload started right after the nREPL port is announced: `clojure.test` plus
+/// the given hub namespaces, in a `future` bound to `user/__cljember-preload` (awaited by the
+/// runner before any reload so the two never race).
+pub fn preload_expr(namespaces: &[String]) -> String {
+    let syms: Vec<&str> = namespaces
+        .iter()
+        .map(String::as_str)
+        .filter(|ns| {
+            !ns.is_empty()
+                && ns.chars().all(|c| {
+                    c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '*' | '+' | '!' | '?')
+                })
+        })
+        .collect();
+    format!(
+        "(defonce __cljember-preload (future (try (require 'clojure.test) (doseq [s '[{}]] (try (require s) (catch Throwable _))) (catch Throwable _))))",
+        syms.join(" ")
+    )
+}
+
 /// Spawn the detached managed nREPL daemon and persist a `port: 0` (booting) state so that
 /// concurrent invocations attach to it instead of booting a second JVM.
 fn spawn_daemon(
@@ -424,6 +444,7 @@ fn spawn_daemon(
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
     let ttl_ms = idle_ttl_sec.saturating_mul(1000);
+    let preload = preload_expr(&crate::code_intel::hub_namespaces(canon, config, 2));
     let boot_expr = format!(
         "(require (quote nrepl.server)) \
          (let [s (nrepl.server/start-server :bind \"127.0.0.1\" :port 0) \
@@ -431,6 +452,7 @@ fn spawn_daemon(
                ttl {ttl_ms}] \
            (println (str \"nREPL server started on port \" (:port s))) \
            (flush) \
+           {preload} \
            (loop [] \
              (Thread/sleep 15000) \
              (when (and (pos? ttl) (.exists tf) (> (- (System/currentTimeMillis) (.lastModified tf)) ttl)) \

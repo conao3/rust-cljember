@@ -16,7 +16,9 @@ use crate::ns_graph::{
 };
 
 pub const DEFAULT_CONTEXT_MAX_CHARS: usize = 3500;
-pub const DEFAULT_SHOW_DEF_MAX_BYTES: usize = 24576;
+pub const DEFAULT_SHOW_DEF_MAX_BYTES: usize = 32768;
+pub const DEFAULT_SEARCH_LIMIT: usize = 30;
+pub const MAX_SHOW_DEF_DEPTH: usize = 2;
 pub const DEFAULT_FIND_REFS_LIMIT: usize = 60;
 
 const DEF_KINDS: &[&str] = &[
@@ -64,6 +66,14 @@ pub struct RichDef {
     /// For `defmethod`: namespace of the multimethod (resolved through the file's aliases).
     #[serde(skip)]
     pub target_ns: Option<String>,
+    /// Docstring of `defn`/`def`/`defmacro`/`defmulti`/`defprotocol` forms.
+    #[serde(skip)]
+    pub doc: Option<String>,
+    /// Byte span of the top-level form in its file.
+    #[serde(skip)]
+    pub start_byte: usize,
+    #[serde(skip)]
+    pub end_byte: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -207,13 +217,15 @@ fn parse_files(
     needles: Option<&[String]>,
 ) -> Result<Vec<ParsedFile>, String> {
     let files = collect_files(project_dir, cfg)?;
-    parse_paths(project_dir, &files, needles)
+    parse_paths(project_dir, &files, needles, false)
 }
 
+/// With `ignore_case`, `needles` must already be lowercase.
 fn parse_paths(
     project_dir: &Path,
     files: &[PathBuf],
     needles: Option<&[String]>,
+    ignore_case: bool,
 ) -> Result<Vec<ParsedFile>, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut order: Vec<(u64, usize)> = files
@@ -243,8 +255,15 @@ fn parse_paths(
                         let Ok(src) = fs::read_to_string(path) else {
                             continue;
                         };
-                        if needles.is_some_and(|ns| !ns.iter().any(|n| src.contains(n.as_str()))) {
-                            continue;
+                        if let Some(ns) = needles {
+                            let hay = if ignore_case {
+                                std::borrow::Cow::Owned(src.to_lowercase())
+                            } else {
+                                std::borrow::Cow::Borrowed(src.as_str())
+                            };
+                            if !ns.iter().any(|n| hay.contains(n.as_str())) {
+                                continue;
+                            }
                         }
                         let Some(tree) = parser.parse(&src, None) else {
                             continue;
@@ -538,8 +557,20 @@ fn extract_def(form: Node<'_>, src: &str, intel: &FileIntel) -> Option<RichDef> 
         source: node_text(form, src).to_string(),
         protocol_methods: Vec::new(),
         target_ns: None,
+        doc: None,
+        start_byte: form.start_byte(),
+        end_byte: form.end_byte(),
     };
     let rest = &items[2..];
+    let doc_allowed = match kind {
+        "def" | "defonce" => rest.len() >= 2,
+        "defn" | "defn-" | "defmacro" | "defmulti" | "defprotocol" => true,
+        _ => false,
+    };
+    if doc_allowed && let Some(d) = rest.first().filter(|n| n.kind() == "str_lit") {
+        let raw = node_text(*d, src);
+        def.doc = Some(raw.trim_matches('"').to_string());
+    }
     match kind {
         "defn" | "defn-" | "defmacro" => {
             def.signature = fn_signature(rest, src);
@@ -674,8 +705,8 @@ fn ns_summary_line(f: &FileIntel, test_ns: Option<&str>) -> String {
 }
 
 const CONTEXT_QUICK_REF: &str = "\
-Quick ref (tree-sitter, no JVM): `cljember code outline --ns <ns> --output text` | `cljember code show-def --symbols <ns/a>,<b> --output text` | `cljember code find-refs --symbol <ns/sym> --output text`
-Warm nREPL (already booting; do NOT run cold `clojure -M:test`): `cljember test run-changed --scope direct --output table` (fast inner loop, failing deftest inlined) | `cljember test run-namespaces --namespaces <ns> --output table` | `cljember test run-changed --output table` (all reverse dependents) | `cljember repl eval-code --code '<expr>' --ns <ns> --output table`
+Explore (tree-sitter, no JVM): `cljember code search --query <pat> --output text` | `cljember code outline --ns <ns> --output text` | `cljember code show-def --symbols <ns/a>,<b> --depth 1 --output text` (+1-hop callees) | `cljember code find-refs --symbol <ns/sym> --output text`
+Verify (warm nREPL preloading; do NOT run cold `clojure -M:test`): `cljember test run-changed --output table` (reloads changed ns, runs direct tests + clj-kondo, inlines failing deftest; `--scope affected` for all reverse dependents) | `cljember test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table` | `cljember repl eval-code --code '<expr>' --ns <ns> --output table`
 ";
 
 /// Compact Clojure project map for `SessionStart` context injection (at most `max_chars`).
@@ -690,7 +721,7 @@ pub fn build_repo_context(
     let files = collect_files(project_dir, cfg)?;
     let mut hasher = Sha256::new();
     hasher.update(format!(
-        "v2|{max_chars}|{}|{}\n",
+        "v4|{max_chars}|{}|{}\n",
         cfg.aliases.join(","),
         intel_paths(project_dir, cfg).join(",")
     ));
@@ -724,7 +755,7 @@ pub fn build_repo_context(
         return Ok(body.to_string());
     }
     let intel = ProjectIntel {
-        files: parse_paths(project_dir, &files, None)?
+        files: parse_paths(project_dir, &files, None, false)?
             .into_iter()
             .map(|p| p.intel)
             .collect(),
@@ -922,7 +953,7 @@ pub fn outline_namespace(
             })
             .filter(|p| p.is_file())
             .collect();
-        let guessed = parse_paths(project_dir, &guesses, None)?
+        let guessed = parse_paths(project_dir, &guesses, None, false)?
             .into_iter()
             .map(|p| p.intel)
             .find(|f| f.ns_name == target);
@@ -989,6 +1020,8 @@ pub struct DefSnippet {
     pub source: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// `primary` (requested), `callee` (called by a primary, `--depth`), or `test` (`--with-tests`).
+    pub relation: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1045,27 +1078,68 @@ fn def_location(d: &RichDef) -> String {
     )
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ShowDefOptions {
+    pub max_bytes: usize,
+    /// Callee hops to include (capped at [`MAX_SHOW_DEF_DEPTH`]).
+    pub depth: usize,
+    pub with_tests: bool,
+}
+
 pub fn show_defs(
     project_dir: &Path,
     cfg: &ProjectConfig,
     symbols: &[String],
     max_bytes: usize,
 ) -> Result<ShowDefsReport, String> {
+    show_defs_with(
+        project_dir,
+        cfg,
+        symbols,
+        &ShowDefOptions {
+            max_bytes,
+            ..Default::default()
+        },
+    )
+}
+
+/// `show-def` with optional callee expansion (`depth`) and related `deftest`s (`with_tests`).
+pub fn show_defs_with(
+    project_dir: &Path,
+    cfg: &ProjectConfig,
+    symbols: &[String],
+    opts: &ShowDefOptions,
+) -> Result<ShowDefsReport, String> {
+    let depth = opts.depth.min(MAX_SHOW_DEF_DEPTH);
     let needles: Vec<String> = symbols
         .iter()
         .map(|s| parse_def_target(s).name)
         .filter(|n| !n.is_empty())
         .collect();
+    // Callees live in files that never mention the primary symbol: scan everything then.
+    let needles = (depth == 0 && !opts.with_tests).then_some(needles.as_slice());
     let intel = ProjectIntel {
-        files: parse_files(project_dir, cfg, Some(&needles))?
+        files: parse_files(project_dir, cfg, needles)?
             .into_iter()
             .map(|p| p.intel)
             .collect(),
     };
-    Ok(show_defs_in(&intel, symbols, max_bytes))
+    show_defs_expanded(&intel, symbols, depth, opts.with_tests, opts.max_bytes)
 }
 
 pub fn show_defs_in(intel: &ProjectIntel, symbols: &[String], max_bytes: usize) -> ShowDefsReport {
+    let (matched, not_found) = match_primary_defs(intel, symbols);
+    let entries = matched
+        .into_iter()
+        .map(|(t, d)| (t, d, "primary"))
+        .collect();
+    render_def_snippets(entries, not_found, max_bytes)
+}
+
+fn match_primary_defs<'a>(
+    intel: &'a ProjectIntel,
+    symbols: &[String],
+) -> (Vec<(String, &'a RichDef)>, Vec<String>) {
     let mut seen: BTreeSet<(String, usize)> = BTreeSet::new();
     let mut matched: Vec<(String, &RichDef)> = Vec::new();
     let mut not_found = Vec::new();
@@ -1075,25 +1149,7 @@ pub fn show_defs_in(intel: &ProjectIntel, symbols: &[String], max_bytes: usize) 
             .files
             .iter()
             .flat_map(|f| f.defs.iter())
-            .filter(|d| {
-                let ns_ok = |ns: &str| t.ns.as_deref().is_none_or(|want| want == ns);
-                if d.kind == "defprotocol" && d.protocol_methods.contains(&t.name) {
-                    return t.dispatch.is_none() && ns_ok(&d.ns_name);
-                }
-                if d.name != t.name {
-                    return false;
-                }
-                if d.kind == "defmethod" {
-                    let ns = d.target_ns.as_deref().unwrap_or(&d.ns_name);
-                    let disp_ok = match (&t.dispatch, &d.dispatch) {
-                        (Some(w), Some(h)) => dispatch_matches(w, h),
-                        (Some(_), None) => false,
-                        (None, _) => true,
-                    };
-                    return disp_ok && (ns_ok(ns) || ns_ok(&d.ns_name));
-                }
-                t.dispatch.is_none() && ns_ok(&d.ns_name)
-            })
+            .filter(|d| def_matches_target(d, &t, true))
             .collect();
         hits.sort_by(|a, b| {
             let rank = |d: &RichDef| usize::from(d.kind == "defmethod");
@@ -1111,11 +1167,38 @@ pub fn show_defs_in(intel: &ProjectIntel, symbols: &[String], max_bytes: usize) 
             }
         }
     }
+    (matched, not_found)
+}
 
+fn def_matches_target(d: &RichDef, t: &DefTarget, protocol_methods: bool) -> bool {
+    let ns_ok = |ns: &str| t.ns.as_deref().is_none_or(|want| want == ns);
+    if protocol_methods && d.kind == "defprotocol" && d.protocol_methods.contains(&t.name) {
+        return t.dispatch.is_none() && ns_ok(&d.ns_name);
+    }
+    if d.name != t.name {
+        return false;
+    }
+    if d.kind == "defmethod" {
+        let ns = d.target_ns.as_deref().unwrap_or(&d.ns_name);
+        let disp_ok = match (&t.dispatch, &d.dispatch) {
+            (Some(w), Some(h)) => dispatch_matches(w, h),
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        return disp_ok && (ns_ok(ns) || ns_ok(&d.ns_name));
+    }
+    t.dispatch.is_none() && ns_ok(&d.ns_name)
+}
+
+fn render_def_snippets(
+    entries: Vec<(String, &RichDef, &str)>,
+    not_found: Vec<String>,
+    max_bytes: usize,
+) -> ShowDefsReport {
     let mut used = 0usize;
     let mut defs = Vec::new();
     let mut omitted = Vec::new();
-    for (target, d) in matched {
+    for (target, d, relation) in entries {
         let location = def_location(d);
         let overhead = location.len() + 2;
         let remaining = max_bytes.saturating_sub(used);
@@ -1123,7 +1206,11 @@ pub fn show_defs_in(intel: &ProjectIntel, symbols: &[String], max_bytes: usize) 
             omitted.push(location);
             continue;
         }
-        let (source, truncated) = cap_source_bytes(&d.source, remaining - overhead);
+        let mut cap = remaining - overhead;
+        if relation == "test" {
+            cap = cap.min(RELATED_TEST_MAX_BYTES);
+        }
+        let (source, truncated) = cap_source_bytes(&d.source, cap);
         used += overhead + source.len();
         defs.push(DefSnippet {
             target,
@@ -1137,6 +1224,7 @@ pub fn show_defs_in(intel: &ProjectIntel, symbols: &[String], max_bytes: usize) 
             end_line: d.end_line,
             source,
             truncated,
+            relation: relation.to_string(),
         });
     }
     ShowDefsReport {
@@ -1150,6 +1238,267 @@ pub fn show_defs_in(intel: &ProjectIntel, symbols: &[String], max_bytes: usize) 
         not_found,
     }
 }
+
+/// Symbols (`sym_lit` text) referenced in a form, in source order. Strings, comments,
+/// keywords, quoted forms, metadata, and CLJS-only reader-conditional branches are skipped.
+fn collect_symbols<'a>(node: Node<'a>, src: &'a str, out: &mut Vec<&'a str>) {
+    match node.kind() {
+        "sym_lit" => {
+            if let Some(s) = symbol_text(node, src) {
+                out.push(s);
+            }
+        }
+        "str_lit" | "num_lit" | "char_lit" | "nil_lit" | "bool_lit" | "regex_lit" | "comment"
+        | "dis_expr" | "kwd_lit" | "quoting_lit" => {}
+        _ => {
+            for c in forms(node, src) {
+                collect_symbols(c, src, out);
+            }
+        }
+    }
+}
+
+const LET_LIKE: &[&str] = &[
+    "let",
+    "loop",
+    "for",
+    "doseq",
+    "when-let",
+    "if-let",
+    "when-some",
+    "if-some",
+    "when-first",
+    "binding",
+    "with-open",
+    "with-redefs",
+    "dotimes",
+    "with-local-vars",
+];
+const FN_LIKE: &[&str] = &[
+    "fn",
+    "fn*",
+    "defn",
+    "defn-",
+    "defmacro",
+    "defmethod",
+    "letfn",
+];
+
+/// Unqualified symbols bound anywhere in a form: fn parameters (incl. destructuring) and the
+/// binding (even-position) side of `let`-like vectors.
+fn collect_bound_symbols<'a>(node: Node<'a>, src: &'a str, out: &mut BTreeSet<&'a str>) {
+    if matches!(node.kind(), "list_lit" | "anon_fn_lit") {
+        let items = forms(node, src);
+        match head_short(&items, src) {
+            Some(h) if LET_LIKE.contains(&h) => {
+                if let Some(v) = items.get(1).filter(|v| v.kind() == "vec_lit") {
+                    for (i, b) in forms(*v, src).into_iter().enumerate() {
+                        if i % 2 == 0 {
+                            let mut syms = Vec::new();
+                            collect_symbols(b, src, &mut syms);
+                            out.extend(syms);
+                        }
+                    }
+                }
+            }
+            Some(h) if FN_LIKE.contains(&h) => {
+                // Parameter vectors: direct `[..]` children or the first item of arity lists.
+                for it in &items[1..] {
+                    let params = match it.kind() {
+                        "vec_lit" => Some(*it),
+                        "list_lit" => forms(*it, src)
+                            .first()
+                            .copied()
+                            .filter(|v| v.kind() == "vec_lit"),
+                        _ => None,
+                    };
+                    if let Some(pv) = params {
+                        let mut syms = Vec::new();
+                        collect_symbols(pv, src, &mut syms);
+                        out.extend(syms);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if matches!(
+        node.kind(),
+        "str_lit" | "comment" | "dis_expr" | "kwd_lit" | "quoting_lit" | "sym_lit"
+    ) {
+        return;
+    }
+    for c in forms(node, src) {
+        collect_bound_symbols(c, src, out);
+    }
+}
+
+/// Distinct symbols referenced by a definition's source (re-parsed in isolation), excluding
+/// unqualified locals (parameters and `let`-style bindings) that would shadow vars.
+fn def_symbols(parser: &mut Parser, source: &str) -> Vec<String> {
+    let Some(tree) = parser.parse(source, None) else {
+        return Vec::new();
+    };
+    let mut syms = Vec::new();
+    collect_symbols(tree.root_node(), source, &mut syms);
+    let mut bound = BTreeSet::new();
+    collect_bound_symbols(tree.root_node(), source, &mut bound);
+    bound.remove("&");
+    let mut seen = BTreeSet::new();
+    syms.into_iter()
+        .filter(|s| !bound.contains(s))
+        .filter(|s| seen.insert(*s))
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_core_ns(ns: &str) -> bool {
+    ["clojure.", "cljs.", "java.", "javax."]
+        .iter()
+        .any(|p| ns.starts_with(p))
+        || ns == "clojure"
+}
+
+/// Candidate `(namespace, name)` targets of a symbol as written in `file`.
+fn symbol_candidates(file: &FileIntel, sym: &str) -> Vec<(String, String)> {
+    let (ns_part, name) = split_sym(sym);
+    if name.is_empty() || name.starts_with('.') || name.ends_with('.') {
+        return Vec::new();
+    }
+    match ns_part {
+        Some(a) => vec![(file.resolve_alias(a), name.to_string())],
+        None => {
+            if let Some(ns) = file.refers.get(name) {
+                return vec![(ns.clone(), name.to_string())];
+            }
+            let mut out = vec![(file.ns_name.clone(), name.to_string())];
+            out.extend(
+                file.refer_all
+                    .iter()
+                    .map(|ns| (ns.clone(), name.to_string())),
+            );
+            out
+        }
+    }
+}
+
+fn show_defs_expanded(
+    intel: &ProjectIntel,
+    symbols: &[String],
+    depth: usize,
+    with_tests: bool,
+    max_bytes: usize,
+) -> Result<ShowDefsReport, String> {
+    let (matched, not_found) = match_primary_defs(intel, symbols);
+    let file_by_path: BTreeMap<&str, &FileIntel> = intel
+        .files
+        .iter()
+        .map(|f| (f.rel_path.as_str(), f))
+        .collect();
+    // Callable top-level defs and protocol methods by `(ns, name)`.
+    let mut index: BTreeMap<(String, String), &RichDef> = BTreeMap::new();
+    for f in intel.files.iter().filter(|f| !is_core_ns(&f.ns_name)) {
+        for d in &f.defs {
+            if matches!(d.kind.as_str(), "defmethod" | "deftest" | "defspec") {
+                continue;
+            }
+            index
+                .entry((f.ns_name.clone(), d.name.clone()))
+                .or_insert(d);
+            for m in &d.protocol_methods {
+                index.entry((f.ns_name.clone(), m.clone())).or_insert(d);
+            }
+        }
+    }
+    let mut parser = new_parser()?;
+    let mut seen: BTreeSet<(String, usize)> = matched
+        .iter()
+        .map(|(_, d)| (d.rel_path.clone(), d.start_line))
+        .collect();
+    let mut entries: Vec<(String, &RichDef, &str)> = matched
+        .iter()
+        .map(|(t, d)| (t.clone(), *d, "primary"))
+        .collect();
+
+    let mut frontier: Vec<&RichDef> = matched.iter().map(|(_, d)| *d).collect();
+    for _ in 0..depth {
+        let mut next = Vec::new();
+        for d in &frontier {
+            let Some(file) = file_by_path.get(d.rel_path.as_str()) else {
+                continue;
+            };
+            for sym in def_symbols(&mut parser, &d.source) {
+                let callee = symbol_candidates(file, &sym)
+                    .into_iter()
+                    .filter(|(ns, _)| !is_core_ns(ns))
+                    .find_map(|key| index.get(&key).copied());
+                if let Some(c) = callee
+                    && seen.insert((c.rel_path.clone(), c.start_line))
+                {
+                    entries.push((format!("{}/{}", c.ns_name, c.name), c, "callee"));
+                    next.push(c);
+                }
+            }
+        }
+        frontier = next;
+    }
+
+    if with_tests && !matched.is_empty() {
+        let primaries: BTreeSet<(String, String)> = matched
+            .iter()
+            .flat_map(|(_, d)| {
+                let ns = d.target_ns.clone().unwrap_or_else(|| d.ns_name.clone());
+                let mut keys = vec![(ns, d.name.clone())];
+                keys.extend(
+                    d.protocol_methods
+                        .iter()
+                        .map(|m| (d.ns_name.clone(), m.clone())),
+                );
+                keys
+            })
+            .collect();
+        let primary_ns: BTreeSet<&str> = primaries.iter().map(|(ns, _)| ns.as_str()).collect();
+        let mut candidates: Vec<(usize, &RichDef)> = Vec::new();
+        for f in intel.files.iter().filter(|f| f.is_test) {
+            let preferred = primary_ns
+                .iter()
+                .any(|ns| f.ns_name == format!("{ns}-test") || f.ns_name == format!("{ns}-tests"));
+            for d in f
+                .defs
+                .iter()
+                .filter(|d| matches!(d.kind.as_str(), "deftest" | "defspec"))
+            {
+                if !primaries.iter().any(|(_, n)| d.source.contains(n.as_str())) {
+                    continue;
+                }
+                let refs = def_symbols(&mut parser, &d.source).iter().any(|sym| {
+                    symbol_candidates(f, sym)
+                        .iter()
+                        .any(|k| primaries.contains(k))
+                });
+                if refs {
+                    candidates.push((usize::from(!preferred), d));
+                }
+            }
+        }
+        // Counterpart test namespaces first, then the smallest (most focused) tests.
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.source.len().cmp(&b.1.source.len()))
+                .then_with(|| a.1.rel_path.cmp(&b.1.rel_path))
+                .then_with(|| a.1.start_line.cmp(&b.1.start_line))
+        });
+        for (_, d) in candidates.into_iter().take(MAX_RELATED_TESTS) {
+            if seen.insert((d.rel_path.clone(), d.start_line)) {
+                entries.push((format!("{}/{}", d.ns_name, d.name), d, "test"));
+            }
+        }
+    }
+    Ok(render_def_snippets(entries, not_found, max_bytes))
+}
+
+const MAX_RELATED_TESTS: usize = 3;
+const RELATED_TEST_MAX_BYTES: usize = 4096;
 
 /// Cap `source` to `max` bytes at a line boundary, appending a truncation marker.
 fn cap_source_bytes(source: &str, max: usize) -> (String, bool) {
@@ -1176,7 +1525,16 @@ fn cap_source_bytes(source: &str, max: usize) -> (String, bool) {
 pub fn render_show_defs_text(r: &ShowDefsReport) -> String {
     let mut out = String::new();
     for d in &r.defs {
-        out.push_str(&format!(";; {}\n{}\n", d.location, d.source.trim_end()));
+        let tag = match d.relation.as_str() {
+            "callee" => "# callee ",
+            "test" => "# test ",
+            _ => "",
+        };
+        out.push_str(&format!(
+            ";; {tag}{}\n{}\n",
+            d.location,
+            d.source.trim_end()
+        ));
     }
     for o in &r.omitted {
         out.push_str(&format!(";; omitted (max-bytes): {o}\n"));
@@ -1583,5 +1941,568 @@ pub fn failing_test_snippets(file: &FileIntel, output: &str) -> Vec<FailingTestS
                 source,
             }
         })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Search definitions
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SearchHit {
+    pub ns_name: String,
+    pub name: String,
+    pub kind: String,
+    pub file: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub signature: String,
+    /// `name`, `symbol`, `doc`, or `body`.
+    pub matched: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SearchReport {
+    pub status: String,
+    pub query: String,
+    pub total: usize,
+    pub truncated: bool,
+    pub hits: Vec<SearchHit>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchOptions {
+    pub query: String,
+    pub ns_prefix: Option<String>,
+    pub kind: Option<String>,
+    pub limit: usize,
+}
+
+/// Case-insensitive definition search: exact name > name / `ns/name` substring > docstring > body.
+pub fn search_defs(
+    project_dir: &Path,
+    cfg: &ProjectConfig,
+    opts: &SearchOptions,
+) -> Result<SearchReport, String> {
+    let q = opts.query.trim().to_lowercase();
+    if q.is_empty() {
+        return Err("--query must not be empty".to_string());
+    }
+    // A qualified `ns/name` query only appears verbatim in the file as its name part.
+    let needle = match q.rsplit_once('/') {
+        Some((_, name)) if !name.is_empty() => name.to_string(),
+        _ => q.clone(),
+    };
+    let files = collect_files(project_dir, cfg)?;
+    let parsed = parse_paths(
+        project_dir,
+        &files,
+        Some(std::slice::from_ref(&needle)),
+        true,
+    )?;
+    let intel = ProjectIntel {
+        files: parsed.into_iter().map(|p| p.intel).collect(),
+    };
+    Ok(search_defs_in(&intel, opts))
+}
+
+pub fn search_defs_in(intel: &ProjectIntel, opts: &SearchOptions) -> SearchReport {
+    let q = opts.query.trim().to_lowercase();
+    let mut scored: Vec<((u8, bool), SearchHit)> = Vec::new();
+    for f in &intel.files {
+        if opts
+            .ns_prefix
+            .as_deref()
+            .is_some_and(|p| !f.ns_name.starts_with(p))
+        {
+            continue;
+        }
+        for d in &f.defs {
+            if opts.kind.as_deref().is_some_and(|k| k != d.kind) {
+                continue;
+            }
+            let name = d.name.to_lowercase();
+            let qualified = format!("{}/{}", d.ns_name, d.name).to_lowercase();
+            let (rank, matched, snippet) = if name == q {
+                (0, "name", None)
+            } else if name.contains(&q) || qualified.contains(&q) {
+                (1, "symbol", None)
+            } else if d
+                .doc
+                .as_deref()
+                .is_some_and(|x| x.to_lowercase().contains(&q))
+            {
+                (2, "doc", None)
+            } else if d.source.to_lowercase().contains(&q) {
+                let line = d
+                    .source
+                    .lines()
+                    .find(|l| l.to_lowercase().contains(&q))
+                    .unwrap_or("");
+                (3, "body", Some(truncate_chars(line.trim(), 120)))
+            } else {
+                continue;
+            };
+            scored.push((
+                (rank, f.is_test),
+                SearchHit {
+                    ns_name: d.target_ns.clone().unwrap_or_else(|| d.ns_name.clone()),
+                    name: d.name.clone(),
+                    kind: d.kind.clone(),
+                    file: d.rel_path.clone(),
+                    start_line: d.start_line,
+                    end_line: d.end_line,
+                    signature: d.signature.clone(),
+                    matched: matched.to_string(),
+                    snippet,
+                },
+            ));
+        }
+    }
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.ns_name.cmp(&b.1.ns_name))
+            .then_with(|| a.1.file.cmp(&b.1.file))
+            .then_with(|| a.1.start_line.cmp(&b.1.start_line))
+    });
+    let total = scored.len();
+    let limit = opts.limit.max(1);
+    SearchReport {
+        status: "OK".to_string(),
+        query: opts.query.clone(),
+        total,
+        truncated: total > limit,
+        hits: scored.into_iter().take(limit).map(|(_, h)| h).collect(),
+    }
+}
+
+pub fn render_search_text(r: &SearchReport) -> String {
+    let mut out = format!(
+        "{} defs match {:?}{}\n",
+        r.total,
+        r.query,
+        if r.truncated {
+            format!(", showing {}", r.hits.len())
+        } else {
+            String::new()
+        }
+    );
+    for h in &r.hits {
+        let sig = if h.signature.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", truncate_chars(&h.signature, 80))
+        };
+        out.push_str(&format!(
+            "{}/{} ({}:L{}-L{}) {}{sig}\n",
+            h.ns_name, h.name, h.file, h.start_line, h.end_line, h.kind
+        ));
+        if let Some(s) = &h.snippet {
+            out.push_str(&format!("    | {s}\n"));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. Syntax diagnostics and structural definition replacement
+// ---------------------------------------------------------------------------------------------
+
+/// Delimiter balance of Clojure source, skipping strings, comments, and character literals.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DelimiterBalance {
+    /// Opened/closed counts for `(`/`)`, `[`/`]`, `{`/`}`.
+    pub counts: [(usize, usize); 3],
+    /// Unclosed openers: `(delimiter, line, col)` (1-based).
+    pub unclosed: Vec<(char, usize, usize)>,
+    /// Unexpected or mismatched closers: `(delimiter, line, col)`.
+    pub unexpected: Vec<(char, usize, usize)>,
+}
+
+pub fn delimiter_balance(src: &str) -> DelimiterBalance {
+    let mut bal = DelimiterBalance::default();
+    let mut stack: Vec<(char, usize, usize)> = Vec::new();
+    let (mut line, mut col) = (1usize, 0usize);
+    let mut chars = src.chars().peekable();
+    let advance = |c: char, line: &mut usize, col: &mut usize| {
+        if c == '\n' {
+            *line += 1;
+            *col = 0;
+        } else {
+            *col += 1;
+        }
+    };
+    while let Some(c) = chars.next() {
+        advance(c, &mut line, &mut col);
+        match c {
+            ';' => {
+                while let Some(&n) = chars.peek() {
+                    if n == '\n' {
+                        break;
+                    }
+                    chars.next();
+                    advance(n, &mut line, &mut col);
+                }
+            }
+            '"' => {
+                while let Some(n) = chars.next() {
+                    advance(n, &mut line, &mut col);
+                    if n == '\\' {
+                        if let Some(e) = chars.next() {
+                            advance(e, &mut line, &mut col);
+                        }
+                    } else if n == '"' {
+                        break;
+                    }
+                }
+            }
+            '\\' => {
+                if let Some(n) = chars.next() {
+                    advance(n, &mut line, &mut col);
+                }
+            }
+            '(' | '[' | '{' => {
+                let i = "([{".find(c).unwrap_or(0);
+                bal.counts[i].0 += 1;
+                stack.push((c, line, col));
+            }
+            ')' | ']' | '}' => {
+                let i = ")]}".find(c).unwrap_or(0);
+                bal.counts[i].1 += 1;
+                let want = ['(', '[', '{'][i];
+                match stack.last() {
+                    Some((open, _, _)) if *open == want => {
+                        stack.pop();
+                    }
+                    _ => bal.unexpected.push((c, line, col)),
+                }
+            }
+            _ => {}
+        }
+    }
+    bal.unclosed = stack;
+    bal
+}
+
+/// `None` when `src` parses without errors; otherwise a one-line diagnostic with up to 5
+/// tree-sitter error/missing positions and the delimiter balance.
+pub fn syntax_diagnostics(src: &str) -> Result<Option<String>, String> {
+    let mut parser = new_parser()?;
+    let tree = parser
+        .parse(src, None)
+        .ok_or_else(|| "failed to parse source".to_string())?;
+    if !tree.root_node().has_error() {
+        return Ok(None);
+    }
+    let mut errors = Vec::new();
+    collect_error_nodes(tree.root_node(), &mut errors);
+    let bal = delimiter_balance(src);
+    let mut parts = Vec::new();
+    for (open, l, c) in bal.unclosed.iter().rev().take(3) {
+        parts.push(format!("unclosed `{open}` opened at {l}:{c}"));
+    }
+    for (close, l, c) in bal.unexpected.iter().take(3) {
+        parts.push(format!("unmatched `{close}` at {l}:{c}"));
+    }
+    if !errors.is_empty() {
+        parts.push(format!("parse errors at {}", errors.join(", ")));
+    }
+    let [p, b, br] = bal.counts;
+    parts.push(format!(
+        "balance: ( {} vs ) {}, [ {} vs ] {}, {{ {} vs }} {}",
+        p.0, p.1, b.0, b.1, br.0, br.1
+    ));
+    Ok(Some(parts.join("; ")))
+}
+
+fn collect_error_nodes(node: Node<'_>, out: &mut Vec<String>) {
+    if out.len() >= 5 {
+        return;
+    }
+    if node.is_missing() {
+        let p = node.start_position();
+        out.push(format!(
+            "{}:{} (missing `{}`)",
+            p.row + 1,
+            p.column + 1,
+            node.kind()
+        ));
+        return;
+    }
+    if node.is_error() {
+        let p = node.start_position();
+        out.push(format!("{}:{}", p.row + 1, p.column + 1));
+    }
+    if !node.has_error() {
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_error_nodes(child, out);
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ReplaceDefReport {
+    pub status: String,
+    pub file: String,
+    pub symbol: String,
+    pub old_lines: String,
+    pub new_lines: String,
+}
+
+/// `replace-def` failure: `Target` (bad code / ambiguous or missing symbol; nothing written) or
+/// `Host` (I/O and parser setup).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplaceDefError {
+    Target(String),
+    Host(String),
+}
+
+/// Replace exactly one top-level definition with `code`, verifying that both the replacement
+/// and the spliced file parse without errors before atomically writing the file.
+pub fn replace_def(
+    project_dir: &Path,
+    cfg: &ProjectConfig,
+    symbol: &str,
+    code: &str,
+    file: Option<&str>,
+) -> Result<ReplaceDefReport, ReplaceDefError> {
+    use ReplaceDefError::{Host, Target};
+    if let Some(diag) = syntax_diagnostics(code).map_err(Host)? {
+        return Err(Target(format!(
+            "replacement code has syntax errors (file not modified): {diag}"
+        )));
+    }
+    let mut parser = new_parser().map_err(Host)?;
+    let code_tree = parser
+        .parse(code, None)
+        .ok_or_else(|| Host("failed to parse replacement code".to_string()))?;
+    if forms(code_tree.root_node(), code).is_empty() {
+        return Err(Target(
+            "replacement code contains no top-level form (file not modified)".to_string(),
+        ));
+    }
+    let t = parse_def_target(symbol);
+    if t.name.is_empty() {
+        return Err(Target(format!("invalid --symbol: {symbol}")));
+    }
+    let paths: Vec<PathBuf> = match file {
+        Some(f) => {
+            let p = if Path::new(f).is_absolute() {
+                PathBuf::from(f)
+            } else {
+                project_dir.join(f)
+            };
+            if !p.is_file() {
+                return Err(Target(format!("file not found: {f}")));
+            }
+            vec![p]
+        }
+        None => collect_files(project_dir, cfg).map_err(Host)?,
+    };
+    let parsed = parse_paths(
+        project_dir,
+        &paths,
+        Some(std::slice::from_ref(&t.name)),
+        false,
+    )
+    .map_err(Host)?;
+    let mut hits: Vec<(&ParsedFile, &RichDef)> = parsed
+        .iter()
+        .flat_map(|p| p.intel.defs.iter().map(move |d| (p, d)))
+        .filter(|(_, d)| def_matches_target(d, &t, false))
+        .collect();
+    // Without a dispatch value, `ns/multi` names the `defmulti`, not its `defmethod`s.
+    if t.dispatch.is_none() && hits.iter().any(|(_, d)| d.kind != "defmethod") {
+        hits.retain(|(_, d)| d.kind != "defmethod");
+    }
+    let (pf, d) = match hits.as_slice() {
+        [one] => *one,
+        [] => {
+            return Err(Target(format!(
+                "no top-level definition matches {symbol} (file not modified)"
+            )));
+        }
+        many => {
+            let cands: Vec<String> = many.iter().map(|(_, d)| def_location(d)).collect();
+            return Err(Target(format!(
+                "{symbol} is ambiguous ({} matches; pass --file or ns/name[:dispatch]):\n{}",
+                many.len(),
+                cands.join("\n")
+            )));
+        }
+    };
+    let path = paths
+        .iter()
+        .find(|p| rel_path_of(project_dir, p) == pf.intel.rel_path)
+        .cloned()
+        .ok_or_else(|| Host(format!("lost path for {}", pf.intel.rel_path)))?;
+    let replacement = code.trim_matches(|c: char| c == '\n' || c == '\r');
+    let replacement = replacement.trim_end();
+    let mut spliced = String::with_capacity(pf.src.len() + replacement.len());
+    spliced.push_str(&pf.src[..d.start_byte]);
+    spliced.push_str(replacement);
+    spliced.push_str(&pf.src[d.end_byte..]);
+    if let Some(diag) = syntax_diagnostics(&spliced).map_err(Host)? {
+        return Err(Target(format!(
+            "spliced file {} would have syntax errors (file not modified): {diag}",
+            pf.intel.rel_path
+        )));
+    }
+    atomic_write(&path, &spliced).map_err(Host)?;
+    let new_start = d.start_line;
+    let new_end = new_start + replacement.matches('\n').count();
+    Ok(ReplaceDefReport {
+        status: "OK".to_string(),
+        file: pf.intel.rel_path.clone(),
+        symbol: def_label(d),
+        old_lines: format!("L{}-L{}", d.start_line, d.end_line),
+        new_lines: format!("L{new_start}-L{new_end}"),
+    })
+}
+
+/// Write via a sibling temp file + rename, preserving the original file's permissions.
+fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.cljember-{}.tmp", std::process::id()));
+    let perms = fs::metadata(path).ok().map(|m| m.permissions());
+    fs::write(&tmp, contents).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    if let Some(p) = perms {
+        let _ = fs::set_permissions(&tmp, p);
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!(
+            "failed to rename {} -> {}: {e}",
+            tmp.display(),
+            path.display()
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// 7. Hub namespaces (background preload)
+// ---------------------------------------------------------------------------------------------
+
+/// Text of the file's leading `(ns ...)` form (balanced, string/comment/char aware).
+fn ns_form_slice(src: &str) -> Option<&str> {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b';' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'(' if src[i + 1..].starts_with("ns")
+                && src[i + 3..].starts_with(|c: char| c.is_whitespace()) =>
+            {
+                let bal_end = balanced_end(&src[i..])?;
+                return Some(&src[i..i + bal_end]);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Byte length of the balanced form starting at `s[0]`.
+fn balanced_end(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut it = s.char_indices();
+    while let Some((i, c)) = it.next() {
+        match c {
+            ';' => {
+                for (_, n) in it.by_ref() {
+                    if n == '\n' {
+                        break;
+                    }
+                }
+            }
+            '"' => {
+                while let Some((_, n)) = it.next() {
+                    if n == '\\' {
+                        it.next();
+                    } else if n == '"' {
+                        break;
+                    }
+                }
+            }
+            '\\' => {
+                it.next();
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i + c.len_utf8());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Up to `limit` non-test source namespaces with the most in-project dependents, parsing only
+/// each file's `ns` form. Used to warm the JVM in the background right after nREPL starts.
+pub fn hub_namespaces(project_dir: &Path, cfg: &ProjectConfig, limit: usize) -> Vec<String> {
+    let Ok(files) = collect_files(project_dir, cfg) else {
+        return Vec::new();
+    };
+    let Ok(mut parser) = new_parser() else {
+        return Vec::new();
+    };
+    let mut intels = Vec::new();
+    for path in &files {
+        let Ok(src) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Some(ns_src) = ns_form_slice(&src) else {
+            continue;
+        };
+        let Some(tree) = parser.parse(ns_src, None) else {
+            continue;
+        };
+        let rel = rel_path_of(project_dir, path);
+        if let Some(intel) = analyze_tree(&rel, ns_src, &tree) {
+            intels.push(intel);
+        }
+    }
+    let is_test =
+        |f: &FileIntel| f.is_test || f.ns_name.ends_with("-test") || f.ns_name.ends_with("-tests");
+    let candidates: BTreeSet<&str> = intels
+        .iter()
+        .filter(|f| !is_test(f) && !is_core_ns(&f.ns_name))
+        .map(|f| f.ns_name.as_str())
+        .collect();
+    let mut indegree: BTreeMap<&str, usize> = BTreeMap::new();
+    for f in &intels {
+        let reqs: BTreeSet<&str> = f.requires.iter().map(|r| r.ns.as_str()).collect();
+        for r in reqs {
+            if r != f.ns_name && candidates.contains(r) {
+                *indegree.entry(r).or_default() += 1;
+            }
+        }
+    }
+    let mut ranked: Vec<(&str, usize)> = indegree.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(ns, _)| ns.to_string())
         .collect()
 }

@@ -98,8 +98,26 @@ pub struct EvalReport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestScope {
+    /// Direct tests only, or every affected test namespace when no direct test exists.
+    Smart,
+    /// Direct tests first, then every other affected test namespace.
     Affected,
+    /// Direct tests only.
     Direct,
+}
+
+/// Test namespaces to run for `scope` (`(direct, indirect)` to run, plus skipped ones).
+pub fn select_scoped_tests(
+    scope: TestScope,
+    direct: Vec<String>,
+    indirect: Vec<String>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    match scope {
+        TestScope::Affected => (direct, indirect, Vec::new()),
+        TestScope::Direct => (direct, Vec::new(), indirect),
+        TestScope::Smart if direct.is_empty() => (Vec::new(), indirect, Vec::new()),
+        TestScope::Smart => (direct, Vec::new(), indirect),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +142,8 @@ pub struct RunChangedOptions {
 pub struct RunNamespacesOptions {
     pub project_dir: std::path::PathBuf,
     pub namespaces: Vec<String>,
+    /// Specific `deftest` vars (`ns/name`) to run instead of whole namespaces.
+    pub vars: Vec<String>,
     pub explicit_aliases: Vec<String>,
     pub reload: bool,
     pub fresh_session: bool,
@@ -319,6 +339,7 @@ pub fn execute_eval(opts: &EvalOptions) -> Result<EvalReport, String> {
         &mut warnings,
     )?;
     let mut client = NreplClient::connect(session.port, Duration::from_millis(opts.timeout_ms))?;
+    await_preload(&mut client, opts.timeout_ms, &mut warnings)?;
     let (reloaded, sync_err) = match (&sync, &graph) {
         (Some(sync), Some(graph)) => reload_stale_tree(
             &mut client,
@@ -498,26 +519,33 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
     };
 
     let (direct_tests, indirect_tests) = partition_direct_tests(&plan.affected_tests, &changed_ns);
-    let direct_only = opts.scope == TestScope::Direct && !direct_tests.is_empty();
+    let (run_direct, indirect_tests, mut skipped_tests) =
+        select_scoped_tests(opts.scope, direct_tests.clone(), indirect_tests);
+    // Only the tests that may run are force-(re)loaded; skipped ones reload only if loaded.
+    let runnable: Vec<String> = run_direct
+        .iter()
+        .chain(indirect_tests.iter())
+        .cloned()
+        .collect();
 
     let mut client = NreplClient::connect(session.port, Duration::from_millis(opts.timeout_ms))?;
+    await_preload(&mut client, opts.timeout_ms, &mut warnings)?;
     let (reload_ms, reload_err) = reload_via_nrepl(
         &mut client,
         &removed_ns,
         &unmap_pairs,
         &changed_ns,
         &plan.reload_order,
-        &plan.affected_tests,
+        &runnable,
         opts.max_bytes,
     )?;
     let mut test_results = Vec::new();
-    let mut skipped_tests = Vec::new();
     let t_test = Instant::now();
     if reload_err.is_none() {
-        test_results = run_tests_serial(&mut client, &direct_tests, opts.max_bytes)?;
+        test_results = run_tests_serial(&mut client, &run_direct, opts.max_bytes)?;
         let direct_failed = test_results.iter().any(|r| r.status != "ok");
-        if direct_only {
-            skipped_tests = indirect_tests;
+        if indirect_tests.is_empty() {
+            // Nothing else to run.
         } else if opts.fail_fast && direct_failed {
             if !indirect_tests.is_empty() {
                 warnings.push(format!(
@@ -525,7 +553,7 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
                     indirect_tests.len()
                 ));
             }
-            skipped_tests = indirect_tests;
+            skipped_tests.extend(indirect_tests);
         } else if indirect_tests.len() > 1 {
             let mut parallel = run_tests_parallel(
                 &mut client,
@@ -572,8 +600,18 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
         if reload_err.is_none() {
             match sync {
                 Some(sync) => {
-                    let hashes = if opts.explicit_paths.is_empty() || st.file_hashes.is_empty() {
+                    let hashes = if opts.explicit_paths.is_empty() {
                         sync.curr_hashes
+                    } else if st.file_hashes.is_empty() {
+                        // First sync with --paths: files edited since spawn that were not
+                        // reloaded stay unrecorded, so the next command still reloads them.
+                        let mut h = sync.curr_hashes;
+                        for rel in &sync.diff.changed_files {
+                            if !changed_files.contains(rel) {
+                                h.remove(rel);
+                            }
+                        }
+                        h
                     } else {
                         // Only the explicit paths (and deletions) were reloaded; keep the old
                         // hashes for the rest so their pending changes are still detected.
@@ -650,9 +688,17 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
         opts.idle_ttl_sec,
         &mut warnings,
     )?;
-    let explicit_set: BTreeSet<String> = opts.namespaces.iter().cloned().collect();
     let _ = (opts.max_length, opts.max_depth);
+    let vars_by_ns = group_vars_by_ns(&opts.vars)?;
+    let mut namespaces = opts.namespaces.clone();
+    for ns in vars_by_ns.keys() {
+        if !namespaces.contains(ns) {
+            namespaces.push(ns.clone());
+        }
+    }
+    let explicit_set: BTreeSet<String> = namespaces.iter().cloned().collect();
     let mut client = NreplClient::connect(session.port, Duration::from_millis(opts.timeout_ms))?;
+    await_preload(&mut client, opts.timeout_ms, &mut warnings)?;
     let t_sync = Instant::now();
     let (mut reload_list, sync_err) = match (&sync, &graph) {
         (Some(sync), Some(graph)) => reload_stale_tree(
@@ -669,7 +715,7 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
         (0, sync_err)
     } else {
         let explicit_reload = if opts.reload {
-            opts.namespaces.clone()
+            namespaces.clone()
         } else {
             Vec::new()
         };
@@ -679,7 +725,7 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
             &[],
             &explicit_set,
             &explicit_reload,
-            &opts.namespaces,
+            &namespaces,
             opts.max_bytes,
         )?;
         for ns in explicit_reload {
@@ -697,10 +743,19 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
         let _ = save_state(&state_path, st);
     }
     let t_test = Instant::now();
-    let mut test_results = if reload_err.is_none() {
-        run_tests_serial(&mut client, &opts.namespaces, opts.max_bytes)?
-    } else {
+    let mut test_results = if reload_err.is_some() {
         Vec::new()
+    } else if vars_by_ns.is_empty() {
+        run_tests_serial(&mut client, &namespaces, opts.max_bytes)?
+    } else {
+        let mut out = Vec::new();
+        for ns in &namespaces {
+            out.extend(match vars_by_ns.get(ns) {
+                Some(vars) => run_test_vars(&mut client, ns, vars, opts.max_bytes)?,
+                None => run_tests_serial(&mut client, std::slice::from_ref(ns), opts.max_bytes)?,
+            });
+        }
+        out
     };
     let test_ms = t_test.elapsed().as_millis() as u64;
     attach_failing_test_sources(&opts.project_dir, &cfg, &mut test_results);
@@ -727,7 +782,7 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
         changed_namespaces: Vec::new(),
         reloaded_namespaces: reload_list,
         unmapped_symbols: Vec::new(),
-        affected_test_namespaces: opts.namespaces.clone(),
+        affected_test_namespaces: namespaces,
         direct_test_namespaces: Vec::new(),
         skipped_test_namespaces: Vec::new(),
         reload_duration_ms: reload_ms,
@@ -811,6 +866,24 @@ fn ensure_synced_session(
     let curr_head = current_git_head(project_dir);
     let mut diff = TreeSyncDiff::default();
     if let Some(st) = &state_opt
+        && st.file_hashes.is_empty()
+    {
+        // First sync of a freshly spawned daemon: its background preload may have loaded
+        // source files that were edited after the JVM was spawned. Those are stale; reloads
+        // stay guarded by `find-ns`, so unloaded namespaces are untouched. Never recycles.
+        diff.changed_files = files_modified_since(project_dir, graph, st.started_at_ms);
+        return Ok((
+            session,
+            state_opt,
+            state_path,
+            Some(WorkspaceSync {
+                curr_hashes,
+                curr_head,
+                diff,
+            }),
+        ));
+    }
+    if let Some(st) = &state_opt
         && !st.file_hashes.is_empty()
     {
         diff = diff_workspace_hashes(
@@ -856,6 +929,22 @@ fn ensure_synced_session(
             diff,
         }),
     ))
+}
+
+/// Source files of the graph modified at or after `since_ms` (Unix epoch milliseconds).
+fn files_modified_since(project_dir: &Path, graph: &ProjectNsGraph, since_ms: u64) -> Vec<String> {
+    graph
+        .ns_by_rel_path
+        .keys()
+        .filter(|rel| {
+            std::fs::metadata(project_dir.join(rel))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|d| d.as_millis() as u64 >= since_ms)
+        })
+        .cloned()
+        .collect()
 }
 
 fn namespaces_for_files(graph: &ProjectNsGraph, files: &[String]) -> BTreeSet<String> {
@@ -1213,4 +1302,123 @@ fn run_tests_parallel(
 
 fn unquote_clojure_string(s: &str) -> String {
     serde_json::from_str::<String>(s).unwrap_or_else(|_| s.to_string())
+}
+
+/// Block until the managed daemon's background hub-namespace preload (started right after the
+/// nREPL server boots) finishes, so it never races a `:reload` of an edited file.
+fn await_preload(
+    client: &mut NreplClient,
+    timeout_ms: u64,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    let wait_ms = timeout_ms.saturating_sub(2000).max(5000);
+    let expr = format!(
+        "(if-let [v (resolve 'user/__cljember-preload)] \
+           (if (identical? (deref @v {wait_ms} ::timeout) ::timeout) \"timeout\" \"ok\") \
+           \"none\")"
+    );
+    let resp = client.eval(&expr, Some("user"), 256)?;
+    if resp
+        .values
+        .last()
+        .is_some_and(|v| unquote_clojure_string(v) == "timeout")
+    {
+        warnings.push(format!(
+            "Background namespace preload still running after {wait_ms} ms; reloads may race it."
+        ));
+    }
+    Ok(())
+}
+
+fn is_symbol_like(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '(' | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '"'
+                        | ';'
+                        | '\\'
+                        | '\''
+                        | '`'
+                        | '~'
+                        | '@'
+                        | '^'
+                        | ','
+                )
+        })
+}
+
+/// Group `ns/name` test vars by namespace (order of first appearance kept per namespace).
+fn group_vars_by_ns(vars: &[String]) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for v in vars.iter().map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        let Some((ns, name)) = v.rsplit_once('/') else {
+            return Err(format!("--vars entry must be ns/test-name: {v}"));
+        };
+        if !is_symbol_like(ns) || !is_symbol_like(name) {
+            return Err(format!("invalid --vars entry: {v}"));
+        }
+        let list = out.entry(ns.to_string()).or_default();
+        if !list.iter().any(|x| x == v) {
+            list.push(v.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Run specific `deftest` vars of one namespace via `clojure.test/test-vars` (fixtures
+/// included), with the same summary/output shape as a whole-namespace run.
+fn run_test_vars(
+    client: &mut NreplClient,
+    tns: &str,
+    vars: &[String],
+    max_bytes: usize,
+) -> Result<Vec<TestNsResult>, String> {
+    let var_syms = vars
+        .iter()
+        .map(|v| format!("'{v}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let expr = format!(
+        "(do (require 'clojure.test) \
+           (let [sw (java.io.StringWriter.) \
+                 res (try \
+                       (require 'clojure.string) \
+                       (when-not (find-ns '{tns}) (require '{tns})) \
+                       (let [syms [{var_syms}] \
+                             missing (remove resolve syms)] \
+                         (when (seq missing) \
+                           (throw (ex-info (str \"No such test var(s): \" (clojure.string/join \", \" missing)) {{}}))) \
+                         (binding [clojure.test/*test-out* sw \
+                                   clojure.test/*report-counters* (ref clojure.test/*initial-report-counters*)] \
+                           (clojure.test/do-report {{:type :begin-test-ns :ns (the-ns '{tns})}}) \
+                           (clojure.test/test-vars (map resolve syms)) \
+                           (let [r @clojure.test/*report-counters*] \
+                             (clojure.test/do-report (assoc r :type :summary)) \
+                             (assoc r :status (if (and (zero? (:fail r 0)) (zero? (:error r 0))) \"ok\" \"failed\"))))) \
+                       (catch Throwable t \
+                         {{:test 0 :pass 0 :fail 0 :error 1 :status \"exception\" \
+                           :exception (str (.getName (class t)) \": \" (.getMessage t))}})) \
+                 out-str (str sw) \
+                 out-str (if-let [ex (:exception res)] (if (seq out-str) (str out-str \"\\n\" ex) ex) out-str) \
+                 out-str (if (> (count out-str) {max_bytes}) (str (subs out-str 0 {max_bytes}) \"\\n... [truncated]\") out-str)] \
+             (str (:status res) \"\\t\" (:test res 0) \"\\t\" (:pass res 0) \"\\t\" (:fail res 0) \"\\t\" (:error res 0) \"\\n\" out-str)))"
+    );
+    let resp = client.eval(&expr, None, max_bytes + 512)?;
+    let parsed = resp
+        .values
+        .last()
+        .and_then(|raw| parse_test_result(tns, &unquote_clojure_string(raw)));
+    Ok(vec![parsed.unwrap_or_else(|| {
+        error_result(
+            tns,
+            format!("{}\n{}", resp.ex.unwrap_or_default(), resp.stderr),
+        )
+    })])
 }

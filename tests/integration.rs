@@ -5,9 +5,11 @@ use std::path::Path;
 use std::process::Command;
 
 use cljember::bencode::{Value, decode_from_reader};
+use cljember::cli::evaluate_post_edit_hook;
 use cljember::code_intel::{
-    analyze_source, failing_test_names, failing_test_snippets, find_refs, outline_namespace,
-    show_defs,
+    SearchOptions, ShowDefOptions, analyze_source, delimiter_balance, failing_test_names,
+    failing_test_snippets, find_refs, hub_namespaces, outline_namespace, search_defs, show_defs,
+    show_defs_with,
 };
 use cljember::daemon::{
     TreeSyncDiff, diff_workspace_hashes, is_pid_alive, parse_port_from_log,
@@ -16,7 +18,7 @@ use cljember::daemon::{
 use cljember::deps_edn::{build_nrepl_spawn_args, resolve_project_config};
 use cljember::ns_graph::{diff_defs, parse_clojure_file};
 use cljember::planner::{PlanError, plan_reload};
-use cljember::runner::partition_direct_tests;
+use cljember::runner::{TestScope, partition_direct_tests, select_scoped_tests};
 use tempfile::TempDir;
 
 #[test]
@@ -216,7 +218,12 @@ fn cli_help_version_and_syntax_exit_252() {
     assert!(stdout.contains("cljember code outline"));
     assert!(stdout.contains("cljember code show-def"));
     assert!(stdout.contains("cljember code find-refs"));
-    assert!(stdout.contains("cljember test run-changed --scope direct"));
+    assert!(stdout.contains("--scope affected"));
+    assert!(stdout.contains("cljember code search"));
+    assert!(stdout.contains("cljember code replace-def"));
+    assert!(stdout.contains("--depth 1"));
+    assert!(stdout.contains("--vars"));
+    assert!(stdout.contains("hook-post-edit"));
     assert!(stdout.contains("SessionStart"));
     assert!(stdout.contains("cljember repl warm-up --context"));
 
@@ -228,6 +235,14 @@ fn cli_help_version_and_syntax_exit_252() {
     assert_eq!(
         j["SessionStartHook"]["hooks"]["SessionStart"][0]["hooks"][0]["command"],
         "cljember repl warm-up --context"
+    );
+    assert_eq!(
+        j["SessionStartHook"]["hooks"]["PostToolUse"][0]["matcher"],
+        "Write|Edit"
+    );
+    assert_eq!(
+        j["SessionStartHook"]["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+        "cljember agent hook-post-edit"
     );
     let codex = Command::new(bin)
         .args(["agent", "init-config", "--target", "codex"])
@@ -599,14 +614,22 @@ fn end_to_end_live_warm_up_attach_and_direct_first_tests() {
     assert!(wuq.status.success());
     assert!(wuq.stdout.is_empty());
 
-    // 3. run-changed immediately attaches to the SAME booting JVM; direct test runs first,
-    //    the two indirect tests run in parallel.
+    // 3. run-changed immediately attaches to the SAME booting JVM; with --scope affected the
+    //    direct test runs first, the two indirect tests run in parallel.
     fs::write(
         root.join("src/demo/core.clj"),
         "(ns demo.core)\n(defn inc-val [x] (+ x 1)) ; edited\n",
     )
     .unwrap();
-    let out = run(&["test", "run-changed", "--project-dir", pdir, "--no-lint"]);
+    let out = run(&[
+        "test",
+        "run-changed",
+        "--project-dir",
+        pdir,
+        "--no-lint",
+        "--scope",
+        "affected",
+    ]);
     let so = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
@@ -657,7 +680,23 @@ fn end_to_end_live_warm_up_attach_and_direct_first_tests() {
     assert_eq!(jwu3["Pid"].as_u64().unwrap(), pid);
     assert!(jwu3["Port"].as_u64().unwrap() > 0);
 
-    // 5. --scope direct runs only the direct test namespace.
+    // 5a. Default smart scope: only the direct test runs, indirect ones are reported skipped.
+    let outs = run(&["test", "run-changed", "--project-dir", pdir, "--no-lint"]);
+    assert!(outs.status.success());
+    let js: serde_json::Value = serde_json::from_slice(&outs.stdout).unwrap();
+    assert_eq!(js["TestResults"].as_array().unwrap().len(), 1, "{js}");
+    assert_eq!(js["TestResults"][0]["Namespace"], "demo.core-test");
+    let mut skipped: Vec<&str> = js["SkippedTestNamespaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    skipped.sort();
+    assert_eq!(skipped, vec!["demo.mid-test", "demo.mid2-test"]);
+    assert_eq!(js["Warnings"], serde_json::json!([]));
+
+    // 5b. --scope direct runs only the direct test namespace.
     let outd = run(&[
         "test",
         "run-changed",
@@ -700,6 +739,8 @@ fn end_to_end_live_warm_up_attach_and_direct_first_tests() {
         pdir,
         "--no-lint",
         "--no-fail-fast",
+        "--scope",
+        "affected",
     ]);
     assert_eq!(outn.status.code(), Some(254));
     let jn: serde_json::Value = serde_json::from_slice(&outn.stdout).unwrap();
@@ -1708,7 +1749,7 @@ fn pre_bash_hook_redirects_cold_test_runners_only() {
             )
     );
 
-    // Unfocused cognitect test runner after cd -> run-changed --scope direct
+    // Unfocused cognitect test runner after cd -> run-changed (smart scope)
     let cognitect = serde_json::json!({
         "tool_name": "Bash",
         "tool_input": {
@@ -1717,7 +1758,7 @@ fn pre_bash_hook_redirects_cold_test_runners_only() {
     })
     .to_string();
     let res = evaluate_pre_bash_hook(&cognitect).expect("should deny cold cognitect");
-    assert!(res.contains("cljember test run-changed --scope direct --output table"));
+    assert!(res.contains("cljember test run-changed --output table"));
 
     // Bypass via CLJEMBER_ALLOW_COLD_TEST=1
     let bypass = serde_json::json!({
@@ -1744,4 +1785,661 @@ fn pre_bash_hook_redirects_cold_test_runners_only() {
             "should allow command: {cmd}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.4: callee expansion, search, structural edits, post-edit hook, smart scope, preload
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn code_show_def_depth_includes_callees_and_related_tests() {
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    write_intel_fixture(root);
+    fs::write(
+        root.join("test/demo/user_test.clj"),
+        "(ns demo.user-test (:require [clojure.test :refer [deftest is]] [demo.core :refer [inc-val]]))\n(deftest refer-test (is (= 2 (inc-val 1))))\n(deftest unrelated-test (is (= :inc-val :inc-val)))\n",
+    )
+    .unwrap();
+    let cfg = resolve_project_config(root, &[], &[]).unwrap();
+    let opts = |depth, with_tests| ShowDefOptions {
+        max_bytes: 32768,
+        depth,
+        with_tests,
+    };
+
+    // depth 1: `run` calls `dc/inc-val` (alias) and `helper` (:refer from demo.other).
+    let r = show_defs_with(root, &cfg, &["demo.user/run".to_string()], &opts(1, false)).unwrap();
+    let rel: Vec<(&str, &str)> = r
+        .defs
+        .iter()
+        .map(|d| (d.relation.as_str(), d.location.as_str()))
+        .collect();
+    assert_eq!(
+        rel,
+        vec![
+            ("primary", "src/demo/user.clj:L6-L6 (demo.user/run [defn])"),
+            (
+                "callee",
+                "src/demo/core.clj:L4-L8 (demo.core/inc-val [defn])"
+            ),
+            (
+                "callee",
+                "src/demo/other.clj:L4-L4 (demo.other/helper [defn])"
+            ),
+        ]
+    );
+
+    // depth 2 deduplicates (`helper` -> `inc-val` is already included); depth is capped at 2.
+    let r2 = show_defs_with(root, &cfg, &["demo.user/run".to_string()], &opts(5, false)).unwrap();
+    assert_eq!(r2.defs.len(), 3);
+
+    // A parameter or let-local shadowing a same-namespace def is not a callee.
+    fs::write(
+        root.join("src/demo/shadow.clj"),
+        "(ns demo.shadow)\n(defn opts [] {})\n(defn answer [] 1)\n(defn h [] 2)\n(defn g [opts {:keys [answer]}] (let [[x] opts] (fn [y] (+ x y answer (h)))))\n",
+    )
+    .unwrap();
+    let rs = show_defs_with(root, &cfg, &["demo.shadow/g".to_string()], &opts(1, false)).unwrap();
+    let names: Vec<&str> = rs.defs.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, vec!["g", "h"]);
+
+    // `multi` calls itself and `inc-val` (same namespace); self-references are not callees.
+    let r3 = show_defs_with(
+        root,
+        &cfg,
+        &["demo.core/multi".to_string()],
+        &opts(1, false),
+    )
+    .unwrap();
+    let names: Vec<(&str, &str)> = r3
+        .defs
+        .iter()
+        .map(|d| (d.relation.as_str(), d.name.as_str()))
+        .collect();
+    assert_eq!(names, vec![("primary", "multi"), ("callee", "inc-val")]);
+
+    // --with-tests: deftests referencing the symbol (alias or :refer), counterpart ns first;
+    // a keyword `:inc-val` is not a reference.
+    let rt = show_defs_with(
+        root,
+        &cfg,
+        &["demo.core/inc-val".to_string()],
+        &opts(0, true),
+    )
+    .unwrap();
+    let tests: Vec<(&str, &str)> = rt
+        .defs
+        .iter()
+        .map(|d| (d.relation.as_str(), d.target.as_str()))
+        .collect();
+    assert_eq!(
+        tests,
+        vec![
+            ("primary", "demo.core/inc-val"),
+            ("test", "demo.core-test/inc-val-test"),
+            ("test", "demo.user-test/refer-test"),
+        ]
+    );
+
+    // Text output tags callees and tests; JSON carries `Relation`.
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let out = Command::new(bin)
+        .args([
+            "code",
+            "show-def",
+            "--symbols",
+            "demo.user/run",
+            "--depth",
+            "1",
+            "--with-tests",
+            "--output",
+            "text",
+        ])
+        .arg("--project-dir")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with(";; src/demo/user.clj:L6-L6 (demo.user/run [defn])\n"));
+    assert!(text.contains(";; # callee src/demo/core.clj:L4-L8 (demo.core/inc-val [defn])\n"));
+    assert!(text.contains(";; # callee src/demo/other.clj:L4-L4 (demo.other/helper [defn])\n"));
+    let json = Command::new(bin)
+        .args([
+            "code",
+            "show-def",
+            "--symbols",
+            "demo.user/run",
+            "--depth",
+            "1",
+        ])
+        .arg("--project-dir")
+        .arg(root)
+        .output()
+        .unwrap();
+    let j: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(j["Defs"][0]["Relation"], "primary");
+    assert_eq!(j["Defs"][1]["Relation"], "callee");
+
+    // max_bytes still bounds the expanded output.
+    let capped = show_defs_with(root, &cfg, &["demo.user/run".to_string()], &{
+        let mut o = opts(1, false);
+        o.max_bytes = 150;
+        o
+    })
+    .unwrap();
+    assert!(!capped.omitted.is_empty());
+}
+
+#[test]
+fn code_search_ranks_name_symbol_doc_body() {
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    write_intel_fixture(root);
+    let cfg = resolve_project_config(root, &[], &[]).unwrap();
+    let search = |q: &str, ns: Option<&str>, kind: Option<&str>| {
+        search_defs(
+            root,
+            &cfg,
+            &SearchOptions {
+                query: q.to_string(),
+                ns_prefix: ns.map(String::from),
+                kind: kind.map(String::from),
+                limit: 30,
+            },
+        )
+        .unwrap()
+    };
+    // Exact name > name substring (case-insensitive) > body.
+    let r = search("INC-VAL", None, None);
+    let hits: Vec<(String, &str)> = r
+        .hits
+        .iter()
+        .map(|h| (format!("{}/{}", h.ns_name, h.name), h.matched.as_str()))
+        .collect();
+    assert_eq!(hits[0], ("demo.core/inc-val".to_string(), "name"));
+    assert_eq!(
+        hits[1],
+        ("demo.core-test/inc-val-test".to_string(), "symbol")
+    );
+    assert!(hits.contains(&("demo.other/helper".to_string(), "body")));
+    assert!(hits.contains(&("demo.user/run".to_string(), "body")));
+    let pos = |n: &str| hits.iter().position(|h| h.0 == n).unwrap();
+    assert!(pos("demo.core-test/inc-val-test") < pos("demo.other/helper"));
+
+    // Docstring match.
+    let r = search("paren in the", None, None);
+    assert_eq!(r.hits.len(), 1);
+    assert_eq!(r.hits[0].name, "inc-val");
+    assert_eq!(r.hits[0].matched, "doc");
+
+    // Qualified `ns/name` substring.
+    let r = search("other/help", None, None);
+    assert_eq!(r.hits[0].name, "helper");
+    assert_eq!(r.hits[0].matched, "symbol");
+
+    // Filters.
+    let r = search("inc-val", Some("demo.other"), None);
+    assert!(r.hits.iter().all(|h| h.ns_name == "demo.other"));
+    let r = search("inc", None, Some("deftest"));
+    assert_eq!(r.hits.len(), 1);
+    assert_eq!(r.hits[0].kind, "deftest");
+
+    // CLI text: `ns/name (file:L1-L2) kind sig` plus a body snippet line.
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let out = Command::new(bin)
+        .args([
+            "code",
+            "search",
+            "--query",
+            "assoc opts",
+            "--output",
+            "text",
+        ])
+        .arg("--project-dir")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("demo.core/multi (src/demo/core.clj:L10-L12) defn ([x] [x opts])\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    | ([x opts] (assoc opts :x (inc-val x))))\n"),
+        "{text}"
+    );
+    let limited = Command::new(bin)
+        .args(["code", "search", "--query", "inc", "--limit", "1"])
+        .arg("--project-dir")
+        .arg(root)
+        .output()
+        .unwrap();
+    let j: serde_json::Value = serde_json::from_slice(&limited.stdout).unwrap();
+    assert_eq!(j["Hits"].as_array().unwrap().len(), 1);
+    assert_eq!(j["Truncated"], true);
+}
+
+#[test]
+fn code_replace_def_validates_before_atomic_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    write_intel_fixture(root);
+    let core = root.join("src/demo/core.clj");
+    fs::set_permissions(&core, fs::Permissions::from_mode(0o640)).unwrap();
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let replace = |symbol: &str, code: &str, extra: &[&str]| {
+        Command::new(bin)
+            .args(["code", "replace-def", "--symbol", symbol, "--code", code])
+            .args(extra)
+            .arg("--project-dir")
+            .arg(root)
+            .output()
+            .unwrap()
+    };
+
+    // Valid edit: only the target form changes; permissions are preserved.
+    let out = replace(
+        "demo.core/inc-val",
+        "(defn inc-val\n  \"Increment.\"\n  [x]\n  (+ x 2))\n",
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["Status"], "OK");
+    assert_eq!(j["File"], "src/demo/core.clj");
+    assert_eq!(j["OldLines"], "L4-L8");
+    assert_eq!(j["NewLines"], "L4-L7");
+    let after = fs::read_to_string(&core).unwrap();
+    assert_eq!(
+        after,
+        CORE_SRC.replace(
+            "(defn inc-val\n  \"Increment (with a ) paren in the docstring).\"\n  {:added \"1.0\"}\n  [x]\n  (+ x 1))",
+            "(defn inc-val\n  \"Increment.\"\n  [x]\n  (+ x 2))"
+        )
+    );
+    assert_eq!(
+        fs::metadata(&core).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let leftovers: Vec<_> = fs::read_dir(root.join("src/demo"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+
+    // Unbalanced replacement: exit 254, exact position, file untouched.
+    let before = fs::read_to_string(&core).unwrap();
+    let bad = replace("demo.core/answer", "(def answer\n  (inc 41)", &[]);
+    assert_eq!(bad.status.code(), Some(254));
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(err.contains("unclosed `(` opened at 1:1"), "{err}");
+    assert!(err.contains("balance: ( 2 vs ) 1"), "{err}");
+    assert_eq!(fs::read_to_string(&core).unwrap(), before);
+
+    // Extra closing delimiter is reported with its position.
+    let bad2 = replace("demo.core/answer", "(def answer 42))", &[]);
+    assert_eq!(bad2.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&bad2.stderr).contains("unmatched `)` at 1:16"));
+    assert_eq!(fs::read_to_string(&core).unwrap(), before);
+
+    // A `)` inside a string or char literal is not a delimiter.
+    let ok = replace("demo.core/answer", "(def answer (str \")\" \\) 42))", &[]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // Missing and ambiguous symbols are refused with candidates.
+    fs::write(
+        root.join("src/demo/other2.clj"),
+        "(ns demo.other2)\n(defn run [x] x)\n",
+    )
+    .unwrap();
+    let missing = replace("demo.core/nope", "(defn nope [])", &[]);
+    assert_eq!(missing.status.code(), Some(254));
+    let amb = replace("run", "(defn run [x] (inc x))", &[]);
+    assert_eq!(amb.status.code(), Some(254));
+    let amb_err = String::from_utf8_lossy(&amb.stderr);
+    assert!(amb_err.contains("ambiguous"), "{amb_err}");
+    assert!(amb_err.contains("src/demo/other2.clj:L2-L2 (demo.other2/run [defn])"));
+    assert!(amb_err.contains("src/demo/user.clj:L6-L6 (demo.user/run [defn])"));
+    let by_file = replace(
+        "run",
+        "(defn run [x] (inc x))",
+        &["--file", "src/demo/other2.clj"],
+    );
+    assert!(by_file.status.success());
+    assert_eq!(
+        fs::read_to_string(root.join("src/demo/other2.clj")).unwrap(),
+        "(ns demo.other2)\n(defn run [x] (inc x))\n"
+    );
+
+    // `ns/multi:dispatch` targets one defmethod; code from a file:// path.
+    let code_file = root.join("circle.clj");
+    fs::write(
+        &code_file,
+        "(defmethod area ::circle [{:keys [r]}]\n  (* 31416/10000 r r))\n",
+    )
+    .unwrap();
+    let dm = replace(
+        "demo.proto/area:::circle",
+        &format!("file://{}", code_file.display()),
+        &[],
+    );
+    assert!(
+        dm.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dm.stderr)
+    );
+    let proto = fs::read_to_string(root.join("src/demo/proto.cljc")).unwrap();
+    assert!(proto.contains("(* 31416/10000 r r))"));
+    assert!(proto.contains("(defmethod area :square [{:keys [s]}] (* s s))"));
+}
+
+#[test]
+fn post_edit_hook_reports_only_clojure_syntax_errors() {
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let ok = root.join("ok.clj");
+    fs::write(&ok, "(ns ok)\n(defn f [x] (str \")\" \\( x))\n").unwrap();
+    let bad = root.join("bad.cljc");
+    fs::write(&bad, "(ns bad)\n(defn f [x]\n  (let [y x]\n    y)\n").unwrap();
+    let md = root.join("notes.md");
+    fs::write(&md, "(((").unwrap();
+    let payload = |p: &Path| {
+        serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": p.to_str().unwrap()}
+        })
+        .to_string()
+    };
+    assert_eq!(evaluate_post_edit_hook(&payload(&ok)), None);
+    assert_eq!(evaluate_post_edit_hook(&payload(&md)), None);
+    assert_eq!(
+        evaluate_post_edit_hook(&payload(&root.join("missing.clj"))),
+        None
+    );
+    assert_eq!(evaluate_post_edit_hook("not json"), None);
+    let res = evaluate_post_edit_hook(&payload(&bad)).expect("diagnostic");
+    let v: serde_json::Value = serde_json::from_str(&res).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    let ctx = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.starts_with("Syntax/paren error in "), "{ctx}");
+    assert!(ctx.contains("unclosed `(` opened at 2:1"), "{ctx}");
+    assert!(
+        ctx.contains("balance: ( 3 vs ) 2, [ 2 vs ] 2, { 0 vs } 0"),
+        "{ctx}"
+    );
+    assert!(ctx.ends_with("Fix parentheses before running tests."));
+
+    let bal = delimiter_balance("(a \"(\" ; (\n [b \\] {c}])");
+    assert_eq!(bal.counts, [(1, 1), (1, 1), (1, 1)]);
+    assert!(bal.unclosed.is_empty() && bal.unexpected.is_empty());
+
+    // CLI: empty stdout (0 tokens) for valid files.
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let run = |input: String| {
+        use std::io::Write;
+        let mut child = Command::new(bin)
+            .args(["agent", "hook-post-edit"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = run(payload(&ok));
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    let out = run(payload(&bad));
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+}
+
+#[test]
+fn smart_scope_selection_and_hub_namespaces() {
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        select_scoped_tests(TestScope::Smart, s(&["a-test"]), s(&["b-test"])),
+        (s(&["a-test"]), s(&[]), s(&["b-test"]))
+    );
+    assert_eq!(
+        select_scoped_tests(TestScope::Smart, s(&[]), s(&["b-test", "c-test"])),
+        (s(&[]), s(&["b-test", "c-test"]), s(&[]))
+    );
+    assert_eq!(
+        select_scoped_tests(TestScope::Direct, s(&[]), s(&["b-test"])),
+        (s(&[]), s(&[]), s(&["b-test"]))
+    );
+    assert_eq!(
+        select_scoped_tests(TestScope::Affected, s(&["a-test"]), s(&["b-test"])),
+        (s(&["a-test"]), s(&["b-test"]), s(&[]))
+    );
+
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    write_intel_fixture(root);
+    let cfg = resolve_project_config(root, &[], &[]).unwrap();
+    // demo.core: required by user, other, core-test; demo.proto: by core, user.
+    assert_eq!(
+        hub_namespaces(root, &cfg, 2),
+        vec!["demo.core".to_string(), "demo.proto".to_string()]
+    );
+    let expr = cljember::daemon::preload_expr(&["demo.core".to_string(), "bad ns)".to_string()]);
+    assert!(expr.contains("'[demo.core]"), "{expr}");
+    assert!(expr.starts_with("(defonce __cljember-preload (future"));
+}
+
+struct StopGuard<'a> {
+    bin: &'a str,
+    runtime: &'a Path,
+    pdir: &'a str,
+}
+
+impl Drop for StopGuard<'_> {
+    fn drop(&mut self) {
+        let _ = Command::new(self.bin)
+            .env("XDG_RUNTIME_DIR", self.runtime)
+            .args(["repl", "stop-session", "--project-dir", self.pdir])
+            .output();
+    }
+}
+
+#[test]
+fn end_to_end_live_preload_vars_and_smart_fallback() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let _guard = StopGuard {
+        bin,
+        runtime: runtime.path(),
+        pdir,
+    };
+    let run = |args: &[&str]| {
+        let out = Command::new(bin)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .args(args)
+            .arg("--project-dir")
+            .arg(pdir)
+            .output()
+            .unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "bad json ({e}) for {args:?}:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code(), j)
+    };
+
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    let core_v1 = "(ns demo.core)\n(defn inc-val [x] (+ x 1))\n";
+    fs::write(root.join("src/demo/core.clj"), core_v1).unwrap();
+    fs::write(
+        root.join("src/demo/impl.clj"),
+        "(ns demo.impl)\n(defn base [] 10)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/mid.clj"),
+        "(ns demo.mid (:require [demo.core :as c] [demo.impl :as i]))\n(defn f [x] (+ (i/base) (c/inc-val x)))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/core_test.clj"),
+        "(ns demo.core-test (:require [clojure.test :refer [deftest is use-fixtures]] [demo.core :as c]))\n(def fixture-runs (atom 0))\n(use-fixtures :each (fn [t] (swap! fixture-runs inc) (t)))\n(deftest inc-val-test (is (= 2 (c/inc-val 1))))\n(deftest other-test (is (= 1 2)))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/mid_test.clj"),
+        "(ns demo.mid-test (:require [clojure.test :refer [deftest is]] [demo.mid :as m]))\n(deftest f-test (is (= 12 (m/f 1))))\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q", "-b", "master"]);
+    git(root, &["config", "user.name", "test"]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "--no-verify", "-m", "init"]);
+
+    // 1. Boot; the daemon preloads the hub namespace `demo.core` in the background.
+    let (code, j) = run(&["repl", "warm-up", "--wait", "--timeout-ms", "120000"]);
+    assert_eq!(code, Some(0), "{j}");
+    let pid = j["Pid"].as_u64().unwrap();
+    let port = j["Port"].as_u64().unwrap().to_string();
+    // An external (--port) eval awaits the preload without recording a workspace sync, so
+    // the hub is provably loaded with the OLD code before the edit below.
+    let (_, j) = run(&[
+        "repl",
+        "eval-code",
+        "--port",
+        &port,
+        "--code",
+        "[(contains? (loaded-libs) 'demo.core) (demo.core/inc-val 1)]",
+    ]);
+    assert_eq!(j["Values"], serde_json::json!(["[true 2]"]), "{j}");
+
+    // 2. Edit the preloaded hub before any other command: --vars must see the NEW code
+    //    (first sync reloads files modified after spawn), and run only the named var.
+    fs::write(
+        root.join("src/demo/core.clj"),
+        "(ns demo.core)\n(defn inc-val [x] (+ x 100))\n",
+    )
+    .unwrap();
+    let (code, j) = run(&[
+        "test",
+        "run-namespaces",
+        "--vars",
+        "demo.core-test/inc-val-test",
+    ]);
+    assert_eq!(code, Some(254), "{j}");
+    assert_eq!(j["Session"]["Pid"].as_u64().unwrap(), pid);
+    assert_eq!(j["TotalTests"], 1, "{j}");
+    assert_eq!(j["TotalFail"], 1, "{j}");
+    assert_eq!(
+        j["TestResults"][0]["FailingTestSources"][0]["TestName"],
+        "inc-val-test"
+    );
+    assert!(
+        j["TestResults"][0]["Output"]
+            .as_str()
+            .unwrap()
+            .contains("Ran 1 tests"),
+        "{j}"
+    );
+    let (_, j) = run(&[
+        "repl",
+        "eval-code",
+        "--code",
+        "[(realized? @(resolve 'user/__cljember-preload)) (contains? (loaded-libs) 'demo.core) @demo.core-test/fixture-runs]",
+    ]);
+    assert_eq!(j["Values"], serde_json::json!(["[true true 1]"]), "{j}");
+
+    // 3. Restore; --vars with several vars runs exactly those (fixtures included).
+    fs::write(root.join("src/demo/core.clj"), core_v1).unwrap();
+    let (code, j) = run(&[
+        "test",
+        "run-namespaces",
+        "--vars",
+        "demo.core-test/inc-val-test,demo.core-test/other-test",
+    ]);
+    assert_eq!(code, Some(254), "{j}");
+    assert_eq!(j["TotalTests"], 2, "{j}");
+    assert_eq!(j["TotalPass"], 1, "{j}");
+    assert_eq!(j["TotalFail"], 1, "{j}");
+    let (code, j) = run(&[
+        "test",
+        "run-namespaces",
+        "--vars",
+        "demo.core-test/inc-val-test",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    let (code, j) = run(&["test", "run-namespaces", "--vars", "demo.core-test/nope"]);
+    assert_eq!(code, Some(254), "{j}");
+    assert!(
+        j["TestResults"][0]["Output"]
+            .as_str()
+            .unwrap()
+            .contains("No such test var(s): demo.core-test/nope")
+    );
+
+    // 4. Smart default with no direct test (`demo.impl` has no `-test`): falls back to the
+    //    affected reverse-dependent tests.
+    fs::write(
+        root.join("src/demo/impl.clj"),
+        "(ns demo.impl)\n(defn base [] 10) ; edited\n",
+    )
+    .unwrap();
+    let (code, j) = run(&["test", "run-changed", "--no-lint"]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["ChangedNamespaces"], serde_json::json!(["demo.impl"]));
+    assert_eq!(j["DirectTestNamespaces"], serde_json::json!([]));
+    assert_eq!(j["SkippedTestNamespaces"], serde_json::json!([]));
+    assert_eq!(j["TestResults"][0]["Namespace"], "demo.mid-test");
+    assert_eq!(j["TotalPass"], 1);
+    // ... while --scope direct stays strict.
+    let (code, j) = run(&["test", "run-changed", "--no-lint", "--scope", "direct"]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["TestResults"], serde_json::json!([]));
+    assert_eq!(
+        j["SkippedTestNamespaces"],
+        serde_json::json!(["demo.mid-test"])
+    );
+    assert_eq!(j["Session"]["Pid"].as_u64().unwrap(), pid);
 }
