@@ -206,19 +206,29 @@ pub fn detect_git_changed_files(project_dir: &Path) -> Result<(Vec<String>, Vec<
         }
         let status = &line[0..2];
         let raw_path = line[3..].trim();
-        let path = if let Some((_, rhs)) = raw_path.split_once(" -> ") {
-            rhs.trim()
+        if let Some((lhs, rhs)) = raw_path.split_once(" -> ") {
+            let lhs = lhs.trim().trim_matches('"');
+            if lhs.ends_with(".clj") || lhs.ends_with(".cljc") {
+                deleted.push(lhs.to_string());
+            }
+            let rhs = rhs.trim().trim_matches('"');
+            if rhs.ends_with(".clj") || rhs.ends_with(".cljc") {
+                if status.contains('D') {
+                    deleted.push(rhs.to_string());
+                } else {
+                    changed.push(rhs.to_string());
+                }
+            }
         } else {
-            raw_path
-        };
-        let path = path.trim_matches('"');
-        if !(path.ends_with(".clj") || path.ends_with(".cljc")) {
-            continue;
-        }
-        if status.contains('D') {
-            deleted.push(path.to_string());
-        } else {
-            changed.push(path.to_string());
+            let path = raw_path.trim_matches('"');
+            if !(path.ends_with(".clj") || path.ends_with(".cljc")) {
+                continue;
+            }
+            if status.contains('D') {
+                deleted.push(path.to_string());
+            } else {
+                changed.push(path.to_string());
+            }
         }
     }
     changed.sort();
@@ -346,6 +356,7 @@ pub fn execute_eval(opts: &EvalOptions) -> Result<EvalReport, String> {
             state_opt.as_ref(),
             graph,
             &sync.diff,
+            &cfg.active_paths,
             opts.max_bytes,
         )?,
         _ => (Vec::new(), None),
@@ -452,15 +463,17 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
         deleted_files.dedup();
     }
 
-    let changed_ns = namespaces_for_files(&graph, &changed_files);
+    let mut changed_ns = namespaces_for_files(&graph, &changed_files);
+    let (removed_ns, deleted_dependents) = collect_removed_and_dependents(
+        state_opt.as_ref(),
+        &graph,
+        &deleted_files,
+        &cfg.active_paths,
+    );
+    changed_ns.extend(deleted_dependents);
     let mut unmap_pairs: Vec<(String, String)> = Vec::new();
-    let mut removed_ns: Vec<String> = Vec::new();
 
     if let Some(st) = &state_opt {
-        // Detect deleted namespaces from previous snapshots
-        if !deleted_files.is_empty() {
-            removed_ns = removed_namespaces(st, &graph);
-        }
         // AST-diff changed namespaces for deleted def* / modified defmulti / modified defprotocol
         for ns in &changed_ns {
             if let Some(diff) = ns_ast_diff(st, &graph, ns) {
@@ -706,6 +719,7 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
             state_opt.as_ref(),
             graph,
             &sync.diff,
+            &cfg.active_paths,
             opts.max_bytes,
         )?,
         _ => (Vec::new(), None),
@@ -966,6 +980,74 @@ fn removed_namespaces(st: &ManagedSessionState, graph: &ProjectNsGraph) -> Vec<S
         .collect()
 }
 
+fn deleted_file_stems(deleted_files: &[String], active_paths: &[String]) -> BTreeSet<String> {
+    let mut stems = BTreeSet::new();
+    for rel in deleted_files {
+        let norm = rel.trim_start_matches("./").replace('\\', "/");
+        let Some(no_ext) = norm
+            .strip_suffix(".cljc")
+            .or_else(|| norm.strip_suffix(".clj"))
+        else {
+            continue;
+        };
+        for ap in active_paths {
+            let ap_norm = ap
+                .trim_start_matches("./")
+                .trim_end_matches('/')
+                .replace('\\', "/");
+            let stem = if ap_norm.is_empty() || ap_norm == "." {
+                Some(no_ext)
+            } else {
+                no_ext.strip_prefix(&format!("{ap_norm}/"))
+            };
+            if let Some(stem) = stem
+                && !stem.is_empty()
+            {
+                stems.insert(stem.to_string());
+            }
+        }
+    }
+    stems
+}
+
+fn collect_removed_and_dependents(
+    st: Option<&ManagedSessionState>,
+    graph: &ProjectNsGraph,
+    deleted_files: &[String],
+    active_paths: &[String],
+) -> (Vec<String>, BTreeSet<String>) {
+    let mut removed: BTreeSet<String> = st
+        .map(|s| removed_namespaces(s, graph).into_iter().collect())
+        .unwrap_or_default();
+
+    let stems = deleted_file_stems(deleted_files, active_paths);
+    for stem in &stems {
+        let inferred = stem.replace('/', ".").replace('_', "-");
+        if !graph.all_namespaces.contains(&inferred) {
+            removed.insert(inferred);
+        }
+    }
+
+    let mut dependents = BTreeSet::new();
+    if !removed.is_empty() || !stems.is_empty() {
+        for (ns, info) in &graph.files_by_ns {
+            for req in &info.requires {
+                if removed.contains(req) {
+                    dependents.insert(ns.clone());
+                } else if !graph.all_namespaces.contains(req) && !stems.is_empty() {
+                    let req_stem = req.replace('.', "/").replace('-', "_");
+                    if stems.contains(&req_stem) {
+                        removed.insert(req.clone());
+                        dependents.insert(ns.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    (removed.into_iter().collect(), dependents)
+}
+
 /// AST diff of `ns` between the last snapshot and the current source, if both exist.
 fn ns_ast_diff(st: &ManagedSessionState, graph: &ProjectNsGraph, ns: &str) -> Option<AstDiff> {
     let prev_stored = st.ast_snapshots.get(ns)?;
@@ -985,18 +1067,18 @@ fn reload_stale_tree(
     st: Option<&ManagedSessionState>,
     graph: &ProjectNsGraph,
     diff: &TreeSyncDiff,
+    active_paths: &[String],
     max_bytes: usize,
 ) -> Result<(Vec<String>, Option<String>), String> {
     if diff.changed_files.is_empty() && diff.deleted_files.is_empty() {
         return Ok((Vec::new(), None));
     }
-    let stale_ns = namespaces_for_files(graph, &diff.changed_files);
-    let mut removed_ns = Vec::new();
+    let mut stale_ns = namespaces_for_files(graph, &diff.changed_files);
+    let (removed_ns, deleted_dependents) =
+        collect_removed_and_dependents(st, graph, &diff.deleted_files, active_paths);
+    stale_ns.extend(deleted_dependents);
     let mut unmap_pairs = Vec::new();
     if let Some(st) = st {
-        if !diff.deleted_files.is_empty() {
-            removed_ns = removed_namespaces(st, graph);
-        }
         for ns in &stale_ns {
             if let Some(d) = ns_ast_diff(st, graph, ns) {
                 unmap_pairs.extend(d.unmap_syms.into_iter().map(|sym| (ns.clone(), sym)));
