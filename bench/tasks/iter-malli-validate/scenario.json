@@ -1,0 +1,43 @@
+{
+  "id": "iter-malli-validate",
+  "repo": "metosin/malli",
+  "base_commit": "572a2a0eeabecbee7641e929bb72528257692b42",
+  "test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner",
+    "--focus",
+    "malli.experimental.validate-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner"
+  ],
+  "eval_test_path": "test/malli/experimental/validate_iter_eval_test.clj",
+  "eval_test_ns": "malli.experimental.validate-iter-eval-test",
+  "turns": [
+    {
+      "turn": 1,
+      "label": "Initial implementation",
+      "prompt": "Implement a new experimental `:validate` schema in `src/malli/experimental/validate.cljc` (namespace `malli.experimental.validate`) that lets users attach a custom validation function returning arbitrary error maps.\n\nRequirements:\n1. Export `(defn schemas [] {:validate ...})` returning a registry map for `:validate`.\n2. Schema syntax: `[:validate f]` (or with properties `[:validate {...} f]`), where `f` is a 1-arg function `(fn [x] ...)` that returns `nil` / empty seq when `x` is valid, or a sequence of custom error maps containing at least `{:in [...] :type ... :value ...}` when invalid.\n3. `m/validate` must return `true` when `f` returns `nil`/empty and `false` otherwise.\n4. `m/explain` must return `nil` when valid, and otherwise include each error map returned by `f` in `:errors` with `:path` set to the schema's path, `:in` prefixed with the current value path (e.g., inside `[:map [:value ...]]`, an error with `:in [:a]` becomes `:in [:value :a]` and `:path [:value]`), `:schema` set to the `:validate` schema instance, and `:type` / `:value` preserved from `f`'s error map.\n5. Multiple errors returned by `f` must all be emitted into `:errors` in order.\n6. `malli.error/humanize` must work seamlessly on explanations produced by `:validate` (producing `\"unknown error\"` by default, and resolving custom `:error/message` and `:error/fn` entries keyed by `:type`).\n7. Implement the standard Malli `IntoSchema` / `Schema` / `Cached` / `LensSchema` / `ParserInfo` protocols consistent with other schemas in `malli.core`.\n8. Add unit tests in `test/malli/experimental/validate_test.cljc`."
+    },
+    {
+      "turn": 2,
+      "label": "Review #1: return ergonomics & defaults",
+      "prompt": "Review feedback #1 — let's adjust the validation function return ergonomics:\n1. If `f` returns a single error map (e.g. `{:in [:a] :type ::bad}`) instead of a sequence of maps, accept it directly as a 1-element error list.\n2. If an error map omits `:in`, default `:in` to `[]`. If it omits `:value`, default `:value` to `(get-in x err-in)` (or `x` when `err-in` is empty). If it omits `:type`, default `:type` to `:malli.experimental.validate/invalid`.\n3. Also accept a plain boolean return from `f`: `true` means valid (`nil` errors), `false` means a single error `{:in [] :type :malli.experimental.validate/invalid :value x}`.\n\nUpdate `src/malli/experimental/validate.cljc` and `test/malli/experimental/validate_test.cljc` and verify."
+    },
+    {
+      "turn": 3,
+      "label": "Review #2: :when guard & :severity :warning",
+      "prompt": "Review feedback #2 — two behavioral changes requested by callers:\n1. Support a `:when` predicate in the schema properties map (`[:validate {:when map?} f]`). When `:when` is present and returns falsey for `x`, do NOT call `f` at all and treat `x` as valid (`m/validate` => `true`, `m/explain` => `nil`).\n2. Support an optional `:severity` key (`:error` default, or `:warning`) in error maps returned by `f`. Entries with `:severity :warning` must NOT fail `m/validate` (return `true` if only warnings are returned) and must be excluded from `m/explain` unless `{:malli.experimental.validate/include-warnings true}` is passed in options.\n3. Export `(defn warnings ([?schema value] ...) ([?schema value options] ...))` returning a vector of only the `:warning` error entries (with `:in` prefixed and `:path` / `:schema` / `:value` populated just like `m/explain`), or `nil` when there are no warnings.\n\nUpdate `src/malli/experimental/validate.cljc` and `test/malli/experimental/validate_test.cljc` and verify."
+    },
+    {
+      "turn": 4,
+      "label": "Review #3: :max-errors & schema-level fallback message",
+      "prompt": "Final review tweak before merge:\n1. Support a `:max-errors` positive integer property on `[:validate {:max-errors 2} f]`: truncate the emitted `:errors` from `f` to at most `N` error entries (applied after filtering out excluded warnings).\n2. Allow setting `:error/message` or `:error/fn` directly on the `:validate` schema properties map (e.g. `[:validate {:error/message \"must be valid\"} f]`) so `malli.error/humanize` uses it as a fallback when an error map does not have its own message or a matching `:type` entry in `malli.error/default-errors`.\n\nUpdate `src/malli/experimental/validate.cljc` and `test/malli/experimental/validate_test.cljc` and verify."
+    }
+  ]
+}

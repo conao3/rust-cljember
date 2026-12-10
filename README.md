@@ -91,6 +91,16 @@ On 4 harder multi-iteration tasks (`malli-validate`, `malli-transform-infer`, `h
 - **-21.6% mean wall time per trial** (`65.6 s` vs `83.6 s` `bare`, **-33.7%** vs `clojure-mcp` `99.0 s`), **-48.4% mean execution time** (`8.6 s` vs `16.7 s`; `malli-validate` drops from `18.7 s` to **`0.9 s`/trial** = **-95.4% / 21.6× faster execution**), **-14.8% mean LLM time** (`57.0 s` vs `66.9 s`), **0 foreground cold JVMs** (`0` vs `32`), and **wins all 4/4 hard tasks** on both median and mean wall time (`malli-validate`: **1.68×**, `malli-transform-infer`: **1.20×**, `honeysql-618`: **1.20×**, `edamame-151`: **1.18×**).
 - **Explicit per-trial lower bound (`~57.0 s`/trial at 0 s execution)**: Across all 12 trials, Sonnet decodes at a constant **131–147 output tokens/s** (`~7,932` output tokens/trial ÷ `57.0 s` = `139.2 tok/s`), fixing an irreducible **~57.0 s/trial LLM generation floor** (`87%` of total wall time; `98%` on `malli-validate`). Measured against the reducible gap above this floor (`83.6 s - 57.0 s = 26.6 s`/trial), `cljember v0.4.0` eliminates **67.7% of all theoretically reducible time** (`26.6 s` -> `8.6 s`/trial). (In the v0.3.0 run without `--scope affected` overrides, `cljember` recorded `63.1 s` median / `66.6 s` mean / `$2.774` cost; see [`bench/RESULTS.md`](bench/RESULTS.md).)
 
+On a **4-turn human-review iterative session** (`iter-malli-validate`, `k = 3` sessions × 4 consecutive requirement revisions via `claude -p --resume`, `bare` with `--focus` vs `cljember` v0.4.0):
+
+| Phase (per session mean, `k = 3`) | `bare` (`focused`) | `cljember` v0.4.0 | Exec Speedup / Delta |
+|---|---:|---:|---|
+| Turn 1: Initial implementation | 58.7 s (exec 13.3 s) | **45.7 s (exec 1.1 s)** | **12.1× faster exec** |
+| Turn 2: Review #1 (return ergonomics & defaults) | 31.9 s (exec 8.7 s) | **22.1 s (exec 0.5 s)** | **17.4× faster exec / 1.44× wall** |
+| Turn 3: Review #2 (`:when` guard & `:severity :warning`) | 97.4 s (exec 15.4 s) | **79.3 s (exec 6.0 s)** | **1.44× median wall** (`65.9 s` vs `95.0 s`) |
+| Turn 4: Review #3 (`:max-errors` & fallback `:error/message`) | 126.1 s (exec 45.3 s) | **109.4 s (exec 29.0 s)** | **0 cold JVMs** vs 16 |
+| **4-Turn Session Total** | **314.0 s** (med 308.1 s, exec 82.8 s) | **256.5 s** (med **243.4 s**, exec **36.6 s**) | **-57.5 s/session** (`-64.7 s` med), **0 vs 29** fg JVMs, **61.1%** of reducible time cut |
+
 ## Name
 
 **cljember** combines **Clojure** and **ember**: keeping a project JVM glowing warm between edits so coding agents verify changes in hundreds of milliseconds instead of cold-starting Java on every run.

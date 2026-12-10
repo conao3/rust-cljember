@@ -127,7 +127,32 @@ To eliminate any full-suite strawman and test genuine multi-turn iteration (`4�
 | | `clojure-mcp-light` | 92.7 | 79.1, 119.4, 92.7 | 23.0 | 69.7 | 9.0 | 12 / 1 | $0.953 |
 | | **`cljember` v0.4.0** | **71.0** | 71.0, 68.4, 86.4 | **10.1** | **63.8** | 8.0 | **0 / 3** | $0.957 |
 
-## 5. Key Empirical Findings
+## 5. Experiment C: Multi-Turn Human-Feedback Iterative Revision (`iter-malli-validate`, 24 Human Turns)
+
+One-shot benchmarks only amortize a warm JVM across 1–2 checks before a session ends. To measure realistic human-in-the-loop Clojure sessions where a reviewer changes expectations across consecutive follow-up turns, we ran `bench/bench_iter.py` (`claude -p --session-id` on Turn 1, `--resume` on Turns 2–4, identical `--setting-sources ""` isolation) across **4 consecutive turns × `k = 3` sessions** on `metosin/malli`:
+
+1. **Turn 1**: Implement `:validate` schema (`malli.experimental.validate`).
+2. **Turn 2 (Review #1)**: Accept single error map or boolean return; default omitted `:in` / `:value` / `:type`.
+3. **Turn 3 (Review #2)**: Add `:when` precondition guard, `:severity :warning` filtering, and `warnings` helper.
+4. **Turn 4 (Review #3)**: Add `:max-errors` cap and schema-level `:error/message` / `:error/fn` fallback.
+
+All 6 sessions (3 `bare`, 3 `cljember`) passed all 40 core assertions across Turns 1–4 (`cljember#t2` also passed runtime `m/explain` compiled-schema option propagation + full 259-test / 18,873-assertion `kaocha` suite).
+
+### 5.1 Per-Turn & Session Comparison (`bare` Focused vs `cljember` v0.4.0, `k = 3` Sessions)
+
+| Phase | `bare` Mean Wall (s) | `bare` Mean Exec (s) | `bare` FG JVMs (3s) | `cljember` Mean Wall (s) | `cljember` Mean Exec (s) | `cljember` FG / BG JVMs | Exec Speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Turn 1: Initial implementation | 58.7 | 13.3 | 4 | **45.7** | **1.1** | **0 / 3** | **12.1×** |
+| Turn 2: Review #1 (ergonomics) | 31.9 | 8.7 | 3 | **22.1** | **0.5** | **0 / 0** | **17.4×** |
+| Turn 3: Review #2 (`:when` / `:warning`) | 97.4 | 15.4 | 6 | **79.3** | **6.0** | **0 / 0** | **2.6×** |
+| Turn 4: Review #3 (`:max-errors` / msg) | 126.1 | 45.3 | 16 | **109.4** | **29.0** | **0 / 1** | **1.6×** |
+| **4-Turn Session Mean (Med)** | **314.0** (308.1) | **82.8** (88.7) | **29** | **256.5** (**243.4**) | **36.6** (**34.0**) | **0 / 4** | **2.26× (-55.8%)** |
+| *Theoretical lower bound (0 s exec, ~137 tok/s)* | *~219.9* | *0.0* | *—* | *~219.9* | *0.0* | *—* | *—* |
+
+- **Follow-up review turns show the largest warm-JVM payoff**: On Turn 2 (a typical quick PR review tweak), `bare` spent `8.7 s` (`27%` of the turn) cold-booting a JVM, while `cljember` reused the already JIT-hot nREPL in **`0.5 s`** (**17.4× faster execution**, **`1.44×` faster wall time**, eliminating **94%** of reducible overhead above the `21.5 s` LLM floor).
+- **Full 4-turn session**: `cljember` saved **57.5 s mean (`64.7 s` median)** per session, cut **61.1%** of all theoretically reducible overhead above the `~219.9 s` Sonnet decode floor (`94.1 s` -> `36.6 s`), reduced foreground cold JVMs from **29 (`9.7`/session) to 0** (total JVMs **29 -> 4, -86.2%**), and reduced session cost (`$1.800` -> `$1.738`, `-7.2%` output tokens).
+
+## 6. Key Empirical Findings
 
 1. **Breaking the Amdahl's Law ceiling — and measuring the real LLM decode floor (`~139 tok/s`)**:
    - In standard repo test workflows (`core-k3`, where `bare` runs `kaocha.runner` and JVM waits account for **72%** of wall time), warm nREPL alone delivers a **2.70× end-to-end speedup** (`63.2 s` -> `23.4 s`).
