@@ -2933,3 +2933,192 @@ fn kill_decision_ignores_reused_pid() {
         "stale state file should be removed by classify_managed"
     );
 }
+
+#[test]
+fn end_to_end_live_sessions_closed_and_timeouts_interrupted() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("src/demo/ok.clj"),
+        "(ns demo.ok)\n(defn one [] 1)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/ok_test.clj"),
+        "(ns demo.ok-test (:require [clojure.test :refer [deftest is]] [demo.ok :as ok]))\n(deftest ok-test (is (= 1 (ok/one))))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/loop_test.clj"),
+        "(ns demo.loop-test (:require [clojure.test :refer [deftest is]]))\n(def running? (atom false))\n(deftest runaway-test\n  (reset! running? true)\n  (try\n    (loop []\n      (Thread/sleep 50)\n      (recur))\n    (finally\n      (reset! running? false)))\n  (is true))\n",
+    )
+    .unwrap();
+
+    struct StopDaemon<'a>(&'a str, &'a Path, &'a Path);
+    impl Drop for StopDaemon<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new(self.0)
+                .args(["repl", "stop-session", "--project-dir"])
+                .arg(self.1)
+                .env("XDG_RUNTIME_DIR", self.2)
+                .output();
+        }
+    }
+    let _stop = StopDaemon(bin, root, runtime.path());
+
+    // Warm up the managed daemon synchronously and get its port.
+    let warm = Command::new(bin)
+        .args([
+            "repl",
+            "eval-code",
+            "--code",
+            "1",
+            "--output",
+            "json",
+            "--project-dir",
+        ])
+        .arg(root)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .output()
+        .unwrap();
+    assert!(
+        warm.status.success(),
+        "initial eval-code failed: {}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    let (_, hash) = cljember::daemon::project_hash(root).unwrap();
+    let state_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(runtime.path().join("cljember").join(format!("{hash}.json"))).unwrap(),
+    )
+    .unwrap();
+    let port = state_json["port"].as_u64().unwrap() as u16;
+
+    let count_sessions = |port: u16| -> usize {
+        use cljember::bencode::{Value, decode_from_reader};
+        use std::collections::BTreeMap;
+        use std::io::{BufReader, Write};
+        use std::net::TcpStream;
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut msg = BTreeMap::new();
+        msg.insert("op".to_string(), Value::str_val("ls-sessions"));
+        msg.insert("id".to_string(), Value::str_val("ls-1"));
+        let mut buf = Vec::new();
+        Value::Dict(msg).encode(&mut buf);
+        writer.write_all(&buf).unwrap();
+        writer.flush().unwrap();
+        let resp = decode_from_reader(&mut reader).unwrap();
+        resp.as_dict()
+            .and_then(|d| d.get("sessions"))
+            .and_then(Value::as_list)
+            .map(|l| l.len())
+            .unwrap_or(0)
+    };
+
+    let before = count_sessions(port);
+    for _ in 0..5 {
+        let out = Command::new(bin)
+            .args([
+                "test",
+                "run-namespaces",
+                "--namespaces",
+                "demo.ok-test",
+                "--output",
+                "json",
+                "--project-dir",
+            ])
+            .arg(root)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "run-namespaces failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let after = count_sessions(port);
+    assert_eq!(
+        before, after,
+        "cloned nREPL sessions should be closed after run-namespaces (before={before}, after={after})"
+    );
+
+    // Runaway looping test with a short timeout must fail and be interrupted.
+    let timed_out = Command::new(bin)
+        .args([
+            "test",
+            "run-namespaces",
+            "--namespaces",
+            "demo.loop-test",
+            "--timeout-ms",
+            "1500",
+            "--output",
+            "json",
+            "--project-dir",
+        ])
+        .arg(root)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        timed_out.status.code(),
+        Some(255),
+        "timed-out eval should keep existing exit code 255; stdout={} stderr={}",
+        String::from_utf8_lossy(&timed_out.stdout),
+        String::from_utf8_lossy(&timed_out.stderr)
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let check = Command::new(bin)
+        .args([
+            "repl",
+            "eval-code",
+            "--code",
+            "@demo.loop-test/running?",
+            "--output",
+            "json",
+            "--project-dir",
+        ])
+        .arg(root)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "eval-code check failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let check_json: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(
+        check_json["Values"][0].as_str(),
+        Some("false"),
+        "timed-out test loop should have been interrupted: {check_json}"
+    );
+    assert_eq!(
+        count_sessions(port),
+        before,
+        "sessions should remain closed even after an interrupted timeout"
+    );
+}
