@@ -203,15 +203,15 @@ pub fn parse_clojure_file(path: &Path, src: &str) -> Result<Option<FileNsInfo>, 
     }))
 }
 
-fn node_text<'a>(node: Node<'a>, src: &'a str) -> &'a str {
+pub(crate) fn node_text<'a>(node: Node<'a>, src: &'a str) -> &'a str {
     &src[node.byte_range()]
 }
 
-fn normalize_ws(s: &str) -> String {
+pub(crate) fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn unwrap_meta<'a>(mut node: Node<'a>) -> Node<'a> {
+pub(crate) fn unwrap_meta<'a>(mut node: Node<'a>) -> Node<'a> {
     loop {
         if (node.kind() == "meta_lit" || node.kind() == "old_meta_lit")
             && let Some(val) = node.child_by_field_name("value")
@@ -224,7 +224,7 @@ fn unwrap_meta<'a>(mut node: Node<'a>) -> Node<'a> {
     node
 }
 
-fn symbol_text<'a>(node: Node<'a>, src: &'a str) -> Option<&'a str> {
+pub(crate) fn symbol_text<'a>(node: Node<'a>, src: &'a str) -> Option<&'a str> {
     let n = unwrap_meta(node);
     if n.kind() == "sym_lit" {
         let mut cursor = n.walk();
@@ -255,7 +255,7 @@ fn symbol_text<'a>(node: Node<'a>, src: &'a str) -> Option<&'a str> {
     None
 }
 
-fn keyword_text<'a>(node: Node<'a>, src: &'a str) -> Option<&'a str> {
+pub(crate) fn keyword_text<'a>(node: Node<'a>, src: &'a str) -> Option<&'a str> {
     let n = unwrap_meta(node);
     if n.kind() == "kwd_lit" {
         return Some(node_text(n, src));
@@ -291,7 +291,7 @@ fn expand_clj_forms<'a>(container: Node<'a>, src: &'a str, out: &mut Vec<Node<'a
     }
 }
 
-fn select_reader_cond_branch<'a>(cond_node: Node<'a>, src: &'a str) -> Option<Node<'a>> {
+pub(crate) fn select_reader_cond_branch<'a>(cond_node: Node<'a>, src: &'a str) -> Option<Node<'a>> {
     let mut cursor = cond_node.walk();
     let items: Vec<Node<'a>> = cond_node
         .children_by_field_name("value", &mut cursor)

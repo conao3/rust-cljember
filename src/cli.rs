@@ -2,11 +2,16 @@ use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
+use crate::code_intel::{
+    DEFAULT_CONTEXT_MAX_CHARS, DEFAULT_FIND_REFS_LIMIT, DEFAULT_SHOW_DEF_MAX_BYTES,
+    build_repo_context, find_refs, outline_namespace, render_find_refs_text, render_outline_text,
+    render_show_defs_text, show_defs,
+};
 use crate::daemon::{list_sessions, stop_session, warm_up};
-use crate::deps_edn::resolve_project_config;
+use crate::deps_edn::{ProjectConfig, resolve_project_config};
 use crate::runner::{
     EvalOptions, EvalReport, RunChangedOptions, RunChangedReport, RunNamespacesOptions, TestScope,
     execute_eval, execute_run_changed, execute_run_namespaces,
@@ -78,11 +83,73 @@ pub enum TopCommand {
         #[command(subcommand)]
         subcommand: ReplSubcommand,
     },
+    /// Tree-sitter code navigation (no JVM): outline, exact definitions, alias-aware references
+    Code {
+        #[command(subcommand)]
+        subcommand: CodeSubcommand,
+    },
     /// Generate minimal 0-MCP-token instructions for coding agents
     Agent {
         #[command(subcommand)]
         subcommand: AgentSubcommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CodeSubcommand {
+    /// List a namespace's requires and top-level definitions with signatures and line ranges
+    Outline(OutlineArgs),
+    /// Print exact source of definitions (`ns/name`, `name`, `ns/name:dispatch`), incl. protocol methods
+    ShowDef(ShowDefArgs),
+    /// Find definitions, defmethods, protocol impls, and usages of a symbol across src and test
+    FindRefs(FindRefsArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("target").required(true).args(["ns", "file"])))]
+pub struct OutlineArgs {
+    #[arg(long)]
+    pub ns: Option<String>,
+
+    #[arg(long)]
+    pub file: Option<String>,
+
+    #[arg(long, default_value = ".")]
+    pub project_dir: PathBuf,
+
+    #[arg(long, num_args = 1..)]
+    pub aliases: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ShowDefArgs {
+    /// Comma-separated and/or repeated targets
+    #[arg(long, required = true, num_args = 1.., value_delimiter = ',')]
+    pub symbols: Vec<String>,
+
+    #[arg(long, default_value = ".")]
+    pub project_dir: PathBuf,
+
+    #[arg(long, num_args = 1..)]
+    pub aliases: Vec<String>,
+
+    #[arg(long, default_value_t = DEFAULT_SHOW_DEF_MAX_BYTES)]
+    pub max_bytes: usize,
+}
+
+#[derive(Debug, Args)]
+pub struct FindRefsArgs {
+    #[arg(long, required = true)]
+    pub symbol: String,
+
+    #[arg(long, default_value = ".")]
+    pub project_dir: PathBuf,
+
+    #[arg(long, num_args = 1..)]
+    pub aliases: Vec<String>,
+
+    #[arg(long, default_value_t = DEFAULT_FIND_REFS_LIMIT)]
+    pub limit: usize,
 }
 
 #[derive(Debug, Subcommand)]
@@ -222,6 +289,15 @@ pub struct WarmUpArgs {
     /// Startup timeout used with --wait
     #[arg(long, default_value_t = 90000)]
     pub timeout_ms: u64,
+
+    /// Also print the compact project map (SessionStart context); JSON output is a Claude Code
+    /// `hookSpecificOutput.additionalContext` object
+    #[arg(long, default_value_t = false)]
+    pub context: bool,
+
+    /// Maximum characters of the project map printed with --context
+    #[arg(long, default_value_t = DEFAULT_CONTEXT_MAX_CHARS)]
+    pub max_chars: usize,
 }
 
 #[derive(Debug, Args)]
@@ -274,6 +350,8 @@ pub struct StopSessionArgs {
 pub enum AgentSubcommand {
     /// Emit concise 0-MCP-token CLI instructions for Claude Code, Codex, or Gemini CLI
     InitConfig(InitConfigArgs),
+    /// Claude Code PreToolUse(Bash) hook: redirect cold `clojure -M:test` runners to warm cljember
+    HookPreBash,
 }
 
 #[derive(Debug, Args)]
@@ -302,6 +380,24 @@ struct InitConfigReport {
     instructions: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_start_hook: Option<serde_json::Value>,
+}
+
+/// Project config for tree-sitter code commands; falls back to `src`/`test` without `deps.edn`.
+fn code_config(
+    project_dir: &std::path::Path,
+    aliases: &[String],
+) -> Result<ProjectConfig, (i32, String)> {
+    if !project_dir.join("deps.edn").is_file() {
+        return Ok(ProjectConfig {
+            active_paths: ["src", "test"]
+                .into_iter()
+                .filter(|p| project_dir.join(p).is_dir())
+                .map(String::from)
+                .collect(),
+            ..Default::default()
+        });
+    }
+    resolve_project_config(project_dir, aliases, &[]).map_err(|e| (EXIT_HOST_ERROR, e))
 }
 
 pub fn resolve_file_param(raw: &str) -> Result<String, String> {
@@ -450,6 +546,49 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                 }
                 Ok(EXIT_OK)
             }
+            ReplSubcommand::WarmUp(args) if args.context => {
+                let cfg = code_config(&args.project_dir, &args.aliases)?;
+                // Reserve room for the one-line nREPL status appended below.
+                let map =
+                    build_repo_context(&args.project_dir, &cfg, args.max_chars.saturating_sub(100))
+                        .map_err(|e| (EXIT_HOST_ERROR, e))?;
+                let nrepl = if args.project_dir.join("deps.edn").is_file() {
+                    match warm_up(
+                        &args.project_dir,
+                        &cfg,
+                        args.idle_ttl_sec,
+                        args.wait,
+                        std::time::Duration::from_millis(args.timeout_ms),
+                    ) {
+                        Ok(r) => format!("warm nREPL: {} (port {})", r.action, r.port),
+                        Err(e) => format!(
+                            "warm nREPL unavailable: {}",
+                            e.lines()
+                                .next()
+                                .unwrap_or("")
+                                .chars()
+                                .take(70)
+                                .collect::<String>()
+                        ),
+                    }
+                } else {
+                    "warm nREPL: skipped (no deps.edn)".to_string()
+                };
+                let context = format!("{map}{nrepl}\n");
+                match output {
+                    OutputFormat::Json => {
+                        let obj = serde_json::json!({
+                            "hookSpecificOutput": {
+                                "hookEventName": "SessionStart",
+                                "additionalContext": context
+                            }
+                        });
+                        println!("{}", serde_json::to_string(&obj).unwrap());
+                    }
+                    OutputFormat::Table | OutputFormat::Text => print!("{context}"),
+                }
+                Ok(EXIT_OK)
+            }
             ReplSubcommand::WarmUp(args) => {
                 let cfg = resolve_project_config(&args.project_dir, &args.aliases, &[])
                     .map_err(|e| (EXIT_HOST_ERROR, e))?;
@@ -485,6 +624,61 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                 Ok(EXIT_OK)
             }
         },
+        TopCommand::Code { subcommand } => match subcommand {
+            CodeSubcommand::Outline(args) => {
+                let cfg = code_config(&args.project_dir, &args.aliases)?;
+                let target = args.ns.or(args.file).unwrap_or_default();
+                let report = outline_namespace(&args.project_dir, &cfg, &target)
+                    .map_err(|e| (EXIT_HOST_ERROR, e))?
+                    .ok_or_else(|| {
+                        (
+                            EXIT_TARGET_ERROR,
+                            format!("namespace or file not found: {target}"),
+                        )
+                    })?;
+                match output {
+                    OutputFormat::Json => {
+                        println!("{}", serde_json::to_string_pretty(&report).unwrap())
+                    }
+                    OutputFormat::Table | OutputFormat::Text => {
+                        print!("{}", render_outline_text(&report))
+                    }
+                }
+                Ok(EXIT_OK)
+            }
+            CodeSubcommand::ShowDef(args) => {
+                let cfg = code_config(&args.project_dir, &args.aliases)?;
+                let report = show_defs(&args.project_dir, &cfg, &args.symbols, args.max_bytes)
+                    .map_err(|e| (EXIT_HOST_ERROR, e))?;
+                match output {
+                    OutputFormat::Json => {
+                        println!("{}", serde_json::to_string_pretty(&report).unwrap())
+                    }
+                    OutputFormat::Table | OutputFormat::Text => {
+                        print!("{}", render_show_defs_text(&report))
+                    }
+                }
+                Ok(if report.status == "OK" {
+                    EXIT_OK
+                } else {
+                    EXIT_TARGET_ERROR
+                })
+            }
+            CodeSubcommand::FindRefs(args) => {
+                let cfg = code_config(&args.project_dir, &args.aliases)?;
+                let report = find_refs(&args.project_dir, &cfg, &args.symbol, args.limit)
+                    .map_err(|e| (EXIT_HOST_ERROR, e))?;
+                match output {
+                    OutputFormat::Json => {
+                        println!("{}", serde_json::to_string_pretty(&report).unwrap())
+                    }
+                    OutputFormat::Table | OutputFormat::Text => {
+                        print!("{}", render_find_refs_text(&report))
+                    }
+                }
+                Ok(EXIT_OK)
+            }
+        },
         TopCommand::Agent { subcommand } => match subcommand {
             AgentSubcommand::InitConfig(args) => {
                 let (target_name, rec_file) = match args.target {
@@ -493,22 +687,20 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                     AgentTarget::Gemini => ("gemini", "GEMINI.md"),
                 };
                 let instructions = "\
-# Clojure Verification (`cljember`)
+# Clojure Navigation & Verification (`cljember`)
 
-Use `cljember` instead of cold-starting `clojure -M:test`. It manages a warm project nREPL automatically.
+Use `cljember` instead of grep/sed/cat over large .clj/.cljc files and instead of cold-starting `clojure -M:test`.
 
-- After editing `.clj`/`.cljc` files, reload changed namespaces & reverse dependents, run affected tests, and lint:
-  `cljember test run-changed --output table`
-- Run explicit test namespace(s) in the warm nREPL:
-  `cljember test run-namespaces --namespaces <ns> --output table`
-- Fast inner loop: only the changed namespaces' own tests (`<ns>-test`):
-  `cljember test run-changed --scope direct --output table`
-- Run explicit test namespace(s) in the warm nREPL:
-  `cljember test run-namespaces --namespaces <ns> --output table`
-- Evaluate an expression interactively in the warm nREPL:
-  `cljember repl eval-code --code '(+ 1 2)' --output table`
-- Pre-boot the warm nREPL in the background (returns immediately):
-  `cljember repl warm-up --quiet`
+- Navigate code (tree-sitter, no JVM, milliseconds):
+  `cljember code outline --ns <ns> --output text` (requires + every def with signature and line range)
+  `cljember code show-def --symbols <ns/a>,<b>,<ns/multi:dispatch> --output text` (exact source; protocol methods too)
+  `cljember code find-refs --symbol <ns/sym> --output text` (alias/:refer-aware defs, defmethods, impls, usages)
+- After editing, reload changed namespaces & reverse dependents, run affected tests, and lint
+  (failing `deftest` source is inlined): `cljember test run-changed --output table`
+- Fast inner loop, only the changed namespaces' own tests: `cljember test run-changed --scope direct --output table`
+- Run explicit test namespace(s): `cljember test run-namespaces --namespaces <ns> --output table`
+- Evaluate in the warm nREPL: `cljember repl eval-code --code '(+ 1 2)' --ns <ns> --output table`
+- Pre-boot the warm nREPL and print the project map (returns immediately): `cljember repl warm-up --context`
 "
                 .to_string();
                 let session_start_hook = (args.target == AgentTarget::Claude).then(|| {
@@ -517,7 +709,14 @@ Use `cljember` instead of cold-starting `clojure -M:test`. It manages a warm pro
                             "SessionStart": [{
                                 "hooks": [{
                                     "type": "command",
-                                    "command": "cljember repl warm-up --quiet"
+                                    "command": "cljember repl warm-up --context"
+                                }]
+                            }],
+                            "PreToolUse": [{
+                                "matcher": "Bash",
+                                "hooks": [{
+                                    "type": "command",
+                                    "command": "cljember agent hook-pre-bash"
                                 }]
                             }]
                         }
@@ -539,11 +738,24 @@ Use `cljember` instead of cold-starting `clojure -M:test`. It manages a warm pro
                         print!("{}", report.instructions);
                         if let Some(hook) = &report.session_start_hook {
                             println!(
-                                "\n# Claude Code SessionStart hook (merge into .claude/settings.json)\n\n```json\n{}\n```",
+                                "\n# Claude Code hooks (merge into .claude/settings.json)\n\n```json\n{}\n```",
                                 serde_json::to_string_pretty(hook).unwrap()
                             );
                         }
                     }
+                }
+                Ok(EXIT_OK)
+            }
+            AgentSubcommand::HookPreBash => {
+                if std::env::var("CLJEMBER_ALLOW_COLD_TEST").as_deref() == Ok("1") {
+                    return Ok(EXIT_OK);
+                }
+                let mut buf = String::new();
+                if std::io::stdin().read_to_string(&mut buf).is_err() || buf.trim().is_empty() {
+                    return Ok(EXIT_OK);
+                }
+                if let Some(decision) = evaluate_pre_bash_hook(&buf) {
+                    println!("{decision}");
                 }
                 Ok(EXIT_OK)
             }
@@ -635,6 +847,17 @@ fn print_run_changed(report: &RunChangedReport, output: OutputFormat) {
                 if tr.status != "ok" && !tr.output.is_empty() {
                     println!("\nTest Failure ({}):\n{}", tr.namespace, tr.output);
                 }
+                for snip in &tr.failing_test_sources {
+                    println!(
+                        "\nFailing deftest {}/{} ({}:L{}-L{}):\n{}",
+                        tr.namespace,
+                        snip.test_name,
+                        snip.file,
+                        snip.start_line,
+                        snip.end_line,
+                        snip.source
+                    );
+                }
             }
             if let Some(lint) = &report.lint {
                 for f in &lint.findings {
@@ -680,4 +903,213 @@ fn print_eval(report: &EvalReport, output: OutputFormat) {
             }
         }
     }
+}
+
+/// Evaluate a Claude Code `PreToolUse` JSON payload for `Bash`.
+/// Returns a JSON decision string only when the command invokes a cold Clojure test runner
+/// that can run on the warm `cljember` nREPL instead.
+pub fn evaluate_pre_bash_hook(stdin_json: &str) -> Option<String> {
+    let payload: serde_json::Value = serde_json::from_str(stdin_json).ok()?;
+    if let Some(tool) = payload.get("tool_name").and_then(|v| v.as_str())
+        && tool != "Bash"
+    {
+        return None;
+    }
+    let command = payload
+        .get("tool_input")
+        .and_then(|ti| ti.get("command"))
+        .and_then(|c| c.as_str())?;
+    let replacement = detect_cold_clojure_test_replacement(command)?;
+    let reason = format!(
+        "Cold `clojure` test runner blocked: cljember already manages a warm nREPL for this repo. \
+Run {replacement} instead (fast warm nREPL; set CLJEMBER_ALLOW_COLD_TEST=1 to bypass)."
+    );
+    Some(
+        serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }
+        })
+        .to_string(),
+    )
+}
+
+fn detect_cold_clojure_test_replacement(command: &str) -> Option<String> {
+    if command.contains("CLJEMBER_ALLOW_COLD_TEST=1") {
+        return None;
+    }
+    let mut heredoc_end: Option<String> = None;
+    let mut active_lines = Vec::new();
+    for line in command.lines() {
+        if let Some(delim) = &heredoc_end {
+            if line.trim() == delim {
+                heredoc_end = None;
+            }
+            continue;
+        }
+        active_lines.push(line);
+        if let Some(idx) = line.find("<<") {
+            let rest = line[idx + 2..].trim_start_matches('-').trim_start();
+            let raw = rest.split_whitespace().next().unwrap_or("");
+            let delim = raw.trim_matches(|c| c == '\'' || c == '"');
+            if !delim.is_empty() && delim.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                heredoc_end = Some(delim.to_string());
+            }
+        }
+    }
+    let script = active_lines.join("\n");
+    for seg in split_shell_segments(&script) {
+        let tokens: Vec<String> = shell_words(&seg);
+        let mut idx = 0;
+        while idx < tokens.len()
+            && tokens[idx].contains('=')
+            && !tokens[idx].starts_with('-')
+            && !tokens[idx].starts_with('/')
+        {
+            idx += 1;
+        }
+        if idx >= tokens.len() {
+            continue;
+        }
+        let exe = tokens[idx]
+            .rsplit('/')
+            .next()
+            .unwrap_or(tokens[idx].as_str());
+        if exe != "clojure" && exe != "clj" {
+            continue;
+        }
+        let args = &tokens[idx + 1..];
+        if args.iter().any(|a| {
+            a.contains("nrepl.cmdline")
+                || a == "-Spath"
+                || a == "-Stree"
+                || a == "-Sdescribe"
+                || a == "-e"
+                || a == "--eval"
+        }) {
+            continue;
+        }
+        let is_test_runner = args.iter().any(|a| {
+            a.contains("kaocha.runner")
+                || a.contains("cognitect.test-runner")
+                || a.contains("clj-test-runner")
+                || a.starts_with("-X:test")
+                || a.starts_with("-T:test")
+                || (a.starts_with("-M:") && a.contains("test"))
+        });
+        if !is_test_runner {
+            continue;
+        }
+        let mut focus_ns = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            if matches!(args[i].as_str(), "--focus" | "-n" | "--namespace") && i + 1 < args.len() {
+                let candidate = args[i + 1]
+                    .trim_matches(|c| c == '\'' || c == '"')
+                    .trim_start_matches(':');
+                if !candidate.is_empty()
+                    && !candidate.starts_with('-')
+                    && candidate
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    && (candidate.contains('.') || candidate.ends_with("-test"))
+                {
+                    focus_ns.push(candidate.to_string());
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        if !focus_ns.is_empty() {
+            return Some(format!(
+                "`cljember test run-namespaces --namespaces {} --output table`",
+                focus_ns.join(" ")
+            ));
+        }
+        return Some(
+            "`cljember test run-changed --scope direct --output table` (or `cljember test run-changed --output table` for all reverse dependents)"
+                .to_string(),
+        );
+    }
+    None
+}
+
+fn split_shell_segments(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if !in_single => {
+                cur.push(c);
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(c);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(c);
+            }
+            ';' | '\n' if !in_single && !in_double => {
+                if !cur.trim().is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            '&' if !in_single && !in_double && chars.peek() == Some(&'&') => {
+                chars.next();
+                if !cur.trim().is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            '|' if !in_single && !in_double && chars.peek() == Some(&'|') => {
+                chars.next();
+                if !cur.trim().is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn shell_words(seg: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = seg.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if !in_single => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }

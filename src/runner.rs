@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::bencode::NreplClient;
+use crate::code_intel::{FailingTestSnippet, failing_test_snippets, scan_project};
 use crate::daemon::{
     ManagedSessionState, SessionSummary, StoredDef, TreeSyncDiff, compute_workspace_file_hashes,
     current_git_head, diff_workspace_hashes, ensure_session, save_state,
@@ -25,6 +26,10 @@ pub struct TestNsResult {
     pub fail: u64,
     pub error: u64,
     pub output: String,
+    /// Source of up to 3 failing `deftest`s (from `FAIL in (..)` / `ERROR in (..)`), so the
+    /// agent sees the failing assertions without reading the test file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_test_sources: Vec<FailingTestSnippet>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -559,6 +564,7 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
         }
     }
     let test_ms = t_test.elapsed().as_millis() as u64;
+    attach_failing_test_sources(&opts.project_dir, &cfg, &mut test_results);
 
     // Update AST snapshots (and, for managed sessions, the synced file hashes) only when the
     // reload succeeded.
@@ -691,12 +697,13 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
         let _ = save_state(&state_path, st);
     }
     let t_test = Instant::now();
-    let test_results = if reload_err.is_none() {
+    let mut test_results = if reload_err.is_none() {
         run_tests_serial(&mut client, &opts.namespaces, opts.max_bytes)?
     } else {
         Vec::new()
     };
     let test_ms = t_test.elapsed().as_millis() as u64;
+    attach_failing_test_sources(&opts.project_dir, &cfg, &mut test_results);
     if let Some(st) = &state_opt {
         touch_activity(&st.touch_path);
     }
@@ -735,6 +742,28 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
         error_message: reload_err,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })
+}
+
+/// Inline the failing `deftest` sources (tree-sitter lookup, no JVM) into failed results.
+fn attach_failing_test_sources(
+    project_dir: &Path,
+    cfg: &ProjectConfig,
+    results: &mut [TestNsResult],
+) {
+    let needs = |r: &TestNsResult| {
+        r.status != "ok" && (r.output.contains("FAIL in (") || r.output.contains("ERROR in ("))
+    };
+    if !results.iter().any(needs) {
+        return;
+    }
+    let Ok(intel) = scan_project(project_dir, cfg) else {
+        return;
+    };
+    for r in results.iter_mut().filter(|r| needs(r)) {
+        if let Some(file) = intel.file_for_ns(&r.namespace) {
+            r.failing_test_sources = failing_test_snippets(file, &r.output);
+        }
+    }
 }
 
 /// Source-tree view captured when a managed session is attached.
@@ -1064,6 +1093,7 @@ fn parse_test_result(tns: &str, raw: &str) -> Option<TestNsResult> {
         fail: cols[3].parse().unwrap_or(0),
         error: cols[4].parse().unwrap_or(0),
         output: body,
+        failing_test_sources: Vec::new(),
     })
 }
 
@@ -1076,6 +1106,7 @@ fn error_result(tns: &str, output: String) -> TestNsResult {
         fail: 0,
         error: 1,
         output: output.trim().to_string(),
+        failing_test_sources: Vec::new(),
     }
 }
 
