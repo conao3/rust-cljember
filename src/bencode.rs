@@ -74,11 +74,32 @@ impl Value {
     }
 }
 
+struct DecodeError {
+    msg: String,
+    timed_out: bool,
+}
+
+fn is_timeout_io(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
 pub fn decode_from_reader<R: BufRead>(r: &mut R) -> Result<Value, String> {
+    decode_from_reader_inner(r).map_err(|e| e.msg)
+}
+
+fn decode_from_reader_inner<R: BufRead>(r: &mut R) -> Result<Value, DecodeError> {
     let mut prefix = [0u8; 1];
-    r.read_exact(&mut prefix)
-        .map_err(|e| format!("bencode read error: {e}"))?;
-    decode_with_first(prefix[0], r)
+    r.read_exact(&mut prefix).map_err(|e| DecodeError {
+        timed_out: is_timeout_io(&e),
+        msg: format!("bencode read error: {e}"),
+    })?;
+    decode_with_first(prefix[0], r).map_err(|msg| DecodeError {
+        msg,
+        timed_out: false,
+    })
 }
 
 fn decode_with_first<R: BufRead>(first: u8, r: &mut R) -> Result<Value, String> {
@@ -249,6 +270,55 @@ impl NreplClient {
         }
     }
 
+    pub fn interrupt(&mut self, interrupt_id: &str) -> Result<(), String> {
+        let Some(sess) = self.session.clone() else {
+            return Ok(());
+        };
+        let id = self.alloc_id();
+        let mut msg = BTreeMap::new();
+        msg.insert("op".to_string(), Value::str_val("interrupt"));
+        msg.insert("id".to_string(), Value::str_val(id.clone()));
+        msg.insert("session".to_string(), Value::str_val(sess));
+        msg.insert("interrupt-id".to_string(), Value::str_val(interrupt_id));
+        self.send(msg)?;
+        let prev_timeout = self.reader.get_ref().read_timeout().ok().flatten();
+        let _ = self
+            .reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(2)));
+        while let Ok(resp) = decode_from_reader(&mut self.reader) {
+            if resp.get_str("id") == Some(id.as_str()) {
+                break;
+            }
+        }
+        let _ = self.reader.get_ref().set_read_timeout(prev_timeout);
+        Ok(())
+    }
+
+    pub fn close_session(&mut self) -> Result<(), String> {
+        let Some(sess) = self.session.take() else {
+            return Ok(());
+        };
+        let id = self.alloc_id();
+        let mut msg = BTreeMap::new();
+        msg.insert("op".to_string(), Value::str_val("close"));
+        msg.insert("id".to_string(), Value::str_val(id.clone()));
+        msg.insert("session".to_string(), Value::str_val(sess));
+        self.send(msg)?;
+        let prev_timeout = self.reader.get_ref().read_timeout().ok().flatten();
+        let _ = self
+            .reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(1)));
+        while let Ok(resp) = decode_from_reader(&mut self.reader) {
+            if resp.get_str("id") == Some(id.as_str()) {
+                break;
+            }
+        }
+        let _ = self.reader.get_ref().set_read_timeout(prev_timeout);
+        Ok(())
+    }
+
     pub fn eval(
         &mut self,
         code: &str,
@@ -280,7 +350,15 @@ impl NreplClient {
         let mut truncated = false;
 
         loop {
-            let resp = decode_from_reader(&mut self.reader)?;
+            let resp = match decode_from_reader_inner(&mut self.reader) {
+                Ok(r) => r,
+                Err(err) => {
+                    if err.timed_out {
+                        let _ = self.interrupt(&id);
+                    }
+                    return Err(err.msg);
+                }
+            };
             if resp.get_str("id") != Some(id.as_str()) {
                 continue;
             }
@@ -335,6 +413,12 @@ impl NreplClient {
             root_ex,
             truncated,
         })
+    }
+}
+
+impl Drop for NreplClient {
+    fn drop(&mut self) {
+        let _ = self.close_session();
     }
 }
 
