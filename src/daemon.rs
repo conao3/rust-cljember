@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -85,19 +87,100 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn verify_private_dir(path: &Path, require_strict_0700: bool) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat runtime dir {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "refusing runtime dir {}: not a real directory",
+            path.display()
+        ));
+    }
+    let uid = unsafe { libc::getuid() };
+    if meta.uid() != uid {
+        return Err(format!(
+            "refusing runtime dir {}: owned by uid {}, expected {uid}",
+            path.display(),
+            meta.uid()
+        ));
+    }
+    let mode = meta.mode() & 0o777;
+    if require_strict_0700 {
+        if mode != 0o700 {
+            return Err(format!(
+                "refusing runtime dir {}: mode {:04o}, expected 0700",
+                path.display(),
+                mode
+            ));
+        }
+    } else if mode & 0o022 != 0 {
+        return Err(format!(
+            "refusing runtime dir {}: group/world-writable mode {:04o}",
+            path.display(),
+            mode
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(path: &Path, require_strict_0700: bool) -> Result<(), String> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to create runtime dir {}: {e}",
+                path.display()
+            ));
+        }
+    }
+    verify_private_dir(path, require_strict_0700)
+}
+
+fn read_to_string_nofollow(path: &Path) -> std::io::Result<String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let mut out = String::new();
+    file.read_to_string(&mut out)?;
+    Ok(out)
+}
+
+fn write_private_nofollow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)
+}
+
 pub fn runtime_dir() -> Result<PathBuf, String> {
-    let base = if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
         && !xdg.is_empty()
     {
-        PathBuf::from(xdg)
+        let base = PathBuf::from(xdg);
+        if !base.exists() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&base)
+                .map_err(|e| format!("failed to create runtime dir {}: {e}", base.display()))?;
+        }
+        let dir = base.join("cljember");
+        ensure_private_dir(&dir, false)?;
+        Ok(dir)
     } else {
         let uid = unsafe { libc::getuid() };
-        PathBuf::from(format!("/tmp/cljember-runtime-{uid}"))
-    };
-    let dir = base.join("cljember");
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("failed to create runtime dir {}: {e}", dir.display()))?;
-    Ok(dir)
+        let base = PathBuf::from(format!("/tmp/cljember-runtime-{uid}"));
+        ensure_private_dir(&base, true)?;
+        let dir = base.join("cljember");
+        ensure_private_dir(&dir, true)?;
+        Ok(dir)
+    }
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
@@ -324,24 +407,34 @@ fn probe_nrepl(port: u16, timeout: Duration) -> bool {
 
 pub fn load_state(project_dir: &Path) -> Result<(PathBuf, Option<ManagedSessionState>), String> {
     let (_, hash) = project_hash(project_dir)?;
-    let state_path = runtime_dir()?.join(format!("{hash}.json"));
-    if !state_path.is_file() {
+    let rdir = runtime_dir()?;
+    let state_path = rdir.join(format!("{hash}.json"));
+    let Ok(text) = read_to_string_nofollow(&state_path) else {
         return Ok((state_path, None));
+    };
+    let mut parsed = serde_json::from_str::<ManagedSessionState>(&text).ok();
+    if let Some(st) = parsed.as_mut() {
+        st.log_path = rdir
+            .join(format!("{hash}.log"))
+            .to_string_lossy()
+            .into_owned();
+        st.touch_path = rdir
+            .join(format!("{hash}.touch"))
+            .to_string_lossy()
+            .into_owned();
     }
-    let text = fs::read_to_string(&state_path).unwrap_or_default();
-    let parsed = serde_json::from_str::<ManagedSessionState>(&text).ok();
     Ok((state_path, parsed))
 }
 
 pub fn save_state(state_path: &Path, state: &ManagedSessionState) -> Result<(), String> {
     let json = serde_json::to_string_pretty(state)
         .map_err(|e| format!("failed to serialize session state: {e}"))?;
-    fs::write(state_path, json)
+    write_private_nofollow(state_path, json.as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", state_path.display()))
 }
 
 pub fn touch_activity(touch_path: &str) {
-    let _ = fs::write(touch_path, now_ms().to_string());
+    let _ = write_private_nofollow(Path::new(touch_path), now_ms().to_string().as_bytes());
 }
 
 /// Exclusive per-project advisory lock (`flock`) serializing the check-and-spawn critical
@@ -357,6 +450,8 @@ fn lock_project(rdir: &Path, hash: &str) -> Result<ProjectLock, String> {
         .create(true)
         .truncate(false)
         .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
         .open(&lock_path)
         .map_err(|e| format!("failed to open lock {}: {e}", lock_path.display()))?;
     use std::os::fd::AsRawFd;
@@ -516,12 +611,17 @@ fn spawn_daemon(
     }
     alias_flag.push_str(":__cljember_nrepl");
 
-    let log_file = File::create(&log_path)
-        .map_err(|e| format!("failed to create daemon log {}: {e}", log_path.display()))?;
-    let log_err = OpenOptions::new()
-        .append(true)
+    let log_file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
         .open(&log_path)
-        .map_err(|e| format!("failed to open daemon log {}: {e}", log_path.display()))?;
+        .map_err(|e| format!("failed to create daemon log {}: {e}", log_path.display()))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("failed to clone daemon log {}: {e}", log_path.display()))?;
 
     let mut cmd = Command::new("clojure");
     cmd.current_dir(canon)
@@ -860,7 +960,7 @@ pub fn list_sessions() -> Result<Vec<SessionSummary>, String> {
         if p.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(txt) = fs::read_to_string(&p)
+        if let Ok(txt) = read_to_string_nofollow(&p)
             && let Ok(st) = serde_json::from_str::<ManagedSessionState>(&txt)
         {
             let alive = is_managed_daemon_alive(&st);
