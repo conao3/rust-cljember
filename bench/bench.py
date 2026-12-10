@@ -383,17 +383,20 @@ def build_agent_prompt(task: dict[str, Any], arm: str, harness_name: str, prompt
     elif arm == "harness":
         base += (
             f"\n## Available Tooling (`{harness_name}`)\n"
-            f"`{harness_name}` is installed on PATH and automatically manages a warm project nREPL.\n"
-            f"- Fast inner-loop check (direct counterpart tests + `clj-kondo`): `{harness_name} test run-changed --scope direct --output table`\n"
+            f"`{harness_name}` is installed on PATH, provides instant (< 15 ms, zero-JVM) Tree-sitter Clojure code navigation, and automatically manages a warm project nREPL.\n"
+            f"- Inspect namespace structure without reading whole files: `{harness_name} code outline --ns <ns> --output text` (or `--file <path>`)\n"
+            f"- Fetch exact balanced S-expression definitions in one call: `{harness_name} code show-def --symbols <ns/name1,ns/name2> --output text`\n"
+            f"- Find definitions, protocol impls, defmethods, and call sites (alias/`:refer`-aware): `{harness_name} code find-refs --symbol <ns/name> --output text`\n"
+            f"- Fast inner-loop check (direct counterpart tests + `clj-kondo`, with failing `deftest` source inlined): `{harness_name} test run-changed --scope direct --output table`\n"
             f"- Full affected check (changed namespaces & reverse dependents in parallel + `clj-kondo`): `{harness_name} test run-changed --output table`\n"
             f"- Run explicit test namespace(s) in the warm nREPL: `{harness_name} test run-namespaces --namespaces <ns> --output table`\n"
             f"- Evaluate Clojure form(s) in the warm nREPL: `{harness_name} repl eval-code --code '<expr>' --output table`\n"
-            f"- Once `{harness_name} test run-changed` or `{harness_name} test run-namespaces` reports `STATUS: OK` with affected tests passing, you do not need to re-run cold `clojure` test commands.\n"
+            f"- Once `{harness_name} test run-changed` or `{harness_name} test run-namespaces` reports `STATUS: OK` with affected tests passing, finish immediately without running redundant cold `clojure` test commands.\n"
         )
     return base
 
 
-def parse_claude_stream(stream_path: Path) -> dict[str, Any]:
+def parse_claude_stream(stream_path: Path, allowed_hook_events: set[str] | None = None) -> dict[str, Any]:
     """Parse `claude -p --output-format stream-json --verbose` JSONL output."""
     tokens = {
         "input_tokens": 0,
@@ -436,7 +439,8 @@ def parse_claude_stream(stream_path: Path) -> dict[str, Any]:
         if etype == "system":
             st = ev.get("subtype")
             if st == "hook_started":
-                if "warm-up" not in json.dumps(ev):
+                he = str(ev.get("hook_event") or "")
+                if not (allowed_hook_events and he in allowed_hook_events) and "warm-up" not in json.dumps(ev):
                     host_hooks_fired += 1
             elif st == "init":
                 mcp_servers_registered = ev.get("mcp_servers") or []
@@ -799,11 +803,22 @@ def cmd_run(args: argparse.Namespace) -> None:
                                         "hooks": [
                                             {
                                                 "type": "command",
-                                                "command": f"{harness_name} repl warm-up --quiet",
+                                                "command": f"{harness_name} repl warm-up --context",
                                             }
                                         ]
                                     }
-                                ]
+                                ],
+                                "PreToolUse": [
+                                    {
+                                        "matcher": "Bash",
+                                        "hooks": [
+                                            {
+                                                "type": "command",
+                                                "command": f"{harness_name} agent hook-pre-bash",
+                                            }
+                                        ]
+                                    }
+                                ],
                             }
                         }
                         warmup_cfg_path.write_text(json.dumps(warmup_cfg, indent=2))
@@ -885,8 +900,9 @@ def cmd_run(args: argparse.Namespace) -> None:
                             eval_out += "\n=== FULL SUITE ===\n" + full_out
                 (t_out_dir / "eval_output.txt").write_text(eval_out)
 
+                allowed_hooks = {"SessionStart", "PreToolUse"} if (args.arm == "harness" and args.warmup_hook) else None
                 parsed_agent = (
-                    parse_claude_stream(stream_path)
+                    parse_claude_stream(stream_path, allowed_hooks)
                     if args.agent == "claude"
                     else parse_codex_stream(stream_path)
                 )
