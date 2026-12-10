@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
-use crate::daemon::{list_sessions, stop_session};
+use crate::daemon::{list_sessions, stop_session, warm_up};
+use crate::deps_edn::resolve_project_config;
 use crate::runner::{
-    EvalOptions, EvalReport, RunChangedOptions, RunChangedReport, RunNamespacesOptions,
+    EvalOptions, EvalReport, RunChangedOptions, RunChangedReport, RunNamespacesOptions, TestScope,
     execute_eval, execute_run_changed, execute_run_namespaces,
 };
 
@@ -28,6 +29,14 @@ pub enum AgentTarget {
     Claude,
     Codex,
     Gemini,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum, PartialEq, Eq)]
+pub enum ScopeArg {
+    /// Direct tests first, then (in parallel) every other affected test namespace
+    Affected,
+    /// Only test namespaces matching the changed namespaces (`<ns>` / `<ns>-test(s)`)
+    Direct,
 }
 
 #[derive(Debug, Parser)]
@@ -127,6 +136,14 @@ pub struct RunChangedArgs {
 
     #[arg(long, default_value_t = 16384)]
     pub max_bytes: usize,
+
+    /// Which affected test namespaces to run
+    #[arg(long, value_enum, default_value_t = ScopeArg::Affected)]
+    pub scope: ScopeArg,
+
+    /// Keep running indirect tests even when a direct test fails
+    #[arg(long, default_value_t = false)]
+    pub no_fail_fast: bool,
 }
 
 #[derive(Debug, Args)]
@@ -179,6 +196,32 @@ pub enum ReplSubcommand {
     ListSessions,
     /// Stop the managed background nREPL daemon for a project
     StopSession(StopSessionArgs),
+    /// Start the managed nREPL daemon in the background and return immediately (SessionStart hook)
+    WarmUp(WarmUpArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WarmUpArgs {
+    #[arg(long, default_value = ".")]
+    pub project_dir: PathBuf,
+
+    #[arg(long, num_args = 1..)]
+    pub aliases: Vec<String>,
+
+    #[arg(long, default_value_t = 1800)]
+    pub idle_ttl_sec: u64,
+
+    /// Print nothing on success
+    #[arg(long, default_value_t = false)]
+    pub quiet: bool,
+
+    /// Block until the nREPL daemon accepts connections
+    #[arg(long, default_value_t = false)]
+    pub wait: bool,
+
+    /// Startup timeout used with --wait
+    #[arg(long, default_value_t = 90000)]
+    pub timeout_ms: u64,
 }
 
 #[derive(Debug, Args)]
@@ -257,6 +300,8 @@ struct InitConfigReport {
     target: String,
     recommended_file: String,
     instructions: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_start_hook: Option<serde_json::Value>,
 }
 
 pub fn resolve_file_param(raw: &str) -> Result<String, String> {
@@ -301,6 +346,11 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                     max_length: args.max_length,
                     max_depth: args.max_depth,
                     max_bytes: args.max_bytes,
+                    scope: match args.scope {
+                        ScopeArg::Affected => TestScope::Affected,
+                        ScopeArg::Direct => TestScope::Direct,
+                    },
+                    fail_fast: !args.no_fail_fast,
                 })
                 .map_err(|e| (EXIT_HOST_ERROR, e))?;
                 print_run_changed(&report, output);
@@ -400,6 +450,40 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                 }
                 Ok(EXIT_OK)
             }
+            ReplSubcommand::WarmUp(args) => {
+                let cfg = resolve_project_config(&args.project_dir, &args.aliases, &[])
+                    .map_err(|e| (EXIT_HOST_ERROR, e))?;
+                let report = warm_up(
+                    &args.project_dir,
+                    &cfg,
+                    args.idle_ttl_sec,
+                    args.wait,
+                    std::time::Duration::from_millis(args.timeout_ms),
+                )
+                .map_err(|e| (EXIT_HOST_ERROR, e))?;
+                if args.quiet {
+                    return Ok(EXIT_OK);
+                }
+                match output {
+                    OutputFormat::Json => {
+                        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    }
+                    OutputFormat::Table | OutputFormat::Text => {
+                        println!("STATUS: {}", report.status);
+                        println!(
+                            "WarmUp\t{}\tpid {}\tport {}\t{} ms",
+                            report.action,
+                            report
+                                .pid
+                                .map(|p| p.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                            report.port,
+                            report.elapsed_ms
+                        );
+                    }
+                }
+                Ok(EXIT_OK)
+            }
         },
         TopCommand::Agent { subcommand } => match subcommand {
             AgentSubcommand::InitConfig(args) => {
@@ -417,15 +501,35 @@ Use `cljember` instead of cold-starting `clojure -M:test`. It manages a warm pro
   `cljember test run-changed --output table`
 - Run explicit test namespace(s) in the warm nREPL:
   `cljember test run-namespaces --namespaces <ns> --output table`
+- Fast inner loop: only the changed namespaces' own tests (`<ns>-test`):
+  `cljember test run-changed --scope direct --output table`
+- Run explicit test namespace(s) in the warm nREPL:
+  `cljember test run-namespaces --namespaces <ns> --output table`
 - Evaluate an expression interactively in the warm nREPL:
   `cljember repl eval-code --code '(+ 1 2)' --output table`
+- Pre-boot the warm nREPL in the background (returns immediately):
+  `cljember repl warm-up --quiet`
 "
                 .to_string();
+                let session_start_hook = (args.target == AgentTarget::Claude).then(|| {
+                    serde_json::json!({
+                        "hooks": {
+                            "SessionStart": [{
+                                "hooks": [{
+                                    "type": "command",
+                                    "command": "cljember repl warm-up --quiet"
+                                }]
+                            }]
+                        }
+                    })
+                });
+
                 let report = InitConfigReport {
                     status: "OK".to_string(),
                     target: target_name.to_string(),
                     recommended_file: rec_file.to_string(),
                     instructions,
+                    session_start_hook,
                 };
                 match output {
                     OutputFormat::Json => {
@@ -433,6 +537,12 @@ Use `cljember` instead of cold-starting `clojure -M:test`. It manages a warm pro
                     }
                     OutputFormat::Table | OutputFormat::Text => {
                         print!("{}", report.instructions);
+                        if let Some(hook) = &report.session_start_hook {
+                            println!(
+                                "\n# Claude Code SessionStart hook (merge into .claude/settings.json)\n\n```json\n{}\n```",
+                                serde_json::to_string_pretty(hook).unwrap()
+                            );
+                        }
                     }
                 }
                 Ok(EXIT_OK)

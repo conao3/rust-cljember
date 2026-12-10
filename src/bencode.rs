@@ -191,6 +191,14 @@ impl NreplClient {
         })
     }
 
+    /// Adjust the per-read socket timeout (e.g. for a long batched eval).
+    pub fn set_read_timeout(&mut self, timeout: Duration) -> Result<(), String> {
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| format!("failed to set read timeout: {e}"))
+    }
+
     fn alloc_id(&mut self) -> String {
         let id = format!("cljember-{}", self.next_id);
         self.next_id += 1;

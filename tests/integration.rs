@@ -5,9 +5,11 @@ use std::path::Path;
 use std::process::Command;
 
 use cljember::bencode::{Value, decode_from_reader};
+use cljember::daemon::parse_port_from_log;
 use cljember::deps_edn::{build_nrepl_spawn_args, resolve_project_config};
 use cljember::ns_graph::{diff_defs, parse_clojure_file};
 use cljember::planner::{PlanError, plan_reload};
+use cljember::runner::partition_direct_tests;
 use tempfile::TempDir;
 
 #[test]
@@ -155,7 +157,10 @@ fn deps_edn_alias_selection_handles_real_repo_shapes() {
     assert_eq!(cfg.aliases, vec!["clj-1.12", "test-runner"]);
     assert!(cfg.active_paths.contains(&"test".to_string()));
     let spawn = build_nrepl_spawn_args(&cfg.aliases);
-    assert_eq!(spawn[2], "-M:clj-1.12:test-runner:__cljember_nrepl");
+    assert_eq!(
+        spawn.last().unwrap(),
+        "-M:clj-1.12:test-runner:__cljember_nrepl"
+    );
 
     // 2. edamame shape: :test (1.10.3) and :dev (1.10.0) -> must NOT merge :dev!
     let td2 = TempDir::new().unwrap();
@@ -201,6 +206,84 @@ fn cli_help_version_and_syntax_exit_252() {
     let stdout = String::from_utf8_lossy(&init.stdout);
     assert!(stdout.contains("cljember test run-changed --output table"));
     assert!(stdout.contains("cljember repl eval-code"));
+    assert!(stdout.contains("cljember test run-changed --scope direct"));
+    assert!(stdout.contains("SessionStart"));
+    assert!(stdout.contains("cljember repl warm-up --quiet"));
+
+    let init_json = Command::new(bin)
+        .args(["agent", "init-config", "--target", "claude"])
+        .output()
+        .unwrap();
+    let j: serde_json::Value = serde_json::from_slice(&init_json.stdout).unwrap();
+    assert_eq!(
+        j["SessionStartHook"]["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        "cljember repl warm-up --quiet"
+    );
+    let codex = Command::new(bin)
+        .args(["agent", "init-config", "--target", "codex"])
+        .output()
+        .unwrap();
+    let jc: serde_json::Value = serde_json::from_slice(&codex.stdout).unwrap();
+    assert!(jc.get("SessionStartHook").is_none());
+
+    let help = Command::new(bin)
+        .args(["repl", "warm-up", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(help_out.contains("--quiet") && help_out.contains("--wait"));
+}
+
+#[test]
+fn spawn_args_default_to_full_jit_with_fast_boot_opt_in() {
+    let spawn = build_nrepl_spawn_args(&["test".to_string()]);
+    if std::env::var("CLJEMBER_FAST_BOOT").as_deref() == Ok("1") {
+        assert_eq!(spawn[0], "-J-XX:TieredStopAtLevel=1");
+        assert_eq!(spawn[1], "-Sdeps");
+    } else {
+        assert!(!spawn.iter().any(|a| a.contains("TieredStopAtLevel")));
+        assert_eq!(spawn[0], "-Sdeps");
+    }
+    assert_eq!(spawn.last().unwrap(), "-M:test:__cljember_nrepl");
+}
+
+#[test]
+fn daemon_log_port_parsing() {
+    assert_eq!(
+        parse_port_from_log("WARNING: x\nnREPL server started on port 45123 on host 127.0.0.1\n"),
+        Some(45123)
+    );
+    assert_eq!(
+        parse_port_from_log("CLJEMBER_NREPL_PORT=4000\n"),
+        Some(4000)
+    );
+    assert_eq!(parse_port_from_log("Downloading: nrepl/nrepl\n"), None);
+    assert_eq!(
+        parse_port_from_log("nREPL server started on port 0\n"),
+        None
+    );
+}
+
+#[test]
+fn direct_tests_partition_preserves_order() {
+    let affected: Vec<String> = [
+        "a.core-test",
+        "a.mid-test",
+        "a.util-tests",
+        "a.changed",
+        "b.x-test",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let changed: BTreeSet<String> = ["a.core", "a.util", "a.changed"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let (direct, indirect) = partition_direct_tests(&affected, &changed);
+    assert_eq!(direct, vec!["a.core-test", "a.util-tests", "a.changed"]);
+    assert_eq!(indirect, vec!["a.mid-test", "b.x-test"]);
 }
 
 #[test]
@@ -401,4 +484,231 @@ fn end_to_end_live_clojure_warm_nrepl_and_selective_tests() {
     assert!(stop.status.success());
     let jstop: serde_json::Value = serde_json::from_slice(&stop.stdout).unwrap();
     assert_eq!(jstop["Stopped"], true);
+}
+
+fn git(root: &Path, args: &[&str]) {
+    assert!(
+        Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn end_to_end_live_warm_up_attach_and_direct_first_tests() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(bin)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/core.clj"),
+        "(ns demo.core)\n(defn inc-val [x] (+ x 1))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/mid.clj"),
+        "(ns demo.mid (:require [demo.core :as c]))\n(defn double-inc [x] (* 2 (c/inc-val x)))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/mid2.clj"),
+        "(ns demo.mid2 (:require [demo.core :as c]))\n(defn triple-inc [x] (* 3 (c/inc-val x)))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/core_test.clj"),
+        "(ns demo.core-test (:require [clojure.test :refer [deftest is]] [demo.core :as c]))\n(deftest inc-val-test (is (= 3 (c/inc-val 2))))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/mid_test.clj"),
+        "(ns demo.mid-test (:require [clojure.test :refer [deftest is]] [demo.mid :as m]))\n(deftest double-inc-test (Thread/sleep 300) (is (= 6 (m/double-inc 2))))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/mid2_test.clj"),
+        "(ns demo.mid2-test (:require [clojure.test :refer [deftest is]] [demo.mid2 :as m]))\n(deftest triple-inc-test (Thread/sleep 300) (is (= 9 (m/triple-inc 2))))\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q", "-b", "master"]);
+    git(root, &["config", "user.name", "test"]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "--no-verify", "-m", "init"]);
+
+    // 1. Non-blocking warm-up: spawns the detached JVM and returns while it is still booting.
+    let wu = run(&["repl", "warm-up", "--project-dir", pdir]);
+    assert!(
+        wu.status.success(),
+        "warm-up failed: {}",
+        String::from_utf8_lossy(&wu.stderr)
+    );
+    let jwu: serde_json::Value = serde_json::from_slice(&wu.stdout).unwrap();
+    assert_eq!(jwu["Status"], "OK");
+    assert_eq!(jwu["Action"], "spawned");
+    assert_eq!(jwu["Port"], 0);
+    let pid = jwu["Pid"].as_u64().unwrap();
+    eprintln!("warm-up spawn returned in {} ms", jwu["ElapsedMs"]);
+    assert!(jwu["ElapsedMs"].as_u64().unwrap() < 2000);
+
+    // 2. A second warm-up while booting must not spawn another JVM; --quiet prints nothing.
+    let wu2 = run(&["repl", "warm-up", "--project-dir", pdir]);
+    let jwu2: serde_json::Value = serde_json::from_slice(&wu2.stdout).unwrap();
+    assert_eq!(jwu2["Action"], "booting");
+    assert_eq!(jwu2["Pid"].as_u64().unwrap(), pid);
+    let wuq = run(&["repl", "warm-up", "--quiet", "--project-dir", pdir]);
+    assert!(wuq.status.success());
+    assert!(wuq.stdout.is_empty());
+
+    // 3. run-changed immediately attaches to the SAME booting JVM; direct test runs first,
+    //    the two indirect tests run in parallel.
+    fs::write(
+        root.join("src/demo/core.clj"),
+        "(ns demo.core)\n(defn inc-val [x] (+ x 1)) ; edited\n",
+    )
+    .unwrap();
+    let out = run(&["test", "run-changed", "--project-dir", pdir, "--no-lint"]);
+    let so = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "run-changed failed:\n{so}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_str(&so).unwrap();
+    assert_eq!(j["Status"], "OK");
+    assert_eq!(j["Session"]["Pid"].as_u64().unwrap(), pid);
+    assert_eq!(
+        j["DirectTestNamespaces"],
+        serde_json::json!(["demo.core-test"])
+    );
+    let ran: Vec<&str> = j["TestResults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["Namespace"].as_str().unwrap())
+        .collect();
+    assert_eq!(ran.len(), 3);
+    assert_eq!(ran[0], "demo.core-test");
+    let mut rest = ran[1..].to_vec();
+    rest.sort();
+    assert_eq!(rest, vec!["demo.mid-test", "demo.mid2-test"]);
+    assert_eq!(j["TotalTests"], 3);
+    // Parallel runs bind an isolated *test-out* per namespace.
+    assert_eq!(j["Warnings"], serde_json::json!([]));
+    for r in j["TestResults"].as_array().unwrap() {
+        let output = r["Output"].as_str().unwrap();
+        match r["Namespace"].as_str().unwrap() {
+            "demo.mid-test" => assert!(
+                output.contains("Testing demo.mid-test") && !output.contains("demo.mid2-test"),
+                "{output}"
+            ),
+            "demo.mid2-test" => assert!(
+                output.contains("Testing demo.mid2-test") && !output.contains("demo.mid-test"),
+                "{output}"
+            ),
+            _ => {}
+        }
+    }
+    assert_eq!(j["TotalPass"], 3);
+
+    // 4. warm-up on a ready daemon reuses it.
+    let wu3 = run(&["repl", "warm-up", "--project-dir", pdir]);
+    let jwu3: serde_json::Value = serde_json::from_slice(&wu3.stdout).unwrap();
+    assert_eq!(jwu3["Action"], "reused");
+    assert_eq!(jwu3["Pid"].as_u64().unwrap(), pid);
+    assert!(jwu3["Port"].as_u64().unwrap() > 0);
+
+    // 5. --scope direct runs only the direct test namespace.
+    let outd = run(&[
+        "test",
+        "run-changed",
+        "--project-dir",
+        pdir,
+        "--no-lint",
+        "--scope",
+        "direct",
+    ]);
+    assert!(outd.status.success());
+    let jd: serde_json::Value = serde_json::from_slice(&outd.stdout).unwrap();
+    assert_eq!(jd["Session"]["Pid"].as_u64().unwrap(), pid);
+    assert_eq!(jd["TestResults"].as_array().unwrap().len(), 1);
+    assert_eq!(jd["TestResults"][0]["Namespace"], "demo.core-test");
+    assert_eq!(
+        jd["SkippedTestNamespaces"].as_array().unwrap().len(),
+        2,
+        "{jd}"
+    );
+
+    // 6. Broken change: fail-fast stops after the failing direct test.
+    fs::write(
+        root.join("src/demo/core.clj"),
+        "(ns demo.core)\n(defn inc-val [x] (+ x 99))\n",
+    )
+    .unwrap();
+    let outf = run(&["test", "run-changed", "--project-dir", pdir, "--no-lint"]);
+    assert_eq!(outf.status.code(), Some(254));
+    let jf: serde_json::Value = serde_json::from_slice(&outf.stdout).unwrap();
+    assert_eq!(jf["Status"], "TEST_FAILED");
+    assert_eq!(jf["TestResults"].as_array().unwrap().len(), 1);
+    assert_eq!(jf["TestResults"][0]["Namespace"], "demo.core-test");
+    assert_eq!(jf["SkippedTestNamespaces"].as_array().unwrap().len(), 2);
+
+    // 7. --no-fail-fast runs everything (genuine parallel failures are confirmed serially).
+    let outn = run(&[
+        "test",
+        "run-changed",
+        "--project-dir",
+        pdir,
+        "--no-lint",
+        "--no-fail-fast",
+    ]);
+    assert_eq!(outn.status.code(), Some(254));
+    let jn: serde_json::Value = serde_json::from_slice(&outn.stdout).unwrap();
+    let results = jn["TestResults"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["Namespace"], "demo.core-test");
+    for r in results {
+        assert_eq!(r["Status"], "failed", "{r}");
+        let output = r["Output"].as_str().unwrap();
+        match r["Namespace"].as_str().unwrap() {
+            "demo.mid-test" => {
+                assert!(output.contains("double-inc-test") && !output.contains("triple-inc-test"))
+            }
+            "demo.mid2-test" => {
+                assert!(output.contains("triple-inc-test") && !output.contains("double-inc-test"))
+            }
+            _ => {}
+        }
+    }
+
+    let stop = run(&["repl", "stop-session", "--project-dir", pdir]);
+    assert!(stop.status.success());
 }

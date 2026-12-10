@@ -549,6 +549,17 @@ pub fn resolve_project_config(
     Ok(cfg)
 }
 
+/// JVM flags prepended to every `clojure` spawn. C1-only JIT (`TieredStopAtLevel=1`) cuts
+/// JVM boot and namespace-loading time substantially for short-lived test/REPL sessions.
+/// Set `CLJEMBER_FULL_JIT=1` to keep the full C2 tiered JIT.
+pub fn jvm_boot_flags() -> Vec<String> {
+    if std::env::var("CLJEMBER_FAST_BOOT").as_deref() == Ok("1") {
+        vec!["-J-XX:TieredStopAtLevel=1".to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
 pub fn build_nrepl_spawn_args(aliases: &[String]) -> Vec<String> {
     let sdeps = r#"{:aliases {:__cljember_nrepl {:extra-deps {nrepl/nrepl {:mvn/version "1.3.1"}} :main-opts ["-m" "nrepl.cmdline" "--port" "0"]}}}"#;
     let mut alias_flag = String::from("-M");
@@ -557,5 +568,7 @@ pub fn build_nrepl_spawn_args(aliases: &[String]) -> Vec<String> {
         alias_flag.push_str(a.trim_start_matches(':'));
     }
     alias_flag.push_str(":__cljember_nrepl");
-    vec!["-Sdeps".to_string(), sdeps.to_string(), alias_flag]
+    let mut args = jvm_boot_flags();
+    args.extend(["-Sdeps".to_string(), sdeps.to_string(), alias_flag]);
+    args
 }

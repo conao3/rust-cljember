@@ -55,6 +55,10 @@ pub struct RunChangedReport {
     pub reloaded_namespaces: Vec<String>,
     pub unmapped_symbols: Vec<String>,
     pub affected_test_namespaces: Vec<String>,
+    /// Affected test namespaces that directly test a changed namespace (run first)
+    pub direct_test_namespaces: Vec<String>,
+    /// Affected test namespaces not run (`--scope direct`, or fail-fast after a direct failure)
+    pub skipped_test_namespaces: Vec<String>,
     pub reload_duration_ms: u64,
     pub test_duration_ms: u64,
     pub total_tests: u64,
@@ -82,6 +86,12 @@ pub struct EvalReport {
     pub elapsed_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestScope {
+    Affected,
+    Direct,
+}
+
 #[derive(Debug, Clone)]
 pub struct RunChangedOptions {
     pub project_dir: std::path::PathBuf,
@@ -96,6 +106,8 @@ pub struct RunChangedOptions {
     pub max_length: u64,
     pub max_depth: u64,
     pub max_bytes: usize,
+    pub scope: TestScope,
+    pub fail_fast: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +138,21 @@ pub struct EvalOptions {
     pub max_length: u64,
     pub max_depth: u64,
     pub max_bytes: usize,
+}
+
+/// Split affected test namespaces (order preserved) into direct tests — namespaces that are
+/// themselves changed or named `<c>-test` / `<c>-tests` for a changed namespace `c` — and the
+/// remaining indirect (reverse-dependency) tests.
+pub fn partition_direct_tests(
+    affected_tests: &[String],
+    changed_ns: &BTreeSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    affected_tests.iter().cloned().partition(|t| {
+        changed_ns.contains(t)
+            || t.strip_suffix("-tests")
+                .or_else(|| t.strip_suffix("-test"))
+                .is_some_and(|base| changed_ns.contains(base))
+    })
 }
 
 pub fn detect_git_changed_files(project_dir: &Path) -> Result<(Vec<String>, Vec<String>), String> {
@@ -401,6 +428,8 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
                 reloaded_namespaces: Vec::new(),
                 unmapped_symbols: Vec::new(),
                 affected_test_namespaces: Vec::new(),
+                direct_test_namespaces: Vec::new(),
+                skipped_test_namespaces: Vec::new(),
                 reload_duration_ms: 0,
                 test_duration_ms: 0,
                 total_tests: 0,
@@ -425,18 +454,73 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
         None
     };
 
-    let (reload_ms, test_ms, test_results, reload_err) = run_reload_and_tests_via_nrepl(
-        session.port,
+    let (direct_tests, indirect_tests) = partition_direct_tests(&plan.affected_tests, &changed_ns);
+    let direct_only = opts.scope == TestScope::Direct && !direct_tests.is_empty();
+
+    let mut client = NreplClient::connect(session.port, Duration::from_millis(opts.timeout_ms))?;
+    let (reload_ms, reload_err) = reload_via_nrepl(
+        &mut client,
         &removed_ns,
         &unmap_pairs,
         &changed_ns,
         &plan.reload_order,
         &plan.affected_tests,
-        opts.timeout_ms,
-        opts.max_length,
-        opts.max_depth,
         opts.max_bytes,
     )?;
+    let mut test_results = Vec::new();
+    let mut skipped_tests = Vec::new();
+    let t_test = Instant::now();
+    if reload_err.is_none() {
+        test_results = run_tests_serial(&mut client, &direct_tests, opts.max_bytes)?;
+        let direct_failed = test_results.iter().any(|r| r.status != "ok");
+        if direct_only {
+            skipped_tests = indirect_tests;
+        } else if opts.fail_fast && direct_failed {
+            if !indirect_tests.is_empty() {
+                warnings.push(format!(
+                    "Fail-fast: skipped {} indirect test namespace(s) after a direct test failure; pass --no-fail-fast to run them.",
+                    indirect_tests.len()
+                ));
+            }
+            skipped_tests = indirect_tests;
+        } else if indirect_tests.len() > 1 {
+            let mut parallel = run_tests_parallel(
+                &mut client,
+                &indirect_tests,
+                opts.max_bytes,
+                opts.timeout_ms,
+            )?;
+            // Tests sharing global JVM state (with-redefs, registries, instrumentation) can fail
+            // spuriously when interleaved; re-run parallel failures serially for the verdict.
+            let failed: Vec<String> = parallel
+                .iter()
+                .filter(|r| r.status != "ok")
+                .map(|r| r.namespace.clone())
+                .collect();
+            if !failed.is_empty() {
+                for rerun in run_tests_serial(&mut client, &failed, opts.max_bytes)? {
+                    if rerun.status == "ok" {
+                        warnings.push(format!(
+                            "Namespace `{}` failed under parallel execution but passed when re-run serially (shared global state between test namespaces).",
+                            rerun.namespace
+                        ));
+                    }
+                    if let Some(slot) = parallel.iter_mut().find(|r| r.namespace == rerun.namespace)
+                    {
+                        *slot = rerun;
+                    }
+                }
+            }
+            test_results.extend(parallel);
+        } else {
+            test_results.extend(run_tests_serial(
+                &mut client,
+                &indirect_tests,
+                opts.max_bytes,
+            )?);
+        }
+    }
+    let test_ms = t_test.elapsed().as_millis() as u64;
 
     // Update AST snapshots in managed session state only when reload succeeded
     if let Some(st) = state_opt.as_mut() {
@@ -474,6 +558,8 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
             .map(|(ns, sym)| format!("{ns}/{sym}"))
             .collect(),
         affected_test_namespaces: plan.affected_tests,
+        direct_test_namespaces: direct_tests,
+        skipped_test_namespaces: skipped_tests,
         reload_duration_ms: reload_ms,
         test_duration_ms: test_ms,
         total_tests,
@@ -505,18 +591,24 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
         Vec::new()
     };
     let explicit_set: BTreeSet<String> = opts.namespaces.iter().cloned().collect();
-    let (reload_ms, test_ms, test_results, reload_err) = run_reload_and_tests_via_nrepl(
-        session.port,
+    let _ = (opts.max_length, opts.max_depth);
+    let mut client = NreplClient::connect(session.port, Duration::from_millis(opts.timeout_ms))?;
+    let (reload_ms, reload_err) = reload_via_nrepl(
+        &mut client,
         &[],
         &[],
         &explicit_set,
         &reload_list,
         &opts.namespaces,
-        opts.timeout_ms,
-        opts.max_length,
-        opts.max_depth,
         opts.max_bytes,
     )?;
+    let t_test = Instant::now();
+    let test_results = if reload_err.is_none() {
+        run_tests_serial(&mut client, &opts.namespaces, opts.max_bytes)?
+    } else {
+        Vec::new()
+    };
+    let test_ms = t_test.elapsed().as_millis() as u64;
     if let Some(st) = &state_opt {
         touch_activity(&st.touch_path);
     }
@@ -541,6 +633,8 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
         reloaded_namespaces: reload_list,
         unmapped_symbols: Vec::new(),
         affected_test_namespaces: opts.namespaces.clone(),
+        direct_test_namespaces: Vec::new(),
+        skipped_test_namespaces: Vec::new(),
         reload_duration_ms: reload_ms,
         test_duration_ms: test_ms,
         total_tests,
@@ -568,23 +662,18 @@ fn update_snapshots(state: &mut ManagedSessionState, graph: &ProjectNsGraph) {
     state.ast_snapshots = snaps;
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_reload_and_tests_via_nrepl(
-    port: u16,
+/// Reload phase: remove deleted namespaces, unmap deleted vars, and reload in topological order.
+/// Returns `(duration_ms, Some(error))` on a compile/load error.
+fn reload_via_nrepl(
+    client: &mut NreplClient,
     removed_ns: &[String],
     unmap_pairs: &[(String, String)],
     changed_ns: &BTreeSet<String>,
     reload_order: &[String],
     test_namespaces: &[String],
-    timeout_ms: u64,
-    max_length: u64,
-    max_depth: u64,
     max_bytes: usize,
-) -> Result<(u64, u64, Vec<TestNsResult>, Option<String>), String> {
-    let mut client = NreplClient::connect(port, Duration::from_millis(timeout_ms))?;
+) -> Result<(u64, Option<String>), String> {
     let test_ns_set: BTreeSet<&str> = test_namespaces.iter().map(String::as_str).collect();
-
-    // 1. Reload phase
     let t_reload = Instant::now();
     if !removed_ns.is_empty() || !unmap_pairs.is_empty() || !reload_order.is_empty() {
         let mut expr = String::from("(do\n");
@@ -622,79 +711,173 @@ fn run_reload_and_tests_via_nrepl(
             )
             .trim()
             .to_string();
-            return Ok((
-                t_reload.elapsed().as_millis() as u64,
-                0,
-                Vec::new(),
-                Some(msg),
-            ));
+            return Ok((t_reload.elapsed().as_millis() as u64, Some(msg)));
         }
     }
-    let reload_ms = t_reload.elapsed().as_millis() as u64;
+    Ok((t_reload.elapsed().as_millis() as u64, None))
+}
 
-    // 2. Test execution phase: never bind *print-length*/*print-level* around user code or
-    //    `clojure.test/run-tests` (tests calling `pr-str` would otherwise be corrupted);
-    //    bound captured report output to `max_bytes` instead.
-    let _ = (max_length, max_depth);
-    let t_test = Instant::now();
+/// Clojure `(fn [tns-symbol] ...)` running one test namespace with an isolated
+/// `clojure.test/*test-out*` StringWriter and returning `"status\ttest\tpass\tfail\terror\n<output>"`.
+///
+/// Never binds `*print-length*`/`*print-level*` around user code or `clojure.test/run-tests`
+/// (tests calling `pr-str` would otherwise be corrupted); captured report output is bounded to
+/// `max_bytes` instead.
+fn run_one_test_fn_expr(max_bytes: usize) -> String {
+    format!(
+        "(fn [tns] \
+           (let [sw (java.io.StringWriter.) \
+                 res (try \
+                       (when-not (find-ns tns) (require tns)) \
+                       (binding [clojure.test/*test-out* sw] \
+                         (let [r (clojure.test/run-tests tns)] \
+                           (assoc r :status (if (and (zero? (:fail r 0)) (zero? (:error r 0))) \"ok\" \"failed\")))) \
+                       (catch Throwable t \
+                         {{:test 0 :pass 0 :fail 0 :error 1 :status \"exception\" \
+                           :exception (str (.getName (class t)) \": \" (.getMessage t))}})) \
+                 out-str (str sw) \
+                 out-str (if-let [ex (:exception res)] \
+                           (if (seq out-str) (str out-str \"\\n\" ex) ex) \
+                           out-str) \
+                 out-str (if (> (count out-str) {max_bytes}) \
+                           (str (subs out-str 0 {max_bytes}) \"\\n... [truncated]\") \
+                           out-str)] \
+             (str (:status res) \"\\t\" (:test res 0) \"\\t\" (:pass res 0) \"\\t\" (:fail res 0) \"\\t\" (:error res 0) \"\\n\" out-str)))"
+    )
+}
+
+const PARALLEL_RESULT_SEPARATOR: &str = "\n<<<CLJEMBER-NS-RESULT>>>\n";
+
+fn parse_test_result(tns: &str, raw: &str) -> Option<TestNsResult> {
+    let mut lines = raw.splitn(2, '\n');
+    let header = lines.next().unwrap_or("");
+    let body = lines.next().unwrap_or("").trim().to_string();
+    let cols: Vec<&str> = header.split('\t').collect();
+    if cols.len() != 5 {
+        return None;
+    }
+    Some(TestNsResult {
+        namespace: tns.to_string(),
+        status: cols[0].to_string(),
+        tests: cols[1].parse().unwrap_or(0),
+        pass: cols[2].parse().unwrap_or(0),
+        fail: cols[3].parse().unwrap_or(0),
+        error: cols[4].parse().unwrap_or(0),
+        output: body,
+    })
+}
+
+fn error_result(tns: &str, output: String) -> TestNsResult {
+    TestNsResult {
+        namespace: tns.to_string(),
+        status: "error".to_string(),
+        tests: 0,
+        pass: 0,
+        fail: 0,
+        error: 1,
+        output: output.trim().to_string(),
+    }
+}
+
+/// Run test namespaces one at a time (in order) in the warm JVM.
+fn run_tests_serial(
+    client: &mut NreplClient,
+    test_namespaces: &[String],
+    max_bytes: usize,
+) -> Result<Vec<TestNsResult>, String> {
+    let run_one = run_one_test_fn_expr(max_bytes);
     let mut results = Vec::new();
     for tns in test_namespaces {
-        let test_expr = format!(
-            "(do \
-               (require 'clojure.test) \
-               (let [sw (java.io.StringWriter.) \
-                     res (try \
-                           (when-not (find-ns '{tns}) (require '{tns})) \
-                           (binding [clojure.test/*test-out* sw] \
-                             (let [r (clojure.test/run-tests '{tns})] \
-                               (assoc r :status (if (and (zero? (:fail r 0)) (zero? (:error r 0))) \"ok\" \"failed\")))) \
-                           (catch Throwable t \
-                             {{:test 0 :pass 0 :fail 0 :error 1 :status \"exception\" \
-                               :exception (str (.getName (class t)) \": \" (.getMessage t))}})) \
-                     out-str (str sw) \
-                     out-str (if-let [ex (:exception res)] \
-                               (if (seq out-str) (str out-str \"\\n\" ex) ex) \
-                               out-str) \
-                     out-str (if (> (count out-str) {max_bytes}) \
-                               (str (subs out-str 0 {max_bytes}) \"\\n... [truncated]\") \
-                               out-str)] \
-                 (str (:status res) \"\\t\" (:test res 0) \"\\t\" (:pass res 0) \"\\t\" (:fail res 0) \"\\t\" (:error res 0) \"\\n\" out-str)))"
-        );
+        let test_expr = format!("(do (require 'clojure.test) ({run_one} '{tns}))");
         let resp = client.eval(&test_expr, None, max_bytes + 512)?;
-        if let Some(raw_val) = resp.values.last() {
-            let unquoted = unquote_clojure_string(raw_val);
-            let mut lines = unquoted.splitn(2, '\n');
-            let header = lines.next().unwrap_or("");
-            let body = lines.next().unwrap_or("").trim().to_string();
-            let cols: Vec<&str> = header.split('\t').collect();
-            if cols.len() == 5 {
-                results.push(TestNsResult {
-                    namespace: tns.clone(),
-                    status: cols[0].to_string(),
-                    tests: cols[1].parse().unwrap_or(0),
-                    pass: cols[2].parse().unwrap_or(0),
-                    fail: cols[3].parse().unwrap_or(0),
-                    error: cols[4].parse().unwrap_or(0),
-                    output: body,
-                });
-                continue;
-            }
-        }
-        results.push(TestNsResult {
-            namespace: tns.clone(),
-            status: "error".to_string(),
-            tests: 0,
-            pass: 0,
-            fail: 0,
-            error: 1,
-            output: format!("{}\n{}", resp.ex.unwrap_or_default(), resp.stderr)
-                .trim()
-                .to_string(),
-        });
+        let parsed = resp
+            .values
+            .last()
+            .and_then(|raw| parse_test_result(tns, &unquote_clojure_string(raw)));
+        results.push(parsed.unwrap_or_else(|| {
+            error_result(
+                tns,
+                format!("{}\n{}", resp.ex.unwrap_or_default(), resp.stderr),
+            )
+        }));
     }
-    let test_ms = t_test.elapsed().as_millis() as u64;
+    Ok(results)
+}
 
-    Ok((reload_ms, test_ms, results, None))
+/// Run test namespaces concurrently in the warm JVM on a bounded fixed thread pool
+/// (`min(4, count)` threads). Namespaces are loaded serially first (concurrent `require` is not
+/// safe); each task binds its own `*test-out*` StringWriter. Results keep the input order.
+fn run_tests_parallel(
+    client: &mut NreplClient,
+    test_namespaces: &[String],
+    max_bytes: usize,
+    timeout_ms: u64,
+) -> Result<Vec<TestNsResult>, String> {
+    if test_namespaces.is_empty() {
+        return Ok(Vec::new());
+    }
+    let run_one = run_one_test_fn_expr(max_bytes);
+    let threads = test_namespaces.len().min(4);
+    let ns_vec = test_namespaces
+        .iter()
+        .map(|t| format!("'{t}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let sep_lit = serde_json::to_string(PARALLEL_RESULT_SEPARATOR)
+        .map_err(|e| format!("failed to encode separator: {e}"))?;
+    let expr = format!(
+        "(do \
+           (require 'clojure.test 'clojure.string) \
+           (let [nss [{ns_vec}] \
+                 run-one {run_one} \
+                 load-errs (into {{}} \
+                             (keep (fn [tns] \
+                                     (when-not (find-ns tns) \
+                                       (try (require tns) nil \
+                                         (catch Throwable t \
+                                           [tns (str \"exception\\t0\\t0\\t0\\t1\\n\" (.getName (class t)) \": \" (.getMessage t))])))) \
+                             nss))] \
+             (let [pool (java.util.concurrent.Executors/newFixedThreadPool {threads})] \
+               (try \
+                 (let [futs (mapv (fn [tns] \
+                                    (let [task (bound-fn [] (or (get load-errs tns) (run-one tns)))] \
+                                      (.submit pool ^java.util.concurrent.Callable task))) \
+                                  nss)] \
+                   (clojure.string/join {sep_lit} \
+                     (mapv (fn [f] (.get ^java.util.concurrent.Future f)) futs))) \
+                 (finally (.shutdown pool))))))"
+    );
+    let budget = (max_bytes + 512).saturating_mul(test_namespaces.len());
+    // The whole batch is one silent eval: allow the per-namespace timeout for every
+    // namespace queued behind each worker thread (i.e. at least the serial-equivalent budget).
+    let batch_timeout =
+        Duration::from_millis(timeout_ms.saturating_mul(test_namespaces.len() as u64));
+    client.set_read_timeout(batch_timeout)?;
+    let resp = client.eval(&expr, None, budget);
+    client.set_read_timeout(Duration::from_millis(timeout_ms))?;
+    let resp = resp?;
+    let raw = resp
+        .values
+        .last()
+        .map(|v| unquote_clojure_string(v))
+        .unwrap_or_default();
+    let parts: Vec<&str> = if raw.is_empty() {
+        Vec::new()
+    } else {
+        raw.split(PARALLEL_RESULT_SEPARATOR).collect()
+    };
+    if parts.len() != test_namespaces.len() {
+        let msg = format!("{}\n{}", resp.ex.unwrap_or_default(), resp.stderr);
+        return Ok(test_namespaces
+            .iter()
+            .map(|t| error_result(t, msg.clone()))
+            .collect());
+    }
+    Ok(test_namespaces
+        .iter()
+        .zip(parts)
+        .map(|(t, p)| parse_test_result(t, p).unwrap_or_else(|| error_result(t, p.to_string())))
+        .collect())
 }
 
 fn unquote_clojure_string(s: &str) -> String {

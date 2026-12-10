@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::bencode::NreplClient;
-use crate::deps_edn::ProjectConfig;
+use crate::deps_edn::{ProjectConfig, jvm_boot_flags};
 use crate::ns_graph::DefInfo;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,98 +199,114 @@ pub fn touch_activity(touch_path: &str) {
     let _ = fs::write(touch_path, now_ms().to_string());
 }
 
-pub fn ensure_session(
-    project_dir: &Path,
-    config: &ProjectConfig,
-    port_override: Option<u16>,
-    fresh_session: bool,
-    idle_ttl_sec: u64,
-    startup_timeout: Duration,
-) -> Result<(SessionSummary, Option<ManagedSessionState>, PathBuf), String> {
-    let (canon, hash) = project_hash(project_dir)?;
-    let rdir = runtime_dir()?;
-    let state_path = rdir.join(format!("{hash}.json"));
+/// Exclusive per-project advisory lock (`flock`) serializing the check-and-spawn critical
+/// section so concurrent `warm-up` / `run-changed` invocations never boot duplicate JVMs.
+/// The lock is released when the guard (file descriptor) is dropped.
+struct ProjectLock {
+    _file: File,
+}
 
-    // 1. Explicit --port
-    if let Some(port) = port_override {
-        if !probe_nrepl(port, Duration::from_secs(2)) {
-            return Err(format!("nREPL on explicit port {port} is not reachable"));
-        }
-        return Ok((
-            SessionSummary {
-                kind: "external".to_string(),
-                port,
-                pid: None,
-                aliases: config.aliases.clone(),
-                cold_started: false,
-                startup_ms: 0,
-                project_dir: canon.to_string_lossy().into_owned(),
-            },
-            None,
-            state_path,
+fn lock_project(rdir: &Path, hash: &str) -> Result<ProjectLock, String> {
+    let lock_path = rdir.join(format!("{hash}.lock"));
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("failed to open lock {}: {e}", lock_path.display()))?;
+    use std::os::fd::AsRawFd;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(format!(
+            "failed to lock {}: {}",
+            lock_path.display(),
+            std::io::Error::last_os_error()
         ));
     }
+    Ok(ProjectLock { _file: file })
+}
 
-    // 2. Existing .nrepl-port in project directory (unless --fresh-session)
-    let dot_port = canon.join(".nrepl-port");
-    if !fresh_session
-        && dot_port.is_file()
-        && let Ok(txt) = fs::read_to_string(&dot_port)
-        && let Ok(port) = txt.trim().parse::<u16>()
-        && probe_nrepl(port, Duration::from_secs(2))
-    {
-        let existing_state = load_state(&canon)?.1;
-        return Ok((
-            SessionSummary {
-                kind: "discovered".to_string(),
-                port,
-                pid: None,
-                aliases: config.aliases.clone(),
-                cold_started: false,
-                startup_ms: 0,
-                project_dir: canon.to_string_lossy().into_owned(),
-            },
-            existing_state,
-            state_path,
-        ));
-    }
-
-    let manifest_hash = compute_manifest_hash(&canon, config);
-
-    // 3. Reuse existing managed daemon if alive & manifest matches
-    if let Some(mut st) = load_state(&canon)?.1 {
-        let alive = is_pid_alive(st.pid);
-        if !fresh_session
-            && alive
-            && st.manifest_hash == manifest_hash
-            && st.aliases == config.aliases
-            && probe_nrepl(st.port, Duration::from_secs(2))
+/// Extract the nREPL port announced by the managed daemon boot expression.
+pub fn parse_port_from_log(content: &str) -> Option<u16> {
+    for line in content.lines() {
+        let line = line.trim();
+        let rest = if let Some(rest) = line.strip_prefix("nREPL server started on port ") {
+            rest
+        } else if let Some(rest) = line.strip_prefix("CLJEMBER_NREPL_PORT=") {
+            rest
+        } else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(p) = digits.parse::<u16>()
+            && p > 0
         {
-            st.last_used_ms = now_ms();
-            touch_activity(&st.touch_path);
-            let _ = save_state(&state_path, &st);
-            return Ok((
-                SessionSummary {
-                    kind: "managed".to_string(),
-                    port: st.port,
-                    pid: Some(st.pid),
-                    aliases: st.aliases.clone(),
-                    cold_started: false,
-                    startup_ms: 0,
-                    project_dir: canon.to_string_lossy().into_owned(),
-                },
-                Some(st),
-                state_path,
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Poll a booting daemon's log until it announces a reachable nREPL port.
+fn wait_for_daemon_port(
+    pid: u32,
+    log_path: &Path,
+    mut child: Option<&mut Child>,
+    timeout: Duration,
+) -> Result<u16, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(c) = child.as_deref_mut() {
+            if let Ok(Some(status)) = c.try_wait() {
+                let log_tail = read_log_tail(log_path, 2000);
+                return Err(format!(
+                    "managed nREPL daemon exited early ({status}). Log:\n{log_tail}"
+                ));
+            }
+        } else if !is_pid_alive(pid) {
+            let log_tail = read_log_tail(log_path, 2000);
+            return Err(format!(
+                "managed nREPL daemon (pid {pid}) exited while booting. Log:\n{log_tail}"
             ));
         }
-        if alive {
-            kill_pid(st.pid);
+        if let Ok(content) = fs::read_to_string(log_path)
+            && let Some(p) = parse_port_from_log(&content)
+            && probe_nrepl(p, Duration::from_secs(2))
+        {
+            return Ok(p);
         }
-        let _ = fs::remove_file(&state_path);
+        if Instant::now() >= deadline {
+            let log_tail = read_log_tail(log_path, 2000);
+            return Err(format!(
+                "timed out waiting for managed nREPL daemon to start after {}s. Log:\n{log_tail}",
+                timeout.as_secs()
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
     }
+}
 
-    // 4. Spawn new managed background nREPL without touching project's .nrepl-port
-    let t0 = Instant::now();
+fn discover_dot_nrepl_port(canon: &Path) -> Option<u16> {
+    let dot_port = canon.join(".nrepl-port");
+    if !dot_port.is_file() {
+        return None;
+    }
+    let txt = fs::read_to_string(&dot_port).ok()?;
+    let port = txt.trim().parse::<u16>().ok()?;
+    probe_nrepl(port, Duration::from_secs(2)).then_some(port)
+}
+
+/// Spawn the detached managed nREPL daemon and persist a `port: 0` (booting) state so that
+/// concurrent invocations attach to it instead of booting a second JVM.
+fn spawn_daemon(
+    canon: &Path,
+    hash: &str,
+    rdir: &Path,
+    state_path: &Path,
+    config: &ProjectConfig,
+    manifest_hash: String,
+    idle_ttl_sec: u64,
+) -> Result<(Child, ManagedSessionState), String> {
     let log_path = rdir.join(format!("{hash}.log"));
     let touch_path = rdir.join(format!("{hash}.touch"));
     touch_activity(&touch_path.to_string_lossy());
@@ -305,7 +321,7 @@ pub fn ensure_session(
          (let [s (nrepl.server/start-server :bind \"127.0.0.1\" :port 0) \
                tf (java.io.File. \"{touch_escaped}\") \
                ttl {ttl_ms}] \
-           (println (str \"CLJEMBER_NREPL_PORT=\" (:port s))) \
+           (println (str \"nREPL server started on port \" (:port s))) \
            (flush) \
            (loop [] \
              (Thread/sleep 15000) \
@@ -334,7 +350,8 @@ pub fn ensure_session(
         .map_err(|e| format!("failed to open daemon log {}: {e}", log_path.display()))?;
 
     let mut cmd = Command::new("clojure");
-    cmd.current_dir(&canon)
+    cmd.current_dir(canon)
+        .args(jvm_boot_flags())
         .arg("-Sdeps")
         .arg(&sdeps)
         .arg(&alias_flag)
@@ -351,52 +368,15 @@ pub fn ensure_session(
         });
     }
 
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn clojure nREPL daemon: {e}"))?;
     let pid = child.id();
 
-    let deadline = Instant::now() + startup_timeout;
-    let mut discovered_port: Option<u16> = None;
-    while Instant::now() < deadline {
-        if let Ok(Some(status)) = child.try_wait() {
-            let log_tail = read_log_tail(&log_path, 2000);
-            return Err(format!(
-                "managed nREPL daemon exited early ({status}). Log:\n{log_tail}"
-            ));
-        }
-        if let Ok(content) = fs::read_to_string(&log_path) {
-            for line in content.lines() {
-                if let Some(rest) = line.strip_prefix("CLJEMBER_NREPL_PORT=")
-                    && let Ok(p) = rest.trim().parse::<u16>()
-                {
-                    discovered_port = Some(p);
-                    break;
-                }
-            }
-        }
-        if let Some(p) = discovered_port
-            && probe_nrepl(p, Duration::from_secs(2))
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-
-    let Some(port) = discovered_port else {
-        kill_pid(pid);
-        let log_tail = read_log_tail(&log_path, 2000);
-        return Err(format!(
-            "timed out waiting for managed nREPL daemon to start after {}s. Log:\n{log_tail}",
-            startup_timeout.as_secs()
-        ));
-    };
-
-    let startup_ms = t0.elapsed().as_millis() as u64;
     let state = ManagedSessionState {
         project_dir: canon.to_string_lossy().into_owned(),
         pid,
-        port,
+        port: 0,
         aliases: config.aliases.clone(),
         manifest_hash,
         started_at_ms: now_ms(),
@@ -406,21 +386,273 @@ pub fn ensure_session(
         touch_path: touch_path.to_string_lossy().into_owned(),
         ast_snapshots: BTreeMap::new(),
     };
-    save_state(&state_path, &state)?;
+    if let Err(e) = save_state(state_path, &state) {
+        kill_pid(pid);
+        return Err(e);
+    }
+    Ok((child, state))
+}
+
+/// Status of a managed daemon recorded in the runtime state relative to the current manifest.
+enum ManagedStatus {
+    /// Alive, matching manifest, and reachable on `state.port`.
+    Ready(ManagedSessionState),
+    /// Alive, matching manifest, still booting (`port == 0`).
+    Booting(ManagedSessionState),
+    /// No usable daemon (none recorded, stale, or mismatched; stale ones are killed).
+    Absent,
+}
+
+fn classify_managed(
+    canon: &Path,
+    state_path: &Path,
+    config: &ProjectConfig,
+    manifest_hash: &str,
+    fresh_session: bool,
+) -> Result<ManagedStatus, String> {
+    let Some(st) = load_state(canon)?.1 else {
+        return Ok(ManagedStatus::Absent);
+    };
+    let alive = is_pid_alive(st.pid);
+    let matching = st.manifest_hash == manifest_hash && st.aliases == config.aliases;
+    if !fresh_session && alive && matching {
+        if st.port == 0 {
+            return Ok(ManagedStatus::Booting(st));
+        }
+        if probe_nrepl(st.port, Duration::from_secs(2)) {
+            return Ok(ManagedStatus::Ready(st));
+        }
+    }
+    if alive {
+        kill_pid(st.pid);
+    }
+    let _ = fs::remove_file(state_path);
+    Ok(ManagedStatus::Absent)
+}
+
+pub fn ensure_session(
+    project_dir: &Path,
+    config: &ProjectConfig,
+    port_override: Option<u16>,
+    fresh_session: bool,
+    idle_ttl_sec: u64,
+    startup_timeout: Duration,
+) -> Result<(SessionSummary, Option<ManagedSessionState>, PathBuf), String> {
+    let (canon, hash) = project_hash(project_dir)?;
+    let rdir = runtime_dir()?;
+    let state_path = rdir.join(format!("{hash}.json"));
+    let project_dir_str = canon.to_string_lossy().into_owned();
+
+    // 1. Explicit --port
+    if let Some(port) = port_override {
+        if !probe_nrepl(port, Duration::from_secs(2)) {
+            return Err(format!("nREPL on explicit port {port} is not reachable"));
+        }
+        return Ok((
+            SessionSummary {
+                kind: "external".to_string(),
+                port,
+                pid: None,
+                aliases: config.aliases.clone(),
+                cold_started: false,
+                startup_ms: 0,
+                project_dir: project_dir_str,
+            },
+            None,
+            state_path,
+        ));
+    }
+
+    // 2. Existing .nrepl-port in project directory (unless --fresh-session)
+    if !fresh_session && let Some(port) = discover_dot_nrepl_port(&canon) {
+        let existing_state = load_state(&canon)?.1;
+        return Ok((
+            SessionSummary {
+                kind: "discovered".to_string(),
+                port,
+                pid: None,
+                aliases: config.aliases.clone(),
+                cold_started: false,
+                startup_ms: 0,
+                project_dir: project_dir_str,
+            },
+            existing_state,
+            state_path,
+        ));
+    }
+
+    let manifest_hash = compute_manifest_hash(&canon, config);
+    let t0 = Instant::now();
+
+    // 3. Under the project lock: reuse a ready daemon, attach to a booting one, or spawn.
+    let lock = lock_project(&rdir, &hash)?;
+    let (mut child, mut st, cold_started) =
+        match classify_managed(&canon, &state_path, config, &manifest_hash, fresh_session)? {
+            ManagedStatus::Ready(mut st) => {
+                drop(lock);
+                st.last_used_ms = now_ms();
+                touch_activity(&st.touch_path);
+                let _ = save_state(&state_path, &st);
+                return Ok((
+                    SessionSummary {
+                        kind: "managed".to_string(),
+                        port: st.port,
+                        pid: Some(st.pid),
+                        aliases: st.aliases.clone(),
+                        cold_started: false,
+                        startup_ms: 0,
+                        project_dir: project_dir_str,
+                    },
+                    Some(st),
+                    state_path,
+                ));
+            }
+            ManagedStatus::Booting(st) => (None, st, false),
+            ManagedStatus::Absent => {
+                let (child, st) = spawn_daemon(
+                    &canon,
+                    &hash,
+                    &rdir,
+                    &state_path,
+                    config,
+                    manifest_hash,
+                    idle_ttl_sec,
+                )?;
+                (Some(child), st, true)
+            }
+        };
+    drop(lock);
+
+    // 4. Wait (outside the lock) for the booting daemon to announce its port, then attach.
+    let log_path = PathBuf::from(&st.log_path);
+    let port = match wait_for_daemon_port(st.pid, &log_path, child.as_mut(), startup_timeout) {
+        Ok(p) => p,
+        Err(e) => {
+            kill_pid(st.pid);
+            let _ = fs::remove_file(&state_path);
+            return Err(e);
+        }
+    };
+
+    let _lock = lock_project(&rdir, &hash)?;
+    // Another attaching process may already have recorded the port (and AST snapshots).
+    if let Some(latest) = load_state(&canon)?.1
+        && latest.pid == st.pid
+    {
+        st = latest;
+    }
+    st.port = port;
+    st.last_used_ms = now_ms();
+    touch_activity(&st.touch_path);
+    save_state(&state_path, &st)?;
 
     Ok((
         SessionSummary {
             kind: "managed".to_string(),
             port,
-            pid: Some(pid),
-            aliases: config.aliases.clone(),
-            cold_started: true,
-            startup_ms,
-            project_dir: canon.to_string_lossy().into_owned(),
+            pid: Some(st.pid),
+            aliases: st.aliases.clone(),
+            cold_started,
+            startup_ms: t0.elapsed().as_millis() as u64,
+            project_dir: project_dir_str,
         },
-        Some(state),
+        Some(st),
         state_path,
     ))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct WarmUpReport {
+    pub status: String,
+    /// `spawned`, `booting`, `reused`, `discovered`, or (with `--wait`) `ready`.
+    pub action: String,
+    pub pid: Option<u32>,
+    pub port: u16,
+    pub log_path: Option<String>,
+    pub project_dir: String,
+    pub elapsed_ms: u64,
+}
+
+/// Ensure a managed nREPL daemon is running or booting for the project.
+/// Without `wait`, returns immediately after (at most) spawning the detached JVM.
+pub fn warm_up(
+    project_dir: &Path,
+    config: &ProjectConfig,
+    idle_ttl_sec: u64,
+    wait: bool,
+    startup_timeout: Duration,
+) -> Result<WarmUpReport, String> {
+    let t0 = Instant::now();
+    if wait {
+        let (session, state, _) = ensure_session(
+            project_dir,
+            config,
+            None,
+            false,
+            idle_ttl_sec,
+            startup_timeout,
+        )?;
+        return Ok(WarmUpReport {
+            status: "OK".to_string(),
+            action: "ready".to_string(),
+            pid: session.pid,
+            port: session.port,
+            log_path: state.map(|s| s.log_path),
+            project_dir: session.project_dir,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        });
+    }
+
+    let (canon, hash) = project_hash(project_dir)?;
+    let rdir = runtime_dir()?;
+    let state_path = rdir.join(format!("{hash}.json"));
+    let project_dir_str = canon.to_string_lossy().into_owned();
+
+    if let Some(port) = discover_dot_nrepl_port(&canon) {
+        return Ok(WarmUpReport {
+            status: "OK".to_string(),
+            action: "discovered".to_string(),
+            pid: None,
+            port,
+            log_path: None,
+            project_dir: project_dir_str,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        });
+    }
+
+    let manifest_hash = compute_manifest_hash(&canon, config);
+    let _lock = lock_project(&rdir, &hash)?;
+    let (action, st) = match classify_managed(&canon, &state_path, config, &manifest_hash, false)? {
+        ManagedStatus::Ready(st) => {
+            touch_activity(&st.touch_path);
+            ("reused", st)
+        }
+        ManagedStatus::Booting(st) => ("booting", st),
+        ManagedStatus::Absent => {
+            // The detached daemon (setsid) outlives this process; dropping `Child` neither
+            // kills nor waits for it.
+            let (_child, st) = spawn_daemon(
+                &canon,
+                &hash,
+                &rdir,
+                &state_path,
+                config,
+                manifest_hash,
+                idle_ttl_sec,
+            )?;
+            ("spawned", st)
+        }
+    };
+    Ok(WarmUpReport {
+        status: "OK".to_string(),
+        action: action.to_string(),
+        pid: Some(st.pid),
+        port: st.port,
+        log_path: Some(st.log_path),
+        project_dir: project_dir_str,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    })
 }
 
 fn read_log_tail(path: &Path, max_chars: usize) -> String {
@@ -451,7 +683,8 @@ pub fn list_sessions() -> Result<Vec<SessionSummary>, String> {
         if let Ok(txt) = fs::read_to_string(&p)
             && let Ok(st) = serde_json::from_str::<ManagedSessionState>(&txt)
         {
-            if is_pid_alive(st.pid) && probe_nrepl(st.port, Duration::from_millis(500)) {
+            let alive = is_pid_alive(st.pid);
+            if alive && (st.port == 0 || probe_nrepl(st.port, Duration::from_millis(500))) {
                 out.push(SessionSummary {
                     kind: "managed".to_string(),
                     port: st.port,
