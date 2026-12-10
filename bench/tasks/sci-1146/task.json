@@ -1,0 +1,37 @@
+{
+  "id": "sci-1146",
+  "repo": "babashka/sci",
+  "scale": "large",
+  "category": "deep-multi-file-compiler",
+  "date": "2026-11-23",
+  "base_commit": "be4048ec1924b60a3f59e26c57409b6a38e6204c",
+  "gold_commit": "c2dbcc47ef6ef34e039d687e08cbd9e761f781eb",
+  "test_cmd": [
+    "clojure",
+    "-M:test:clj-test-runner",
+    "-n",
+    "sci.reify-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:test:clj-test-runner",
+    "-n",
+    "sci.reify-test",
+    "-n",
+    "sci.defrecords-and-deftype-test",
+    "-n",
+    "sci.core-protocols-test"
+  ],
+  "target_test_ns": "sci.reify-test",
+  "test_paths": [
+    "test/sci/reify_test.cljc"
+  ],
+  "src_paths": [
+    "src/sci/impl/analyzer.cljc",
+    "src/sci/impl/deftype.cljc",
+    "src/sci/impl/records.cljc",
+    "src/sci/impl/reify.cljc",
+    "src/sci/impl/utils.cljc"
+  ],
+  "prompt": "Fix `recur` inside `reify`, `deftype`, and `defrecord` methods in SCI so it matches Clojure semantics.\n\nRequirements:\n1. In Clojure, `recur` inside a `reify`, `deftype`, or `defrecord` method takes only the parameters AFTER `this` (excluding `this`), e.g. `(countdown [this n] (if (zero? n) :done (recur (dec n))))` must succeed even for 10,000 iterations without stack overflow, preserving `this` and record fields across recurred iterations.\n2. Passing `this` explicitly to `recur` inside a `reify`, `deftype`, or `defrecord` method (e.g. `(recur this (dec n))` for `[this n]`) must fail with a mismatched argument count error matching `\"Mismatched argument count to recur, expected: 1 args, got: 2\"`.\n3. `recur` inside a method must re-destructure destructured parameters (e.g. `[this {:keys [a b]}]` recurred with `(recur {:a (inc a) :b (dec b)})`).\n4. `recur` inside an `extend-protocol` method must continue to take `this` as the first argument (matching Clojure semantics where `extend-protocol` methods are regular functions)."
+}

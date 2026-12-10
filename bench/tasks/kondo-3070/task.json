@@ -1,0 +1,38 @@
+{
+  "id": "kondo-3070",
+  "repo": "clj-kondo/clj-kondo",
+  "scale": "xlarge",
+  "category": "deep-multi-file-linter",
+  "date": "2026-11-27",
+  "base_commit": "f6e3584038ce0c5a69c82cf8b728161a03ba127a",
+  "gold_commit": "31a2f7e5f6934845b72703016fc1f1a5602007b8",
+  "test_cmd": [
+    "clojure",
+    "-M:test",
+    "-n",
+    "clj-kondo.macro-as-value-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:test",
+    "-n",
+    "clj-kondo.macro-as-value-test",
+    "-n",
+    "clj-kondo.core-test",
+    "-n",
+    "clj-kondo.linters-test"
+  ],
+  "target_test_ns": "clj-kondo.macro-as-value-test",
+  "test_paths": [
+    "test/clj_kondo/macro_as_value_test.clj"
+  ],
+  "src_paths": [
+    "src/clj_kondo/core.clj",
+    "src/clj_kondo/impl/analyzer.clj",
+    "src/clj_kondo/impl/analyzer/usages.clj",
+    "src/clj_kondo/impl/config.clj",
+    "src/clj_kondo/impl/linters.clj",
+    "src/clj_kondo/impl/utils.clj"
+  ],
+  "prompt": "Implement a new `:macro-as-value` linter in `clj-kondo` (fixing issue #1725) that reports an error when a macro is used in value position.\n\nRequirements:\n1. Add `:macro-as-value {:level :error}` to default linter configuration. Message format: `\"Can't take value of a macro: <sym>\"` where `<sym>` preserves how the macro was referenced (e.g., `and` or aliased `b/m`; for fully qualified `clojure.core/and` in `.cljc`, warn once with `and` or the unqualified/aliased name matching Clojure error conventions — note `clojure.core/and` must produce `\"Can't take value of a macro: and\"` and `b/m` must produce `\"Can't take value of a macro: b/m\"`).\n2. Warn when a macro appears in value position inside: regular function calls (`(map and [1 2])`, `(f (inc and))`), map literal arguments (`(f {:a and})`), `when`, `:macroexpand` hooks, `:lint-as` (e.g. `clojure.core/let`), keyword/local/fn-literal/anonymous-fn calls (`(:a and)`, `(f and)`, `(#(inc %) and)`, `((fn [x] x) and)`), Java interop calls (`(.equals 1 and)`, `(String. and)`, `(new String and)`), and core body macros (`time`, `with-out-str`, `future`, `delay`, `lazy-seq`, `lazy-cat`, `assert`, `dosync`, `io!`, `with-in-str`, `vswap!`, `while`, `pvalues`, `with-bindings`).\n3. Work across `clj`, `cljs`, and `cljc` (warning once per occurrence in `cljc`, not duplicated for clj+cljs).\n4. Do NOT warn on: CLJS vars that are both a function and a macro (e.g. `(map + [1 2])`, `(map str [1 2])` in cljs), `(memfn and)`, special forms or CLJS field access on a macro (`(set! (. defn -cljs$lang$macro) true)`), `#'and` / `(var and)` / `` `and `` (including when a local is named `var`), shadowed locals (`(let [and 1] (inc and))`), macros inside an unknown user macro (`(defmacro my-do ...) (my-do (inc and))`), macros passed as args of a macro or unresolved call, or when `{:linters {:macro-as-value {:level :off}}}` is configured.\n5. Add comprehensive unit tests in `test/clj_kondo/macro_as_value_test.clj`."
+}

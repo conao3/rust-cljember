@@ -1,8 +1,8 @@
 # `clj-agent-bench` Results
 
-Empirical comparison of four Clojure coding-agent workflows (`bare`, `clojure-mcp`, `clojure-mcp-light`, `cljember`) across **96 uncontended Claude Code (`sonnet`) trials** (`--setting-sources "" --disable-slash-commands --strict-mcp-config`, zero host hooks, zero host MCP servers) on real open-source Clojure `deps.edn` repositories.
+Empirical comparison of four Clojure coding-agent workflows (`bare`, `clojure-mcp`, `clojure-mcp-light`, `cljember`) across **138 uncontended Claude Code (`sonnet`) runs** (`--setting-sources "" --disable-slash-commands --strict-mcp-config`, zero host hooks, zero host MCP servers) on real open-source Clojure `deps.edn` repositories (`core-k3` 48t, `hard4-k3` 48t, `iter-malli-validate` 24 human turns across 6 sessions, `deep3-k3` 18t).
 
-## 1. Benchmark Suite (16/16 Validated Across 6 Repositories)
+## 1. Benchmark Suite (19/19 Validated Across 8 Repositories)
 
 Every task is extracted from a real 2025–2026 commit, materialized as a single-commit `git archive` snapshot (no future git history), and validated against hidden `eval_test.patch` plus full-suite non-regression (`base_fail` + `gold_pass` + `full_suite_pass`).
 
@@ -24,6 +24,9 @@ Every task is extracted from a real 2025–2026 commit, materialized as a single
 | `malli-1344` | `metosin/malli` | large | refactor | 2026-12-07 | `malli/experimental/describe.cljc` | 8.11 | 29.65 |
 | `malli-transform-infer` | `metosin/malli` | large | hard-refactor | 2025-05-15 | `malli/transform.cljc` | 9.18 | 23.39 |
 | `malli-validate` | `metosin/malli` | large | hard-feature | 2026-01-16 | `malli/experimental/validate.cljc` | 8.75 | 27.04 |
+| `sci-1146` | `babashka/sci` | large (43 ns) | deep-multi-file-compiler | 2026-11-23 | `analyzer`, `deftype`, `records`, `reify`, `utils` (5 files) | 4.44 | 5.60 |
+| `kondo-3070` | `clj-kondo/clj-kondo` | xlarge (92 ns) | deep-multi-file-linter | 2026-11-27 | `core`, `analyzer`, `usages`, `config`, `linters`, `utils` (6 files) | 7.98 | 22.90 |
+| `kondo-3080` | `clj-kondo/clj-kondo` | xlarge (92 ns) | deep-type-inference | 2026-12-07 | `impl/cache.clj`, `impl/types.clj` (`+154/-40`) | 11.47 | 12.20 |
 
 ## 2. Direct Verification Latency (`metosin/malli`)
 
@@ -152,7 +155,31 @@ All 6 sessions (3 `bare`, 3 `cljember`) passed all 40 core assertions across Tur
 - **Follow-up review turns show the largest warm-JVM payoff**: On Turn 2 (a typical quick PR review tweak), `bare` spent `8.7 s` (`27%` of the turn) cold-booting a JVM, while `cljember` reused the already JIT-hot nREPL in **`0.5 s`** (**17.4× faster execution**, **`1.44×` faster wall time**, eliminating **94%** of reducible overhead above the `21.5 s` LLM floor).
 - **Full 4-turn session**: `cljember` saved **57.5 s mean (`64.7 s` median)** per session, cut **61.1%** of all theoretically reducible overhead above the `~219.9 s` Sonnet decode floor (`94.1 s` -> `36.6 s`), reduced foreground cold JVMs from **29 (`9.7`/session) to 0** (total JVMs **29 -> 4, -86.2%**), and reduced session cost (`$1.800` -> `$1.738`, `-7.2%` output tokens).
 
-## 6. Key Empirical Findings
+## 6. Experiment D: Deep Multi-File Compiler & Linter Stress Tests (`deep3-k3`, 18 Uncontended Trials)
+
+When single-file tasks finish in 5–9 turns, `bare` already succeeds 100% with minimal retries, leaving little room to cut LLM reasoning turns. To test whether `cljember` actually reduces **LLM turns, tool calls, thinking time, and timeouts** on harder multi-file repositories, we added 3 large-scale 2026 compiler/linter tasks (`babashka/sci` 43 src ns, `clj-kondo/clj-kondo` 92 src ns; 2–6 edited source files each; `--timeout 480`, `--prompt-hint focused` on both arms, `k = 3`, 18 trials total).
+
+### 6.1 Per-Task & Aggregate Comparison (`bare` Focused vs `cljember` v0.4.0, `k = 3` per Task)
+
+| Task | Arm | Resolved (Clean / TO) | Med Wall (s) | Mean Wall (s) | Mean Exec (s) | Mean LLM (s) | Mean Turns* | Mean Tools | FG JVMs (3t) | Mean Cost ($) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `sci-1146` (`babashka/sci`, 5 files) | `bare` (`focused`) | 3/3 (2 / 1 TO) | 184.8 | 281.9 | 44.1 | 237.8† | 12.7 | 19.7 | 19 | $0.555 |
+| | **`cljember` v0.4.0** | **3/3 (3 / 0 TO)** | **125.1** | **150.9** | 49.4‡ | **101.5** | **11.3** | **15.0** | **4‡** | **$0.513** |
+| `kondo-3080` (`clj-kondo`, 92 ns) | `bare` (`focused`) | 3/3 (3 / 0 TO) | 182.1 | 187.2 | 63.8 | 123.5 | 8.3 | 9.3 | 12 | $0.462 |
+| | **`cljember` v0.4.0** | **3/3 (3 / 0 TO)** | **133.2** | **130.1** | **17.1** | **113.0** | 8.3 | 10.0 | **0** | **$0.404** |
+| `kondo-3070` (`clj-kondo`, 6 files) | `bare` (`focused`) | 3/3 (1 / 2 TO) | 480.0 | 461.7 | 174.2 | 287.6 | 22.3 | 32.0 | 50 | $1.194 |
+| | `cljember` v0.4.0 | 3/3 (1 / 2 TO) | 480.0 | 474.3 | 218.7§ | **255.6** | **21.7** | **31.3** | **3** | **$1.185** |
+| **All 3 Tasks (9 trials / arm)** | `bare` (`focused`) | 9/9 (6 / 3 TO) | 236.1 | 310.3 | 94.0 | 216.3 | 14.4 | 20.3 | 81 | $0.737 |
+| | **`cljember` v0.4.0** | **9/9 (7 / 2 TO)** | **138.2** | **251.8** | 95.0 | **156.7** | **13.8** | **18.8** | **7** | **$0.701** |
+
+*\*`Turns` counts unique assistant messages directly from `agent_stream.jsonl` (so timed-out runs are included accurately rather than dropped as `0`). Costs on timed-out runs are estimated from exact stream token usage at Sonnet pricing.*
+*†`sci-1146` `bare#t2` hung inside an infinite-recursion probe (`clojure -M:test -i /tmp/sci_recur_probe.clj`) until the 480 s timeout; excluding that timeout, `bare`'s completed trials averaged `124.3 s` LLM time (`21.5` result turns, `20.5` tools) vs `cljember`'s `101.5 s` (`-18.3%`), `16.0` result turns (`-25.6%`), and `15.0` tools (`-23.7%`).*
+*‡In `sci-1146` `cljember#t2`, the Clojure fix completed in `10.3 s` of `cljember` exec, after which the agent voluntarily ran `clojure -M:test:cljs-test-runner` 3 times (`105.9 s`, 3 fg JVMs); on the cleanest run (`#t3`), `cljember` finished in **`98.9 s`** (`7.3 s` exec, `91.6 s` LLM, `10` result turns, `9` tools) vs `bare`'s best **`181.0 s`** (`21` turns, `20` tools).*
+*§On `kondo-3070`, focused `clj-kondo.macro-as-value-test` runs dropped from `8.8–12.7 s` (`bare`) to **`0.8–3.9 s`** (`cljember`, **3–11× faster**). However, when running the 112-namespace affected suite (`720 tests, 7754 pass, 0 fail, 1 error`, `~55 s`), a `v0.4.0` table-output bug (`cli.rs` omitted namespaces whose `status != "ok"` had empty captured `*test-out*`) hid which namespace threw the single unrelated `config-paths-test` error, causing Claude to re-run the 112-ns suite 3–4 times (`~160 s` wasted).*
+
+- **Hard multi-file tasks do shrink LLM reasoning, tool calls, and timeouts**: Across all 9 trials, `cljember` cut **median wall time by `-41.5%`** (`236.1 s` -> **`138.2 s`**, **1.71×**), **mean wall time by `-18.9%`** (`310.3 s` -> `251.8 s`), **mean LLM time by `-27.5%`** (`216.3 s` -> `156.7 s`), and **foreground JVMs by `-91.4%`** (`81` -> `7`). On `kondo-3080`, all 3 `cljember` trials (`118.9–138.2 s`, `0` fg JVMs, `-73.2%` exec, `-12.6%` cost) beat every single `bare` trial (`143.4–236.1 s`).
+
+## 7. Key Empirical Findings
 
 1. **Breaking the Amdahl's Law ceiling — and measuring the real LLM decode floor (`~139 tok/s`)**:
    - In standard repo test workflows (`core-k3`, where `bare` runs `kaocha.runner` and JVM waits account for **72%** of wall time), warm nREPL alone delivers a **2.70× end-to-end speedup** (`63.2 s` -> `23.4 s`).

@@ -1,0 +1,32 @@
+{
+  "id": "kondo-3080",
+  "repo": "clj-kondo/clj-kondo",
+  "scale": "xlarge",
+  "category": "deep-type-inference",
+  "date": "2026-12-07",
+  "base_commit": "e806fed501c63f3f7b338457bd2a8b957a3d1b0e",
+  "gold_commit": "a77cc3b8e3de69c1cb2cf8a756fe59a0d731dda6",
+  "test_cmd": [
+    "clojure",
+    "-M:test",
+    "-n",
+    "clj-kondo.types-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:test",
+    "-n",
+    "clj-kondo.types-test",
+    "-n",
+    "clj-kondo.impl.types-test"
+  ],
+  "target_test_ns": "clj-kondo.types-test",
+  "test_paths": [
+    "test/clj_kondo/types_test.clj"
+  ],
+  "src_paths": [
+    "src/clj_kondo/impl/cache.clj",
+    "src/clj_kondo/impl/types.clj"
+  ],
+  "prompt": "Fix exponential lint-time growth when inferring argument specs across chains and cycles of functions with shared callees (issue #3077).\n\nProblem:\nWhen functions pass an argument through a 40-level diamond chain of shared callees — e.g. `(defn a0 [x] (inc x)) (defn b0 [x] (inc x))` and `(defn aN [x] (aN-1 x) (bN-1 x)) (defn bN [x] (aN-1 x) (bN-1 x))`, or with a cycle back to `(a40 x)` — linting with `{:linters {:type-mismatch {:level :error}}}` explodes exponentially instead of finishing within 10 seconds.\n\nRequirements:\n1. Resolve each inferred argument spec once (memoize / cache resolved inferred argument specs across callers and namespaces of a cache sync) so both a 40-level diamond chain and a 40-level chain containing a cycle resolve in well under 10 seconds and still report the expected `:type-mismatch` finding (`\"Expected: number, received: string.\"`).\n2. Handle cycles of calls with conflicting constraints accurately:\n   - If a function in a cycle has conflicting constraints of its own (e.g. `f1` uses both `(+ p0 1)` and `(conj p0 1)` while `f2` uses `(+ p0 1)` and `f0 -> f2 -> f1 -> f0`), `f1`'s internal conflict must not hide the non-conflicting constraint from `f2` when checking `(f0 {})` (`\"Expected: number, received: map.\"`).\n   - A function in a cycle and an external caller of that function must agree on the expected type (e.g. `f -> g -> h -> f` where `g` has `(inc x)` and `(conj x 1)` and `h` has `(inc x)`, calling `(f \"s\")` and `(caller-f \"s\")` both report `\"Expected: number, received: string.\"`).\n   - An argument in a cycle whose own function has a non-conflicting constraint must keep its own function's constraint even when another function in the cycle conflicts (e.g. `f` has `(inc x) (g x)`, `g` has `(conj x 1) (f x)`, calling `(f \"s\")` reports `\"Expected: number, received: string.\"`).\n3. Add tests in `test/clj_kondo/types_test.clj` covering both the 40-level chains (with and without cycles) and the conflicting-constraint cycle cases."
+}

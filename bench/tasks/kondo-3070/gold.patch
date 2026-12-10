@@ -1,0 +1,175 @@
+diff --git a/src/clj_kondo/core.clj b/src/clj_kondo/core.clj
+index 43dc571b..67fc6a4a 100644
+--- a/src/clj_kondo/core.clj
++++ b/src/clj_kondo/core.clj
+@@ -194,6 +194,7 @@
+                  :deferred-conditions (atom [])
+                  :kw-lookups (atom [])
+                  :namespaces (atom {})
++                 :calls-without-analyzer (atom #{})
+                  :analysis analysis
+                  :cache-dir cache-dir
+                  :used-namespaces used-nss
+diff --git a/src/clj_kondo/impl/analyzer.clj b/src/clj_kondo/impl/analyzer.clj
+index dc52bced..f2235a11 100644
+--- a/src/clj_kondo/impl/analyzer.clj
++++ b/src/clj_kondo/impl/analyzer.clj
+@@ -3479,7 +3479,7 @@
+ (defn- analyze-var [ctx expr children]
+   (when (utils/lint-condition? expr)
+     (constant-condition-linter ctx expr))
+-  (analyze-children (assoc ctx :private-access? true) children))
++  (analyze-children (assoc ctx :ref-kind :var) children))
+ 
+ (defn- analyze-locking [ctx expr]
+   (let [args (:arg-types ctx)
+@@ -3546,6 +3546,9 @@
+                    ;; treat its args as conditionally
+                    ;; evaluated, like a when body
+                    unresolved? (in-branch-ctx))]
++    (when-let [calls-without-analyzer (:calls-without-analyzer ctx)]
++      (when-let [this-call (first (:callstack ctx))]
++        (swap! calls-without-analyzer conj this-call)))
+     (analyze-children next-ctx children false)))
+ 
+ (defn analyze-test-ns-call
+@@ -4640,6 +4643,7 @@
+                                          full-fn-name)
+                           full-fn-name (with-meta full-fn-name (meta function))
+                           binding (and simple?
++                                       (not (special-symbol? full-fn-name))
+                                        (get bindings full-fn-name))]
+                       (if binding
+                         (if-let [ret-tag (:ret (analyze-binding-call ctx full-fn-name binding expr))]
+diff --git a/src/clj_kondo/impl/analyzer/usages.clj b/src/clj_kondo/impl/analyzer/usages.clj
+index ec110865..eb75af16 100644
+--- a/src/clj_kondo/impl/analyzer/usages.clj
++++ b/src/clj_kondo/impl/analyzer/usages.clj
+@@ -262,8 +262,9 @@
+                                           ;; clojure.string, etc in (:require [...])
+                                           (= symbol-val (get (:qualify-ns ns)
+                                                              symbol-val)))
+-                                      :private-access? (or new-syntax-quote-level-pos?
+-                                                           (:private-access? ctx))
++                                      :ref-kind (if new-syntax-quote-level-pos?
++                                                    :syntax-quote
++                                                    (:ref-kind ctx))
+                                       :callstack (:callstack ctx)
+                                       :config (:config ctx)
+                                       :in-def (:in-def ctx)
+diff --git a/src/clj_kondo/impl/config.clj b/src/clj_kondo/impl/config.clj
+index 195dceba..1a34a9e1 100644
+--- a/src/clj_kondo/impl/config.clj
++++ b/src/clj_kondo/impl/config.clj
+@@ -185,6 +185,7 @@
+               :underscore-in-namespace {:level :warning}
+               :multiple-async-in-deftest {:level :warning}
+               :java-static-field-call {:level :error}
++              :macro-as-value {:level :error}
+               :equals-expected-position {:level :off
+                                          :position :first}
+               :destructured-or-binding-of-same-map {:level :warning}
+diff --git a/src/clj_kondo/impl/linters.clj b/src/clj_kondo/impl/linters.clj
+index 3c106f8c..d3f1770e 100644
+--- a/src/clj_kondo/impl/linters.clj
++++ b/src/clj_kondo/impl/linters.clj
+@@ -607,7 +607,7 @@
+   (when (and (:private called-fn)
+              (not= caller-ns-sym
+                    fn-ns)
+-             (not (:private-access? call))
++             (not (:ref-kind call))
+              (not (utils/linter-disabled? call :private-call)))
+     (findings/reg-finding! ctx
+                            {:filename filename
+@@ -680,6 +680,69 @@
+               :end-col (or name-end-col end-col))
+        call))))
+ 
++(defn resolve-callee [idacs call refer-alls [fns fname]]
++  (utils/resolve-call idacs call (:lang call) fns fname false refer-alls))
++
++(def evaluating-core-macros
++  "Core macros without a dedicated analyzer that evaluate all their args."
++  '#{[clojure.core time] [clojure.core with-out-str] [clojure.core future]
++     [clojure.core delay] [clojure.core lazy-seq] [clojure.core lazy-cat]
++     [clojure.core assert] [clojure.core dosync] [clojure.core io!]
++     [clojure.core with-in-str] [clojure.core vswap!] [clojure.core while]
++     [clojure.core pvalues] [clojure.core with-bindings]
++     [cljs.core time] [cljs.core with-out-str] [cljs.core delay]
++     [cljs.core lazy-seq] [cljs.core lazy-cat] [cljs.core assert]
++     [cljs.core vswap!] [cljs.core while]})
++
++(defn opaque-macro-call?
++  "Returns true if the args of enclosing-call may not be evaluated.
++  This is the case for a macro without an analyzer, hook or :lint-as config, and for an unresolved callee."
++  [idacs calls-without-analyzer call refer-alls enclosing-call]
++  (or (identical? :clj-kondo/unknown-namespace (first enclosing-call))
++      (and (first enclosing-call)
++           (not (contains? evaluating-core-macros enclosing-call))
++           (contains? calls-without-analyzer enclosing-call)
++           (let [d (resolve-callee idacs call refer-alls enclosing-call)]
++             (or (nil? d) (:macro d))))))
++
++(defn args-evaluated?
++  "Returns true if the nearest call on callstack evaluates its args."
++  [idacs call refer-alls callstack]
++  (loop [[[fns fname :as enclosing-call] & more] callstack]
++    (when enclosing-call
++      (cond
++        (nil? fns) (if (or (symbol? fname)
++                           (utils/one-of fname [:token :list :fn :quote]))
++                     true
++                     (recur more))
++        (utils/one-of enclosing-call [[clojure.core .] [clojure.core new] [cljs.core new]]) true
++        :else (when-let [d (resolve-callee idacs call refer-alls enclosing-call)]
++                (not (:macro d)))))))
++
++(defn lint-macro-as-value!
++  [ctx idacs call called-fn refer-alls]
++  (when (and (:macro called-fn)
++             (not (and (utils/one-of (:ns called-fn) [clojure.core cljs.core])
++                       (special-symbol? (:name called-fn))))
++             (identical? :use (:type call))
++             (not (:ref-kind call))
++             (not (utils/linter-disabled? call :macro-as-value)))
++    (let [callstack (:callstack call)]
++      (when (and (args-evaluated? idacs call refer-alls callstack)
++                 (not (let [calls-without-analyzer @(:calls-without-analyzer ctx)]
++                        (some #(opaque-macro-call? idacs calls-without-analyzer call refer-alls %) callstack))))
++        (findings/reg-finding!
++         (assoc ctx :config (:config call))
++         (-> call
++             utils/location
++             (assoc :filename (:filename call)
++                    :type :macro-as-value
++                    :message (str "Can't take value of a macro: "
++                                  (cond (:simple? call) (:name call)
++                                        (:alias call) (str (:alias call) "/" (:name call))
++                                        (utils/one-of (:ns called-fn) [clojure.core cljs.core]) (:name called-fn)
++                                        :else (str (:ns called-fn) "/" (:name called-fn)))))))))))
++
+ (defn lint-valid-call!
+   [ctx idacs config call called-fn resolved-ns refer-alls]
+   (let [type (:type call)
+@@ -744,6 +807,7 @@
+                                      ;; value position for :discouraged-var :positions
+                                      (identical? :call (:type call)))
+     (reg-constant-condition! ctx call call? called-fn)
++    (lint-macro-as-value! ctx idacs call called-fn refer-alls)
+     (when arity-error?
+       (findings/reg-finding!
+        ctx
+diff --git a/src/clj_kondo/impl/utils.clj b/src/clj_kondo/impl/utils.clj
+index 3cf1c0a7..f325636e 100644
+--- a/src/clj_kondo/impl/utils.clj
++++ b/src/clj_kondo/impl/utils.clj
+@@ -29,7 +29,7 @@
+      base-lang lang filename expr callstack condition config top-ns
+      arg-types simple? interop? resolved-core?
+      unresolved? unresolved-ns unresolved-symbol-disabled?
+-     clojure-excluded? private-access?
++     clojure-excluded? ref-kind
+      idx len derived-location in-def in-comment context
+      defmethod dispatch-val-str refer id ret
+      redundant-fn-wrapper-parent-loc])

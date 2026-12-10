@@ -101,6 +101,17 @@ On a **4-turn human-review iterative session** (`iter-malli-validate`, `k = 3` s
 | Turn 4: Review #3 (`:max-errors` & fallback `:error/message`) | 126.1 s (exec 45.3 s) | **109.4 s (exec 29.0 s)** | **0 cold JVMs** vs 16 |
 | **4-Turn Session Total** | **314.0 s** (med 308.1 s, exec 82.8 s) | **256.5 s** (med **243.4 s**, exec **36.6 s**) | **-57.5 s/session** (`-64.7 s` med), **0 vs 29** fg JVMs, **61.1%** of reducible time cut |
 
+On **3 deep multi-file compiler/linter stress tests** (`babashka/sci` 43 ns, `clj-kondo` 92 ns; 2–6 edited files each, `k = 3`, **18 trials**, `--timeout 480`, `--prompt-hint focused` on both arms):
+
+| Task | `bare` (`focused`) Med / Mean | `cljember` v0.4.0 Med / Mean | Delta (Wall / LLM / FG JVMs) |
+|---|---:|---:|---|
+| `sci-1146` (`babashka/sci`, 5 files) | 184.8 s / 281.9 s (1 TO) | **125.1 s / 150.9 s (0 TO)** | **-32.3% med / -46.5% mean**, **-23.7% tools**, 19 -> 4 JVMs |
+| `kondo-3080` (`clj-kondo`, 92 ns) | 182.1 s / 187.2 s (0 TO) | **133.2 s / 130.1 s (0 TO)** | **-26.9% med / -30.5% mean**, **-73.2% exec**, 12 -> **0** JVMs |
+| `kondo-3070` (`clj-kondo`, 6 files) | 480.0 s / 461.7 s (2 TO) | 480.0 s / 474.3 s (2 TO) | Focused test **3–11× faster** (`0.8–3.9 s`), 50 -> **3** JVMs* |
+| **All 3 Deep Tasks (9 trials / arm)** | **236.1 s / 310.3 s** (3 TO) | **138.2 s / 251.8 s** (2 TO) | **-41.5% med (1.71×)**, **-27.5% LLM time**, **81 -> 7** fg JVMs |
+
+*\*On `kondo-3070`, `v0.4.0` exposed an empty-output error-display bug during 112-ns `--scope affected` runs (`720 tests, 0 fail, 1 error` hid the failing namespace name); see [`bench/RESULTS.md`](bench/RESULTS.md#6-experiment-d-deep-multi-file-compiler--linter-stress-tests-deep3-k3-18-uncontended-trials).*
+
 ## Name
 
 **cljember** combines **Clojure** and **ember**: keeping a project JVM glowing warm between edits so coding agents verify changes in hundreds of milliseconds instead of cold-starting Java on every run.
@@ -160,7 +171,7 @@ The dependency-closure and topological reload planner in [`src/planner.rs`](src/
 
 ## Benchmark
 
-See [`bench/README.md`](bench/README.md) and [`bench/RESULTS.md`](bench/RESULTS.md) for the reproducible 16-task real-world Clojure OSS benchmark harness (`clj-agent-bench`) across 6 repositories (96 uncontended `k = 3` trials comparing `bare`, `clojure-mcp`, `clojure-mcp-light`, and `cljember`). Funding roadmap draft: [`docs/clojurists-together-proposal.md`](docs/clojurists-together-proposal.md).
+See [`bench/README.md`](bench/README.md) and [`bench/RESULTS.md`](bench/RESULTS.md) for the reproducible 19-task real-world Clojure OSS benchmark harness (`clj-agent-bench`) across 8 repositories (138 uncontended trials comparing `bare`, `clojure-mcp`, `clojure-mcp-light`, and `cljember`). Funding roadmap draft: [`docs/clojurists-together-proposal.md`](docs/clojurists-together-proposal.md).
 
 ## Development
 
