@@ -34,13 +34,13 @@ CLI AI coding agents (Claude Code, Codex, Gemini CLI) have become a primary way 
 
 This grant will take `cljember` from a validated `deps.edn` v0.1 prototype to a production-ready, broadly usable Clojure community release backed by multi-agent benchmarks:
 
-### Deliverable 1: Real-World Project & Test-Runner Compatibility
+### Deliverable 1: Real-World Project, Test-Filter & Stateful-Reload Compatibility
 - Support `project.clj` (Leiningen) and `bb.edn` (Babashka) project detection alongside `deps.edn` (including `:local/root` workspace monorepos).
-- Add `.cljember.edn` configuration discovery and automatic Kaocha `tests.edn` exclusion/filter awareness (e.g. handling CWD-mutating test namespaces like `babashka.fs-jvm-test` cleanly without manual flags).
-- Harden stateful reload diagnostics (`defprotocol` / `deftype` / `defmulti` / `defonce` warnings and targeted `--fresh-session` guidance) and add optional `cider-nrepl` / `nrepl` version detection.
+- Add `.cljember.edn` configuration discovery and automatic Kaocha `tests.edn` exclusion/filter awareness (handling CWD-mutating namespaces like `babashka.fs-jvm-test` and Kaocha-filtered test suites cleanly without manual flags).
+- Harden stateful root-hub reload diagnostics: our `malli-1328` benchmark re-run surfaced 5 in-process `StackOverflowError` / instrumentation errors when reloading `malli.core` (`defprotocol`s + global instrumentation) across 30 reverse-dependent test suites in one JVM; Deliverable 1 adds automatic `defprotocol` / global-instrumentation detection, safe `--fresh-session` fallback guidance, and optional `cider-nrepl` / `nrepl` version detection.
 
-### Deliverable 2: Multi-Platform Prebuilt Releases & Packaging
-- Publish reproducible GitHub Releases with prebuilt binaries for Linux (`x86_64`, `aarch64`) and macOS (`aarch64`, `x86_64`), plus Homebrew tap and Nix flake (`nix run github:conao3/rust-cljember`) install paths so Clojure developers can install in one command without a Rust toolchain.
+### Deliverable 2: Packaging Expansion & Agent Integration Presets
+- Extend the existing `v0.1.0` Linux/macOS GitHub Releases and Nix flake install paths with a Homebrew tap and crates.io publication (`publish = true` with trusted publisher auth) for frictionless updates.
 - Ship tested `agent init-config` presets for Claude Code, Codex CLI, and Gemini CLI, plus optional benchmark-validated `PostToolUse` hook templates (only enabled if benchmark data proves net speedup/token reduction).
 
 ### Deliverable 3: Expanded Public `clj-agent-bench` Suite & Multi-Agent Evaluation

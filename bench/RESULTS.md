@@ -76,7 +76,9 @@ Headline deltas for `cljember`:
 | | `clojure-mcp-light` | 31.4 | 26.6, 45.2, 31.4 | 12.7 | 0.0 | 6 / 0 | 0 / 0 / 0 | $0.266 |
 | | **`cljember`** | **21.1** | 21.1, 25.0, 18.4 | **0.0** | 5.5 | **0 / 3** | 0 / 0 / 4 | **$0.243** |
 
-*\*`malli-1328` trace finding (fixed post-run)*: During `core-k3`, editing `malli.core` put `^:no-doc malli.dev.cljs-kondo-preload` into the reverse closure; `cljember` both kept the `^:no-doc` metadata prefix on `ns_name` and attempted `(require ... :reload)` on unloaded optional CLJS namespaces lacking `cljs.*` on the `:test` classpath, triggering `COMPILE_ERROR` and forcing a fallback `clojure -M:test -m kaocha.runner` call on all 3 trials. Both bugs are fixed in `src/ns_graph.rs` and `src/runner.rs` with live-nREPL regression coverage in `tests/integration.rs`.
+*\*`malli-1328` trace findings & post-fix verification*:
+- During `core-k3`, editing `malli.core` put `^:no-doc malli.dev.cljs-kondo-preload` into the reverse closure; `cljember` initially retained the `^:no-doc` metadata prefix on `ns_name` and attempted `(require ... :reload)` on unloaded optional CLJS namespaces lacking `cljs.*` on the `:test` classpath, causing `COMPILE_ERROR` and a fallback `clojure -M:test -m kaocha.runner` call on all 3 trials.
+- Both reload bugs were fixed in `src/ns_graph.rs` and `src/runner.rs` (with live-nREPL regression tests in `tests/integration.rs`). Re-running `malli-1328` (`k = 3`, `core-k3-cljember-malli1328-fixed`, `3/3` resolved) confirmed `reload ok` across all 60 namespaces in `3.8–4.0 s` and executed all 30 reverse-dependent test namespaces (`244` tests, `18,694` passing assertions), while surfacing 5 stateful `StackOverflowError` / global-instrumentation errors when reloading `malli.core`'s `defprotocol`s in-process alongside all 30 test suites (including suites filtered by `tests.edn`). Handling Kaocha `tests.edn` filters and stateful root-hub reload isolation cleanly is intentionally scoped into Deliverable 1 of the [Clojurists Together proposal](../docs/clojurists-together-proposal.md).
 
 ## 4. Exploratory Full-12 Sweep (`full12`: 1 Trial × All 12 Tasks)
 

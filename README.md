@@ -6,6 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/conao3/rust-cljember/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-cljember/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
+  <a href="https://github.com/conao3/rust-cljember/releases"><img src="https://img.shields.io/github/v/release/conao3/rust-cljember" alt="GitHub Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-cljember" alt="License: Apache-2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-edition%202024-orange" alt="Rust edition 2024"></a>
   <a href="audit/lean-toolchain"><img src="https://img.shields.io/badge/Lean-v4.35.0-blue" alt="Lean v4.35.0"></a>
@@ -15,6 +16,7 @@
   <a href="#problem">Problem</a> |
   <a href="#solution">Solution</a> |
   <a href="#before--after">Before / After</a> |
+  <a href="#install">Install</a> |
   <a href="#commands">Commands</a> |
   <a href="#verified-planner">Verified planner</a> |
   <a href="#benchmark">Benchmark</a> |
@@ -75,6 +77,34 @@ In uncontended 4-arm Claude Code (`sonnet`, `--setting-sources ""`, zero host ho
 ## Name
 
 **cljember** combines **Clojure** and **ember**: keeping a project JVM glowing warm between edits so coding agents verify changes in hundreds of milliseconds instead of cold-starting Java on every run.
+
+## Install
+
+`cljember` is distributed as a single native binary — no Rust or Lean 4 toolchain is required at runtime (only your project's existing `clojure` CLI / JVM, plus optional `clj-kondo`).
+
+### GitHub Releases (prebuilt binaries)
+
+Download the archive for your platform (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, or `aarch64-apple-darwin`) from [GitHub Releases](https://github.com/conao3/rust-cljember/releases):
+
+```sh
+curl -fsSL https://github.com/conao3/rust-cljember/releases/latest/download/cljember-x86_64-unknown-linux-gnu.tar.gz \
+  | tar -xz -C ~/.local/bin
+```
+
+### Nix
+
+```sh
+nix run github:conao3/rust-cljember -- test run-changed --output table
+nix profile add github:conao3/rust-cljember
+```
+
+### Cargo
+
+Builds from the checked-in generated Rust sources (`LEANFRAN_OFFLINE=1`, no Lean 4 required):
+
+```sh
+LEANFRAN_OFFLINE=1 cargo install --git https://github.com/conao3/rust-cljember --locked
+```
 
 ## Commands
 
