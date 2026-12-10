@@ -33,9 +33,10 @@ Every task is extracted from a real 2025–2026 commit, materialized as a single
 |---|---:|---:|---|
 | `clojure -M:test -m kaocha.runner` (full suite) | **29,650 ms** (29.7 s) | 1 per run | Full test suite |
 | `clojure -M:test -m kaocha.runner --focus malli.experimental.describe-test` | **8,110 ms** (8.1 s) | 1 per run | 1 focused namespace |
-| `cljember repl warm-up --context` (first run / cached) | **70 ms / 9 ms** | 1 async | Project map (`SessionStart`) + async background nREPL |
-| `cljember code outline --ns malli.util` / `malli.core` (3,154L) | **11 ms / 27 ms** | 0 | Zero-JVM Tree-sitter outline |
-| `cljember code show-def` (2 symbols) / `code find-refs` (38 hits) | **67 ms / 53 ms** | 0 | Exact S-expr extraction / alias-aware refs |
+| `cljember repl warm-up --context` (first run / cached) | **68–87 ms / 6–8 ms** | 1 async | Parallel project map (`SessionStart`) + async nREPL + hub preload |
+| `cljember code search --query explain` / `code outline --ns malli.core` (3,154L) | **64 ms / 27 ms** | 0 | Zero-JVM Tree-sitter search / outline |
+| `cljember code show-def --depth 1` / `--with-tests` | **62 ms / 89 ms** | 0 | Exact S-expr + 1-hop callees + matching `deftest`s |
+| `cljember test run-namespaces --vars` (single `deftest`, warm) | **~1,000 ms** (1.0 s) | 0 | Single var via `clojure.test/test-vars` |
 | `cljember test run-changed --output table` (2nd edit, warm) | **1,241 ms** (1.2 s) | 0 | Reload (499 ms) + test (101 ms) + `clj-kondo` (276 ms) |
 | `cljember test run-changed --output table` (3rd edit, warm JIT) | **575 ms** (0.6 s) | 0 | Reload (184 ms) + test (59 ms) + `clj-kondo` (103 ms) |
 
@@ -91,7 +92,7 @@ Four large / multi-namespace `metosin/malli` tasks (`malli-1325`, `malli-1328`, 
 
 ## 4. Experiment B: Hard Multi-Iteration Tasks vs Fair Focused Baseline (`hard4-k3`, 48 Uncontended Trials)
 
-To eliminate any full-suite strawman and test genuine multi-turn iteration (`4–15` turns, `59–247` source lines), we evaluated four harder tasks (`malli-validate`, `malli-transform-infer`, `honeysql-618`, `edamame-151`) × `k = 3` repetitions per arm with **`--prompt-hint focused` on ALL 4 arms including `bare`** (so `bare` only runs focused single-namespace tests, not the full suite). The `cljember` arm uses v0.3.0 (`SessionStart` `cljember repl warm-up --context` repo map + async nREPL boot, zero-JVM Tree-sitter `code outline` / `code show-def` / `code find-refs`, failing `deftest` source inlining, and `PreToolUse` `agent hook-pre-bash` guardrail).
+To eliminate any full-suite strawman and test genuine multi-turn iteration (`4–15` turns, `59–247` source lines), we evaluated four harder tasks (`malli-validate`, `malli-transform-infer`, `honeysql-618`, `edamame-151`) × `k = 3` repetitions per arm with **`--prompt-hint focused` on ALL 4 arms including `bare`** (so `bare` only runs focused single-namespace tests, not the full suite). The `cljember` v0.4.0 arm runs `SessionStart` `repl warm-up --context` (parallel repo map + async nREPL + hub-namespace preload), zero-JVM Tree-sitter `code search` / `outline` / `show-def --depth 1` / `find-refs` / `replace-def`, smart direct-first tests with failing `deftest` source inlining, `PreToolUse` `agent hook-pre-bash`, and `PostToolUse` `agent hook-post-edit`.
 
 ### 4.1 Aggregate Comparison (12 Trials per Arm, Fair Focused Baseline)
 
@@ -100,7 +101,9 @@ To eliminate any full-suite strawman and test genuine multi-turn iteration (`4�
 | `bare` (`focused`) | 12/12 (100%) | 87.1 | 22.6 | 1,003.5 | 200.5 | 803.0 | 89 | 111,575 | 32 / 32 | 4 | $3.349 |
 | `clojure-mcp` | 12/12 (100%) | 97.9 | 36.9 | 1,187.4 | 179.3 | 1,008.1 | 149 | 116,671 | 15 / 27 | 9 | $3.535 |
 | `clojure-mcp-light` | 12/12 (100%) | 89.5 | 39.3 | 1,029.8 | 284.4 | 745.4 | 96 | 104,988 | 28 / 31 | 7 | $3.121 |
-| **`cljember` (v0.3.0)** | **12/12 (100%)** | **63.1** | **30.9** | **799.3** | **117.7** | **681.7** | **84** | **94,002** | **0 / 12** | **6** | **$2.774** |
+| **`cljember` (v0.4.0)** | **12/12 (100%)** | **67.9** | **30.8** | **787.2** | **103.4** | **683.8** | **85** | **95,185** | **0 / 12** | **5** | **$3.067** |
+
+*(Reference: `cljember` v0.3.0 on the same suite recorded `63.1 s` median, `799.3 s` sum, `117.7 s` exec, `681.7 s` LLM, `84` turns, `94,002` output tokens, `0 / 12` JVMs, `$2.774` cost.)*
 
 ### 4.2 Per-Task Breakdown (`hard4-k3`, `k = 3` Medians)
 
@@ -109,31 +112,32 @@ To eliminate any full-suite strawman and test genuine multi-turn iteration (`4�
 | `malli-validate` | `bare` | 70.1 | 70.1, 65.5, 88.5 | 19.8 | 53.8 | 9.0 | 6 / 0 | $0.949 |
 | (`hard-feature`) | `clojure-mcp` | 73.9 | 73.9, 72.5, 83.9 | 0.0 | 72.5 | 15.0 | 1 / 3 | $0.945 |
 | | `clojure-mcp-light` | 58.1 | 55.9, 58.1, 59.8 | 10.9 | 47.6 | 9.0 | 3 / 0 | $0.787 |
-| | **`cljember`** | **46.1** | 46.1, 38.6, 50.8 | **2.1** | **41.7** | **6.0** | **0 / 3** | **$0.607** |
+| | **`cljember` v0.4.0** | **44.8** | 46.2, 42.1, 44.8 | **0.8** | **44.1** | 9.0 | **0 / 3** | **$0.676** |
 | `malli-transform-infer` | `bare` | 92.2 | 92.2, 99.4, 69.7 | 28.4 | 63.8 | 6.0 | 12 / 0 | $0.695 |
 | (`hard-refactor`, 247L) | `clojure-mcp` | 123.6 | 101.4, 125.3, 123.6 | 37.5 | 82.4 | 10.0 | 6 / 3 | $0.755 |
 | | `clojure-mcp-light` | 96.9 | 105.2, 95.5, 96.9 | 34.0 | 64.3 | 8.0 | 4 / 2 | $0.709 |
-| | **`cljember`** | **57.5** | 53.0, 57.5, 77.2 | **17.1** | **42.8** | **4.0** | **0 / 3** | **$0.572** |
+| | **`cljember` v0.4.0** | **78.8** | 52.8, 78.8, 86.8 | **18.4** | **60.4** | **5.0** | **0 / 3** | **$0.669** |
 | `honeysql-618` | `bare` | 86.0 | 88.2, 77.4, 86.0 | 12.1 | 71.9 | 7.0 | 7 / 0 | $0.774 |
 | (`hard-bugfix`, 114L) | `clojure-mcp` | 93.4 | 115.6, 93.4, 81.0 | 10.0 | 83.5 | 12.0 | 5 / 3 | $0.763 |
-| | `clojure-mcp-light` | 86.2 | 75.7, 86.2, 105.1 | 16.5 | 67.7 | 6.0 | 9 / 0 | $0.673 |
-| | **`cljember`** | **67.1** | 59.0, 67.1, 72.3 | **5.8** | **60.1** | **6.0** | **0 / 3** | **$0.595** |
+| | `clojure-mcp-light` | 86.2 | 75.7, 86.2, 105.1 | 16.5 | 67.7 | 6.0 | 9 / 0 | **$0.673** |
+| | **`cljember` v0.4.0** | **67.5** | 64.0, 78.4, 67.5 | **7.1** | **62.2** | **6.0** | **0 / 3** | $0.765 |
 | `edamame-151` | `bare` | 93.7 | 100.3, 72.7, 93.7 | 11.7 | 83.3 | 7.0 | 7 / 0 | **$0.931** |
 | (`hard-multi-file`, 81L) | `clojure-mcp` | 102.8 | 119.7, 94.3, 102.8 | 8.6 | 96.4 | 12.0 | 3 / 3 | $1.073 |
 | | `clojure-mcp-light` | 92.7 | 79.1, 119.4, 92.7 | 23.0 | 69.7 | 9.0 | 12 / 1 | $0.953 |
-| | **`cljember`** | **87.0** | 107.0, 83.8, 87.0 | 13.8 | **75.0** | 9.0 | **0 / 3** | $1.001 |
+| | **`cljember` v0.4.0** | **71.0** | 71.0, 68.4, 86.4 | **10.1** | **63.8** | 8.0 | **0 / 3** | $0.957 |
 
 ## 5. Key Empirical Findings
 
-1. **Breaking the Amdahl's Law ceiling requires reducing LLM exploration, not just JVM startup**:
+1. **Breaking the Amdahl's Law ceiling — and measuring the real LLM decode floor (`~139 tok/s`)**:
    - In standard repo test workflows (`core-k3`, where `bare` runs `kaocha.runner` and JVM waits account for **72%** of wall time), warm nREPL alone delivers a **2.70× end-to-end speedup** (`63.2 s` -> `23.4 s`).
-   - In hard multi-iteration tasks against a focused `--focus` baseline (`hard4-k3`), **80% of total wall time (`803 s` of `1,003.5 s`) is LLM generation & reasoning**, capping pure execution-side speedup at `1.25×` by Amdahl's Law (v0.2.0 achieved `78.9 s` median / `988.2 s` total).
-   - Adding zero-JVM Tree-sitter code intelligence (`warm-up --context`, `code outline`, `code show-def`, `code find-refs`) and failing-`deftest` source inlining in **v0.3.0** cuts **both** slices simultaneously: **-15.1% LLM thinking time** (`803.0 s` -> `681.7 s`), **-41.3% execution time** (`200.5 s` -> `117.7 s`), **-15.8% output tokens** (`111,575` -> `94,002`), **0 foreground cold JVMs** (`0` vs `32`), **1.38× faster median wall time** (`63.1 s` vs `87.1 s`), and **-17.2% lower API cost** (`$2.774` vs `$3.349`), winning **all 4/4 hard tasks** on median wall time and median LLM thinking time.
+   - In hard multi-iteration tasks against a focused `--focus` baseline (`hard4-k3`), **80% of `bare` wall time (`803.0 s` of `1,003.5 s`) is LLM generation & reasoning**, capping pure execution-side speedup at `1.25×` by Amdahl's Law.
+   - Combining zero-JVM Tree-sitter code intelligence (`warm-up --context`, `code search`, `outline`, `show-def --depth 1`, `find-refs`), background hub-namespace preload, and warm nREPL verification cuts **both** slices simultaneously: **-48.4% execution time** (`200.5 s` -> `103.4 s`; `malli-validate` drops from `56.2 s` to **`2.6 s`** = **21.6× faster execution**), **-14.8% LLM time** (`803.0 s` -> `683.8 s`), **-14.7% output tokens** (`111,575` -> `95,185`), **0 foreground cold JVMs** (`0` vs `32`), and **-21.6% total wall time** (`1,003.5 s` -> `787.2 s`), winning **all 4/4 hard tasks** on both median and total wall time (`1.68×`, `1.20×`, `1.20×`, `1.18×`).
+   - Across all 12 `v0.4.0` trials, Sonnet's observed output throughput is tightly bounded at **131–147 tokens/s** (`95,185` tokens ÷ `683.8 s` = `139.2 tok/s`), meaning **87% of total wall time (`98%` on `malli-validate`) is now the LLM token stream itself**. Both v0.3.0 (`681.7 s` LLM) and v0.4.0 (`683.8 s` LLM) converge to this same physical floor.
 2. **MCP turn amplification hurts on hard tasks (`clojure-mcp`)**:
-   - On `hard4-k3`, `clojure-mcp` increased total turns from `89` to `149` (+67%), adding **+205 s** of extra LLM thinking time (`1,008.1 s` vs `803.0 s` `bare`) and making it both the **slowest** (`97.9 s`) and **most expensive** (`$3.535`, **+27.4%** over `cljember v0.3.0`) arm.
+   - On `hard4-k3`, `clojure-mcp` increased total turns from `89` to `149` (+67%), adding **+205 s** of extra LLM thinking time (`1,008.1 s` vs `803.0 s` `bare`) and making it both the **slowest** (`97.9 s` med / `1,187.4 s` sum, **+50.8%** slower than `cljember v0.4.0`) and **most expensive** (`$3.535`) arm.
 3. **Zero-config adoption gap (`clojure-mcp-light`)**:
-   - Across `full12` (`0/12`), `core-k3` (`0/12`), and `hard4-k3` (`3/12` background starts), `clojure-mcp-light` was bypassed in **33 of 36 trials (92%)** when no nREPL was pre-started. By contrast, `cljember` warmed and attached automatically on **100%** of `hard4-k3` trials (`0` foreground cold JVMs; `0` `PreToolUse` denies needed because the `SessionStart` context already steered Claude cleanly to `cljember`).
+   - Across `full12` (`0/12`), `core-k3` (`0/12`), and `hard4-k3` (`3/12` background starts), `clojure-mcp-light` was bypassed in **33 of 36 trials (92%)** when no nREPL was pre-started. By contrast, `cljember` warmed and attached automatically on **100%** of `hard4-k3` trials (`0` foreground cold JVMs across all 12 trials).
 4. **Full JIT beats C1 JIT (`-XX:TieredStopAtLevel=1`) on real Clojure suites**:
    - Direct `metosin/malli` measurements showed C1 JIT slowed parallel 22-ns tests by **2.8×** (`38.7 s` vs `13.9 s`) with negligible JVM boot difference (`1.6–2.9 s` vs `1.9 s`).
 5. **Repo-size scaling**:
-   - Code intelligence + warm nREPL yields its largest gains on large multi-thousand-line namespaces (`malli-validate`: **1.65×** total / **-36% cost**; `malli-transform-infer`: **1.39×** total / **-18% cost**; `honeysql-618` on 2,997L `honey.sql`: **1.27×** total / **-23% cost**), while remaining neutral-to-faster on compact 4-file repos (`edamame-151`: `87.0 s` vs `93.7 s` median).
+   - Code intelligence + warm nREPL + hub preload yields its largest gains on large multi-thousand-line namespaces (`malli-validate`: **1.68×** wall / **21.6×** exec / **-29% cost**; `malli-transform-infer`: **1.20×**; `honeysql-618` on 2,997L `honey.sql`: **1.20×**), and still delivers **1.18×** (`93.7 s` -> `71.0 s` median) on compact multi-file parser edits (`edamame-151`).

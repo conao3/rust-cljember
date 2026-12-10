@@ -383,15 +383,15 @@ def build_agent_prompt(task: dict[str, Any], arm: str, harness_name: str, prompt
     elif arm == "harness":
         base += (
             f"\n## Available Tooling (`{harness_name}`)\n"
-            f"`{harness_name}` is installed on PATH, provides instant (< 15 ms, zero-JVM) Tree-sitter Clojure code navigation, and automatically manages a warm project nREPL.\n"
-            f"- Inspect namespace structure without reading whole files: `{harness_name} code outline --ns <ns> --output text` (or `--file <path>`)\n"
-            f"- Fetch exact balanced S-expression definitions in one call: `{harness_name} code show-def --symbols <ns/name1,ns/name2> --output text`\n"
-            f"- Find definitions, protocol impls, defmethods, and call sites (alias/`:refer`-aware): `{harness_name} code find-refs --symbol <ns/name> --output text`\n"
-            f"- Fast inner-loop check (direct counterpart tests + `clj-kondo`, with failing `deftest` source inlined): `{harness_name} test run-changed --scope direct --output table`\n"
-            f"- Full affected check (changed namespaces & reverse dependents in parallel + `clj-kondo`): `{harness_name} test run-changed --output table`\n"
-            f"- Run explicit test namespace(s) in the warm nREPL: `{harness_name} test run-namespaces --namespaces <ns> --output table`\n"
+            f"`{harness_name}` is installed on PATH, provides instant (zero-JVM) Tree-sitter Clojure navigation, and manages a warm project nREPL (already preloading in the background).\n"
+            f"- Search definitions: `{harness_name} code search --query <pattern> --output text`\n"
+            f"- Inspect namespace structure: `{harness_name} code outline --ns <ns> --output text`\n"
+            f"- Fetch exact S-expression definitions + 1-hop callees in one call: `{harness_name} code show-def --symbols <ns/name1,ns/name2> --depth 1 --output text`\n"
+            f"- Find definitions, protocol impls, defmethods, and usages: `{harness_name} code find-refs --symbol <ns/name> --output text`\n"
+            f"- Verify edits in the warm nREPL (reloads changed ns, runs direct tests + `clj-kondo`, inlines failing `deftest` source): `{harness_name} test run-changed --output table`\n"
+            f"- Run explicit test namespace(s): `{harness_name} test run-namespaces --namespaces <ns> --output table`\n"
             f"- Evaluate Clojure form(s) in the warm nREPL: `{harness_name} repl eval-code --code '<expr>' --output table`\n"
-            f"- Once `{harness_name} test run-changed` or `{harness_name} test run-namespaces` reports `STATUS: OK` with affected tests passing, finish immediately without running redundant cold `clojure` test commands.\n"
+            f"- Once `{harness_name} test run-changed` or `{harness_name} test run-namespaces` reports `STATUS: OK`, finish immediately without running redundant cold `clojure` commands.\n"
         )
     return base
 
@@ -819,6 +819,17 @@ def cmd_run(args: argparse.Namespace) -> None:
                                         ]
                                     }
                                 ],
+                                "PostToolUse": [
+                                    {
+                                        "matcher": "Write|Edit",
+                                        "hooks": [
+                                            {
+                                                "type": "command",
+                                                "command": f"{harness_name} agent hook-post-edit",
+                                            }
+                                        ]
+                                    }
+                                ],
                             }
                         }
                         warmup_cfg_path.write_text(json.dumps(warmup_cfg, indent=2))
@@ -900,7 +911,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                             eval_out += "\n=== FULL SUITE ===\n" + full_out
                 (t_out_dir / "eval_output.txt").write_text(eval_out)
 
-                allowed_hooks = {"SessionStart", "PreToolUse"} if (args.arm == "harness" and args.warmup_hook) else None
+                allowed_hooks = {"SessionStart", "PreToolUse", "PostToolUse"} if (args.arm == "harness" and args.warmup_hook) else None
                 parsed_agent = (
                     parse_claude_stream(stream_path, allowed_hooks)
                     if args.agent == "claude"

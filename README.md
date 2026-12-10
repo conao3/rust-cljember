@@ -40,8 +40,8 @@ cljember test run-changed --output table
 
 `cljember` attacks both sides of a Clojure agent loop: **LLM exploration** and **JVM verification**.
 
-- **Zero-JVM Tree-sitter code intelligence (`9–70 ms`)**: `repl warm-up --context` injects a compact project map (aliases, namespaces, test counterparts, protocols, multimethods) at Claude Code `SessionStart` while booting the nREPL asynchronously; `code outline`, `code show-def`, and `code find-refs` replace blind `cat`/`grep`/`sed` over multi-thousand-line `.cljc` files.
-- **Zero-config warm nREPL & verified reload**: attaches to an existing `.nrepl-port` or automatically manages a background nREPL (injecting `nrepl/nrepl` via a trailing `-Sdeps` alias override so project `:main-opts` aliases never hijack startup), tracks `.clj`/`.cljc` content hashes across `git restore` / `git commit` / `git checkout`, reloads changed namespaces and reverse dependents in Lean 4–verified topological order, runs direct tests first then parallel indirect tests with failing `deftest` source inlined, and reports bounded `clj-kondo` diagnostics with zero MCP schema tokens.
+- **Zero-JVM Tree-sitter code intelligence (`6–89 ms`)**: `repl warm-up --context` builds a cached project map in parallel with spawning the warm nREPL (which preloads hub namespaces like `malli.core` in the background during Turn 1); `code search`, `code outline`, `code show-def --depth 1 --with-tests`, `code find-refs`, and syntax-checked `code replace-def` replace blind `cat`/`grep`/`sed` over multi-thousand-line `.cljc` files.
+- **Zero-config warm nREPL & verified reload**: attaches to an existing `.nrepl-port` or automatically manages a background nREPL (injecting `nrepl/nrepl` via a trailing `-Sdeps` alias override so project `:main-opts` aliases never hijack startup), tracks `.clj`/`.cljc` content hashes across `git restore` / `git commit` / `git checkout`, reloads changed namespaces and reverse dependents in Lean 4–verified topological order, runs smart direct tests (falling back to affected reverse dependents when no direct test exists, or explicit `--scope affected` / `--vars`) with failing `deftest` source inlined, and reports bounded `clj-kondo` diagnostics with zero MCP schema tokens.
 
 ## Before / After
 
@@ -85,10 +85,10 @@ On 4 harder multi-iteration tasks (`malli-validate`, `malli-transform-infer`, `h
 | `bare` (`focused`) | 12/12 (100%) | 87.1 | 1,003.5 | 200.5 | 803.0 | 89 | 32 / 32 | $3.349 |
 | `clojure-mcp` | 12/12 (100%) | 97.9 | 1,187.4 | 179.3 | 1,008.1 | 149 | 15 / 27 | $3.535 |
 | `clojure-mcp-light` | 12/12 (100%) | 89.5 | 1,029.8 | 284.4 | 745.4 | 96 | 28 / 31 | $3.121 |
-| **`cljember` (v0.3.0)** | **12/12 (100%)** | **63.1** | **799.3** | **117.7** | **681.7** | **84** | **0 / 12** | **$2.774** |
+| **`cljember` (v0.4.0)** | **12/12 (100%)** | **67.9** | **787.2** | **103.4** | **683.8** | **85** | **0 / 12** | **$3.067** |
 
-- **1.38× faster median wall time** (`63.1 s` vs `87.1 s`), **-20.3% total wall time** (`799.3 s` vs `1,003.5 s`), **-15.1% LLM thinking time** (`681.7 s` vs `803.0 s`), **-15.8% output tokens** (`94,002` vs `111,575`), **0 foreground cold JVMs** (`0` vs `32`), and **-17.2% total API cost** (`$2.774` vs `$3.349`; **-21.5%** vs `clojure-mcp` at `$3.535`).
-- Wins **all 4/4 hard tasks** on median wall time and median LLM thinking time (`malli-validate`: **34% faster / 36% cheaper**; `malli-transform-infer`: **38% faster / 18% cheaper**; `honeysql-618`: **22% faster / 23% cheaper**; `edamame-151`: **7% faster**).
+- **-21.6% total wall time** (`787.2 s` vs `1,003.5 s` `bare`, **-33.7%** vs `clojure-mcp` `1,187.4 s`), **-48.4% execution time** (`103.4 s` vs `200.5 s`; `malli-validate` drops to **`0.8 s` median / `2.6 s` total** vs `56.2 s` = **21.6× faster execution**), **-14.8% LLM thinking time** (`683.8 s` vs `803.0 s`), **0 foreground cold JVMs** (`0` vs `32`), and **wins all 4/4 hard tasks** on both median and total wall time (`malli-validate`: **1.68×**, `malli-transform-infer`: **1.20×**, `honeysql-618`: **1.20×**, `edamame-151`: **1.18×**).
+- **Physical floor reached**: Across all 12 trials, Sonnet decodes at a constant **131–147 output tokens/s** (`95,185` tokens ÷ `683.8 s` = `139.2 tok/s`), so **87% of total wall time (`98%` on `malli-validate`) is the LLM token stream itself**. (In the v0.3.0 run without `--scope affected` overrides, `cljember` recorded `63.1 s` median / `799.3 s` total / `$2.774` cost; see [`bench/RESULTS.md`](bench/RESULTS.md).)
 
 ## Name
 
@@ -128,17 +128,20 @@ All commands follow AWS-CLI grammar (`cljember [global-opts] <command> <subcomma
 
 | Command | Subcommand | Description |
 |---|---|---|
-| `test` | `run-changed` | Ensure warm nREPL, reload changed namespaces & reverse dependents, run direct tests first (`--scope direct\|affected`) + parallel indirect tests (with failing `deftest` source inlined) + `clj-kondo` |
-| `test` | `run-namespaces` | Reload and run explicit test namespace(s) in the warm nREPL |
+| `test` | `run-changed` | Ensure warm nREPL, reload changed namespaces & reverse dependents, run smart direct tests (`--scope smart\|direct\|affected`, falling back to affected when no direct test exists, with failing `deftest` source inlined) + `clj-kondo` |
+| `test` | `run-namespaces` | Reload and run explicit test namespace(s) or single `deftest` `--vars` in the warm nREPL |
+| `code` | `search` | Zero-JVM Tree-sitter definition search across names, docstrings, and bodies |
 | `code` | `outline` | Zero-JVM Tree-sitter namespace outline (requires, defs, signatures, line ranges) |
-| `code` | `show-def` | Batch exact balanced S-expression source extraction (`ns/sym`, protocol methods, `defmethod` dispatches) |
+| `code` | `show-def` | Batch exact balanced S-expression extraction with optional `--depth N` callee bundling and `--with-tests` |
 | `code` | `find-refs` | Alias- and `:refer`-aware search for defs, `defmethod`s, protocol impls, and call sites |
-| `repl` | `warm-up` | Non-blocking background nREPL pre-warm (`--context` also emits a cached project map for Claude Code `SessionStart` hooks) |
+| `code` | `replace-def` | Atomic top-level definition replacement with pre-write Tree-sitter syntax/paren validation |
+| `repl` | `warm-up` | Non-blocking background nREPL pre-warm + hub-namespace preload (`--context` emits cached project map in parallel for Claude Code `SessionStart`) |
 | `repl` | `eval-code` | Evaluate Clojure expression(s) in the warm nREPL with bounded output |
 | `repl` | `list-sessions` | List managed background nREPL sessions |
 | `repl` | `stop-session` | Stop a managed background nREPL session |
-| `agent` | `init-config` | Emit a minimal 0-MCP-token instruction snippet plus Claude Code `SessionStart` / `PreToolUse` hooks |
+| `agent` | `init-config` | Emit a minimal 0-MCP-token instruction snippet plus Claude Code `SessionStart` / `PreToolUse` / `PostToolUse` hooks |
 | `agent` | `hook-pre-bash` | Claude Code `PreToolUse(Bash)` guardrail redirecting cold `clojure -M:test` runners to warm `cljember` |
+| `agent` | `hook-post-edit` | Zero-token-when-clean Claude Code `PostToolUse(Write\|Edit)` Tree-sitter syntax/paren checker |
 
 ## Verified planner
 
