@@ -90,12 +90,21 @@ pub fn runtime_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+fn hex_digest(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 pub fn project_hash(project_dir: &Path) -> Result<(PathBuf, String), String> {
     let canon = fs::canonicalize(project_dir)
         .map_err(|e| format!("failed to canonicalize {}: {e}", project_dir.display()))?;
     let mut hasher = Sha256::new();
     hasher.update(canon.to_string_lossy().as_bytes());
-    let hex = format!("{:x}", hasher.finalize());
+    let hex = hex_digest(&hasher.finalize());
     Ok((canon, hex[..16].to_string()))
 }
 
@@ -124,7 +133,7 @@ pub fn compute_manifest_hash(project_dir: &Path, config: &ProjectConfig) -> Stri
         hasher.update(b"=");
         hasher.update(v.as_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    hex_digest(&hasher.finalize())
 }
 
 pub fn is_pid_alive(pid: u32) -> bool {
