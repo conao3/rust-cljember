@@ -185,10 +185,82 @@ pub fn partition_direct_tests(
     })
 }
 
+fn strip_git_prefix(path: &str, prefix: &str) -> Option<String> {
+    if prefix.is_empty() {
+        Some(path.to_string())
+    } else {
+        path.strip_prefix(prefix).map(str::to_string)
+    }
+}
+
+fn is_clojure_source(path: &str) -> bool {
+    path.ends_with(".clj") || path.ends_with(".cljc")
+}
+
+pub fn normalize_explicit_paths(project_dir: &Path, paths: &[String]) -> Vec<String> {
+    let canon_project =
+        std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let cwd = std::env::current_dir().ok();
+    let fmt_rel = |p: &Path| {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string()
+    };
+
+    paths
+        .iter()
+        .map(|raw| {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                if let Ok(rel) = resolved.strip_prefix(&canon_project) {
+                    return fmt_rel(rel);
+                }
+                if let Ok(rel) = p.strip_prefix(project_dir) {
+                    return fmt_rel(rel);
+                }
+                return raw.replace('\\', "/");
+            }
+            let under_project = project_dir.join(p);
+            if under_project.exists() {
+                let resolved = std::fs::canonicalize(&under_project).unwrap_or(under_project);
+                if let Ok(rel) = resolved.strip_prefix(&canon_project) {
+                    return fmt_rel(rel);
+                }
+            } else if let Some(cwd) = &cwd {
+                let under_cwd = cwd.join(p);
+                if under_cwd.exists() {
+                    let resolved = std::fs::canonicalize(&under_cwd).unwrap_or(under_cwd);
+                    if let Ok(rel) = resolved.strip_prefix(&canon_project) {
+                        return fmt_rel(rel);
+                    }
+                }
+            }
+            raw.trim_start_matches("./").replace('\\', "/")
+        })
+        .collect()
+}
+
 pub fn detect_git_changed_files(project_dir: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+    let prefix_out = Command::new("git")
+        .current_dir(project_dir)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+        .map_err(|e| format!("failed to run git rev-parse --show-prefix: {e}"))?;
+    if !prefix_out.status.success() {
+        return Err(format!(
+            "git rev-parse --show-prefix failed: {}",
+            String::from_utf8_lossy(&prefix_out.stderr)
+        ));
+    }
+    let prefix = String::from_utf8_lossy(&prefix_out.stdout)
+        .trim_end_matches(&['\n', '\r'][..])
+        .to_string();
+
     let out = Command::new("git")
         .current_dir(project_dir)
-        .args(["status", "--porcelain=v1", "-uall"])
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
         .output()
         .map_err(|e| format!("failed to run git status: {e}"))?;
     if !out.status.success() {
@@ -197,39 +269,42 @@ pub fn detect_git_changed_files(project_dir: &Path) -> Result<(Vec<String>, Vec<
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let entries: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
     let mut changed = Vec::new();
     let mut deleted = Vec::new();
-    for line in stdout.lines() {
-        if line.len() < 4 {
+    let mut i = 0;
+    while i < entries.len() {
+        let rec = entries[i];
+        if rec.len() < 4 {
+            i += 1;
             continue;
         }
-        let status = &line[0..2];
-        let raw_path = line[3..].trim();
-        if let Some((lhs, rhs)) = raw_path.split_once(" -> ") {
-            let lhs = lhs.trim().trim_matches('"');
-            if lhs.ends_with(".clj") || lhs.ends_with(".cljc") {
-                deleted.push(lhs.to_string());
-            }
-            let rhs = rhs.trim().trim_matches('"');
-            if rhs.ends_with(".clj") || rhs.ends_with(".cljc") {
-                if status.contains('D') {
-                    deleted.push(rhs.to_string());
-                } else {
-                    changed.push(rhs.to_string());
-                }
-            }
-        } else {
-            let path = raw_path.trim_matches('"');
-            if !(path.ends_with(".clj") || path.ends_with(".cljc")) {
-                continue;
-            }
-            if status.contains('D') {
-                deleted.push(path.to_string());
+        let status = &rec[0..2];
+        let raw_path = String::from_utf8_lossy(&rec[3..]);
+        let is_rename = status[0] == b'R' || status[1] == b'R';
+        let is_copy = status[0] == b'C' || status[1] == b'C';
+
+        if let Some(rel) = strip_git_prefix(&raw_path, &prefix)
+            && is_clojure_source(&rel)
+        {
+            if status.contains(&b'D') {
+                deleted.push(rel);
             } else {
-                changed.push(path.to_string());
+                changed.push(rel);
             }
         }
+
+        if is_rename || is_copy {
+            i += 1;
+            if is_rename
+                && i < entries.len()
+                && let Some(orig) = strip_git_prefix(&String::from_utf8_lossy(entries[i]), &prefix)
+                && is_clojure_source(&orig)
+            {
+                deleted.push(orig);
+            }
+        }
+        i += 1;
     }
     changed.sort();
     changed.dedup();
@@ -434,7 +509,10 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
     let graph = scan_project_graph(&opts.project_dir, &cfg.active_paths, &cfg.exclude_test_ns)?;
 
     let (mut changed_files, mut deleted_files) = if !opts.explicit_paths.is_empty() {
-        (opts.explicit_paths.clone(), Vec::new())
+        (
+            normalize_explicit_paths(&opts.project_dir, &opts.explicit_paths),
+            Vec::new(),
+        )
     } else {
         detect_git_changed_files(&opts.project_dir)?
     };
@@ -464,6 +542,14 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
     }
 
     let mut changed_ns = namespaces_for_files(&graph, &changed_files);
+    for rel in &changed_files {
+        let norm = rel.trim_start_matches("./").replace('\\', "/");
+        if is_clojure_source(&norm) && !graph.ns_by_rel_path.contains_key(&norm) {
+            warnings.push(format!(
+                "Changed file `{norm}` did not map to any project namespace."
+            ));
+        }
+    }
     let (removed_ns, deleted_dependents) = collect_removed_and_dependents(
         state_opt.as_ref(),
         &graph,
