@@ -2443,3 +2443,130 @@ fn end_to_end_live_preload_vars_and_smart_fallback() {
     );
     assert_eq!(j["Session"]["Pid"].as_u64().unwrap(), pid);
 }
+
+#[test]
+fn unquote_clojure_string_handles_escapes_and_raw_control_chars() {
+    use cljember::runner::{test_wire_budget, unquote_clojure_string};
+
+    let raw = "\"failed\\t1\\t0\\t1\\t0\\n\\u0041 \x1b[31mRED\x1b[0m \\\"quoted\\\" \\\\slash\"";
+    assert_eq!(
+        unquote_clojure_string(raw),
+        "failed\t1\t0\t1\t0\nA \x1b[31mRED\x1b[0m \"quoted\" \\slash"
+    );
+    assert_eq!(unquote_clojure_string("plain"), "plain");
+    // Worst-case pr-str expansion of 8192 UTF-16 chars (quotes/newlines/multibyte) fits comfortably.
+    assert!(test_wire_budget(8192, 1) >= 8192 * 4);
+    assert!(test_wire_budget(8192, 10) >= 8192 * 4 * 10);
+}
+
+#[test]
+fn end_to_end_live_verbose_quoted_and_ansi_test_output() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let _guard = StopGuard {
+        bin,
+        runtime: runtime.path(),
+        pdir,
+    };
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/core.clj"),
+        "(ns demo.core)\n(defn ok? [] true)\n",
+    )
+    .unwrap();
+    // Prints >10 KB of heavily-quoted EDN maps + newlines + raw ANSI escapes to *test-out*.
+    // Before v0.4.1, pr-str escaping expanded this past NreplClient's max_bytes+512 wire cap
+    // (dropping the nREPL value into a phantom empty error: 1) and serde_json rejected \x1b.
+    fs::write(
+        root.join("test/demo/verbose_test.clj"),
+        r#"(ns demo.verbose-test
+  (:require [clojure.test :refer [deftest is with-test-out]]
+            [demo.core :as core]))
+
+(deftest verbose-pass-test
+  (with-test-out
+    (dotimes [i 250]
+      (println (str "\u001b[32m{:file \"<stdin>\" :i " i " :msg \"quoted \\\"ok\\\"\"}\u001b[0m"))))
+  (is (core/ok?)))
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/verbose_fail_test.clj"),
+        r#"(ns demo.verbose-fail-test
+  (:require [clojure.test :refer [deftest is with-test-out]]))
+
+(deftest verbose-fail-test
+  (with-test-out
+    (dotimes [i 250]
+      (println (str "\u001b[31m{:file \"<stdin>\" :i " i " :msg \"quoted \\\"err\\\"\"}\u001b[0m"))))
+  (is (= 1 2)))
+"#,
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| -> (Option<i32>, String) {
+        let out = Command::new(bin)
+            .args(args)
+            .arg("--project-dir")
+            .arg(pdir)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        (out.status.code(), stdout)
+    };
+
+    // 1. Passing verbose namespace with quotes + ANSI must NOT become a phantom error.
+    let (code, stdout) = run(&[
+        "test",
+        "run-namespaces",
+        "--namespaces",
+        "demo.verbose-test",
+        "--max-bytes",
+        "2048",
+    ]);
+    let j: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Status"], "OK", "{j}");
+    assert_eq!(j["TotalTests"], 1, "{j}");
+    assert_eq!(j["TotalPass"], 1, "{j}");
+    assert_eq!(j["TotalFail"], 0, "{j}");
+    assert_eq!(j["TotalError"], 0, "{j}");
+
+    // 2. Failing verbose namespace in table output must preserve the failing ns name & output.
+    let (code, stdout) = run(&[
+        "test",
+        "run-namespaces",
+        "--namespaces",
+        "demo.verbose-fail-test",
+        "--max-bytes",
+        "2048",
+        "--output",
+        "table",
+    ]);
+    assert_eq!(code, Some(254), "{stdout}");
+    assert!(stdout.contains("0 error"), "{stdout}");
+    assert!(stdout.contains("1 fail"), "{stdout}");
+    assert!(
+        stdout.contains("Test Failure (demo.verbose-fail-test):"),
+        "{stdout}"
+    );
+}

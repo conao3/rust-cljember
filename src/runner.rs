@@ -1199,6 +1199,48 @@ fn error_result(tns: &str, output: String) -> TestNsResult {
     }
 }
 
+/// Worst-case wire byte budget for an nREPL `pr-str` string value whose Clojure `(count ...)`
+/// is already bounded to `max_bytes` UTF-16 code units.
+///
+/// Each UTF-16 code unit expands to at most 3 UTF-8 bytes (or 2 bytes for `\"`, `\\`, `\n`, `\t`),
+/// so `4 * max_bytes + 4096` per namespace guarantees `NreplClient::eval` never drops a bounded
+/// test-result envelope due to `pr-str` escaping expansion.
+pub fn test_wire_budget(max_bytes: usize, ns_count: usize) -> usize {
+    max_bytes
+        .saturating_mul(4)
+        .saturating_add(4096)
+        .saturating_mul(ns_count.max(1))
+}
+
+fn fallback_error_output(resp: &crate::bencode::EvalResponse) -> String {
+    let mut parts = Vec::new();
+    if let Some(ex) = resp.ex.as_deref().filter(|s| !s.trim().is_empty()) {
+        parts.push(ex.trim().to_string());
+    }
+    if let Some(rex) = resp.root_ex.as_deref().filter(|s| !s.trim().is_empty())
+        && resp.ex.as_deref() != Some(rex)
+    {
+        parts.push(format!("root-ex: {}", rex.trim()));
+    }
+    if !resp.stderr.trim().is_empty() {
+        parts.push(resp.stderr.trim().to_string());
+    }
+    if !resp.stdout.trim().is_empty() {
+        parts.push(resp.stdout.trim().to_string());
+    }
+    if resp.truncated {
+        parts.push("(nREPL response truncated before envelope could be parsed)".to_string());
+    }
+    if parts.is_empty() {
+        format!(
+            "(unparseable nREPL test envelope; values={})",
+            resp.values.len()
+        )
+    } else {
+        parts.join("\n")
+    }
+}
+
 /// Run test namespaces one at a time (in order) in the warm JVM.
 fn run_tests_serial(
     client: &mut NreplClient,
@@ -1206,20 +1248,16 @@ fn run_tests_serial(
     max_bytes: usize,
 ) -> Result<Vec<TestNsResult>, String> {
     let run_one = run_one_test_fn_expr(max_bytes);
+    let wire_budget = test_wire_budget(max_bytes, 1);
     let mut results = Vec::new();
     for tns in test_namespaces {
         let test_expr = format!("(do (require 'clojure.test) ({run_one} '{tns}))");
-        let resp = client.eval(&test_expr, None, max_bytes + 512)?;
+        let resp = client.eval(&test_expr, None, wire_budget)?;
         let parsed = resp
             .values
             .last()
             .and_then(|raw| parse_test_result(tns, &unquote_clojure_string(raw)));
-        results.push(parsed.unwrap_or_else(|| {
-            error_result(
-                tns,
-                format!("{}\n{}", resp.ex.unwrap_or_default(), resp.stderr),
-            )
-        }));
+        results.push(parsed.unwrap_or_else(|| error_result(tns, fallback_error_output(&resp))));
     }
     Ok(results)
 }
@@ -1267,7 +1305,7 @@ fn run_tests_parallel(
                      (mapv (fn [f] (.get ^java.util.concurrent.Future f)) futs))) \
                  (finally (.shutdown pool))))))"
     );
-    let budget = (max_bytes + 512).saturating_mul(test_namespaces.len());
+    let budget = test_wire_budget(max_bytes, test_namespaces.len());
     // The whole batch is one silent eval: allow the per-namespace timeout for every
     // namespace queued behind each worker thread (i.e. at least the serial-equivalent budget).
     let batch_timeout =
@@ -1287,7 +1325,7 @@ fn run_tests_parallel(
         raw.split(PARALLEL_RESULT_SEPARATOR).collect()
     };
     if parts.len() != test_namespaces.len() {
-        let msg = format!("{}\n{}", resp.ex.unwrap_or_default(), resp.stderr);
+        let msg = fallback_error_output(&resp);
         return Ok(test_namespaces
             .iter()
             .map(|t| error_result(t, msg.clone()))
@@ -1300,8 +1338,56 @@ fn run_tests_parallel(
         .collect())
 }
 
-fn unquote_clojure_string(s: &str) -> String {
-    serde_json::from_str::<String>(s).unwrap_or_else(|_| s.to_string())
+/// Decode a Clojure `pr-str` string literal (`"..."`) into its raw contents.
+///
+/// Unlike `serde_json::from_str::<String>`, Clojure's `pr-str` does not escape raw control
+/// characters such as ANSI color escapes (`\x1b`), so this decoder unescapes Clojure string
+/// escape sequences (`\"`, `\\`, `\n`, `\r`, `\t`, `\b`, `\f`, `\uXXXX`) while preserving all
+/// other characters verbatim.
+pub fn unquote_clojure_string(s: &str) -> String {
+    let Some(inner) = s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('b') => out.push('\u{0008}'),
+            Some('f') => out.push('\u{000C}'),
+            Some('u') => {
+                let mut hex = String::with_capacity(4);
+                for _ in 0..4 {
+                    if let Some(h) = chars.next() {
+                        hex.push(h);
+                    }
+                }
+                if hex.len() == 4
+                    && let Ok(code) = u32::from_str_radix(&hex, 16)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                } else {
+                    out.push_str("\\u");
+                    out.push_str(&hex);
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// Block until the managed daemon's background hub-namespace preload (started right after the
@@ -1410,15 +1496,12 @@ fn run_test_vars(
                  out-str (if (> (count out-str) {max_bytes}) (str (subs out-str 0 {max_bytes}) \"\\n... [truncated]\") out-str)] \
              (str (:status res) \"\\t\" (:test res 0) \"\\t\" (:pass res 0) \"\\t\" (:fail res 0) \"\\t\" (:error res 0) \"\\n\" out-str)))"
     );
-    let resp = client.eval(&expr, None, max_bytes + 512)?;
+    let resp = client.eval(&expr, None, test_wire_budget(max_bytes, 1))?;
     let parsed = resp
         .values
         .last()
         .and_then(|raw| parse_test_result(tns, &unquote_clojure_string(raw)));
     Ok(vec![parsed.unwrap_or_else(|| {
-        error_result(
-            tns,
-            format!("{}\n{}", resp.ex.unwrap_or_default(), resp.stderr),
-        )
+        error_result(tns, fallback_error_output(&resp))
     })])
 }

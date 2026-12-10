@@ -1008,8 +1008,15 @@ fn print_run_changed(report: &RunChangedReport, output: OutputFormat) {
                 println!("\nReload Error:\n{err}");
             }
             for tr in &report.test_results {
-                if tr.status != "ok" && !tr.output.is_empty() {
-                    println!("\nTest Failure ({}):\n{}", tr.namespace, tr.output);
+                if tr.status != "ok" {
+                    if tr.output.is_empty() {
+                        println!(
+                            "\nTest Failure ({} — status={}, {} tests, {} pass, {} fail, {} error):\n(no test output captured)",
+                            tr.namespace, tr.status, tr.tests, tr.pass, tr.fail, tr.error
+                        );
+                    } else {
+                        println!("\nTest Failure ({}):\n{}", tr.namespace, tr.output);
+                    }
                 }
                 for snip in &tr.failing_test_sources {
                     println!(
