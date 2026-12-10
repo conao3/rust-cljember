@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::bencode::NreplClient;
 use crate::deps_edn::{ProjectConfig, jvm_boot_flags};
-use crate::ns_graph::DefInfo;
+use crate::ns_graph::{DefInfo, ProjectNsGraph};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredDef {
@@ -54,6 +54,13 @@ pub struct ManagedSessionState {
     pub touch_path: String,
     #[serde(default)]
     pub ast_snapshots: BTreeMap<String, BTreeMap<String, StoredDef>>,
+    /// `git rev-parse HEAD` at the last successful workspace sync.
+    #[serde(default)]
+    pub git_head: Option<String>,
+    /// Normalized relative source path -> SHA-256 hex of its contents at the last successful
+    /// workspace sync. Empty until the first command syncs a freshly spawned daemon.
+    #[serde(default)]
+    pub file_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,6 +141,107 @@ pub fn compute_manifest_hash(project_dir: &Path, config: &ProjectConfig) -> Stri
         hasher.update(v.as_bytes());
     }
     hex_digest(&hasher.finalize())
+}
+
+/// `git rev-parse HEAD`, or `None` outside a git repository or before the first commit.
+pub fn current_git_head(project_dir: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .current_dir(project_dir)
+        .args(["rev-parse", "--verify", "-q", "HEAD"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!head.is_empty()).then_some(head)
+}
+
+/// SHA-256 of every `.clj`/`.cljc` source file in the namespace graph, keyed by the
+/// normalized relative path used in `graph.ns_by_rel_path`.
+pub fn compute_workspace_file_hashes(
+    project_dir: &Path,
+    graph: &ProjectNsGraph,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for rel in graph.ns_by_rel_path.keys() {
+        if let Ok(bytes) = fs::read(project_dir.join(rel)) {
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            out.insert(rel.clone(), hex_digest(&hasher.finalize()));
+        }
+    }
+    out
+}
+
+/// Difference between the source tree recorded at the last sync and the current one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeSyncDiff {
+    /// Added or modified source files (relative paths).
+    pub changed_files: Vec<String>,
+    /// Source files present at the last sync but gone now.
+    pub deleted_files: Vec<String>,
+    pub head_changed: bool,
+    /// A hash-changed namespace modified a `defprotocol` / `deftype` / `defrecord`.
+    pub protocol_or_type_changed: bool,
+}
+
+/// Compare file hashes from the last sync with the current tree. An empty `prev` means the
+/// session never synced, so it yields an empty diff. `protocol_or_type_changed` is left `false`
+/// for the caller to fill in from AST snapshots.
+pub fn diff_workspace_hashes(
+    prev: &BTreeMap<String, String>,
+    curr: &BTreeMap<String, String>,
+    prev_head: Option<&str>,
+    curr_head: Option<&str>,
+) -> TreeSyncDiff {
+    if prev.is_empty() {
+        return TreeSyncDiff::default();
+    }
+    let changed_files = curr
+        .iter()
+        .filter(|(path, hash)| prev.get(*path) != Some(*hash))
+        .map(|(path, _)| path.clone())
+        .collect();
+    let deleted_files = prev
+        .keys()
+        .filter(|path| !curr.contains_key(*path))
+        .cloned()
+        .collect();
+    TreeSyncDiff {
+        changed_files,
+        deleted_files,
+        head_changed: prev_head != curr_head,
+        protocol_or_type_changed: false,
+    }
+}
+
+/// Files changed at once that indicate a source-tree switch rather than an edit.
+pub const BULK_TREE_CHANGE_THRESHOLD: usize = 10;
+
+/// Decide whether the warm JVM must be replaced instead of incrementally reloaded.
+/// Identical bytes (e.g. `git commit` of already-tested edits) never recycle.
+pub fn should_recycle_on_tree_change(diff: &TreeSyncDiff) -> Option<String> {
+    let touched = diff.changed_files.len() + diff.deleted_files.len();
+    if touched == 0 {
+        return None;
+    }
+    if touched >= BULK_TREE_CHANGE_THRESHOLD {
+        return Some(format!(
+            "{touched} source files changed since the last sync (branch switch, rebase, or pull)"
+        ));
+    }
+    if diff.head_changed && !diff.deleted_files.is_empty() {
+        return Some(format!(
+            "git HEAD moved and removed source file(s): {}",
+            diff.deleted_files.join(", ")
+        ));
+    }
+    if diff.head_changed && diff.protocol_or_type_changed {
+        return Some("git HEAD moved and changed a defprotocol/deftype/defrecord".to_string());
+    }
+    None
 }
 
 pub fn is_pid_alive(pid: u32) -> bool {
@@ -385,6 +493,8 @@ fn spawn_daemon(
         log_path: log_path.to_string_lossy().into_owned(),
         touch_path: touch_path.to_string_lossy().into_owned(),
         ast_snapshots: BTreeMap::new(),
+        git_head: None,
+        file_hashes: BTreeMap::new(),
     };
     if let Err(e) = save_state(state_path, &state) {
         kill_pid(pid);

@@ -5,7 +5,10 @@ use std::path::Path;
 use std::process::Command;
 
 use cljember::bencode::{Value, decode_from_reader};
-use cljember::daemon::parse_port_from_log;
+use cljember::daemon::{
+    TreeSyncDiff, diff_workspace_hashes, is_pid_alive, parse_port_from_log,
+    should_recycle_on_tree_change,
+};
 use cljember::deps_edn::{build_nrepl_spawn_args, resolve_project_config};
 use cljember::ns_graph::{diff_defs, parse_clojure_file};
 use cljember::planner::{PlanError, plan_reload};
@@ -710,5 +713,311 @@ fn end_to_end_live_warm_up_attach_and_direct_first_tests() {
     }
 
     let stop = run(&["repl", "stop-session", "--project-dir", pdir]);
+    assert!(stop.status.success());
+}
+
+#[test]
+fn tree_sync_recycles_only_on_structural_source_tree_switches() {
+    let files = |n: usize| (0..n).map(|i| format!("src/f{i}.clj")).collect::<Vec<_>>();
+
+    // `git commit` of already-tested edits: HEAD moves, bytes identical -> keep the warm JVM.
+    let commit = TreeSyncDiff {
+        head_changed: true,
+        ..Default::default()
+    };
+    assert_eq!(should_recycle_on_tree_change(&commit), None);
+
+    // `git restore` of one file: incremental reload.
+    let restore = TreeSyncDiff {
+        changed_files: files(1),
+        ..Default::default()
+    };
+    assert_eq!(should_recycle_on_tree_change(&restore), None);
+
+    // Normal edits of several files on the same HEAD (below the bulk threshold).
+    let edits = TreeSyncDiff {
+        changed_files: files(9),
+        ..Default::default()
+    };
+    assert_eq!(should_recycle_on_tree_change(&edits), None);
+
+    // `git checkout` removing a namespace.
+    let removed = TreeSyncDiff {
+        deleted_files: files(1),
+        head_changed: true,
+        ..Default::default()
+    };
+    assert!(should_recycle_on_tree_change(&removed).is_some());
+
+    // Bulk change (>= 10 files), even without a HEAD move (e.g. `git stash`).
+    let bulk = TreeSyncDiff {
+        changed_files: files(10),
+        ..Default::default()
+    };
+    assert!(should_recycle_on_tree_change(&bulk).is_some());
+
+    // `git checkout` modifying a defprotocol.
+    let proto = TreeSyncDiff {
+        changed_files: files(1),
+        head_changed: true,
+        protocol_or_type_changed: true,
+        ..Default::default()
+    };
+    assert!(should_recycle_on_tree_change(&proto).is_some());
+
+    // Hash diff: empty previous state means "never synced" -> no diff.
+    let curr: BTreeMap<String, String> = [
+        ("src/a.clj".to_string(), "h1".to_string()),
+        ("src/b.clj".to_string(), "h2".to_string()),
+    ]
+    .into();
+    assert_eq!(
+        diff_workspace_hashes(&BTreeMap::new(), &curr, None, Some("x")),
+        TreeSyncDiff::default()
+    );
+    let prev: BTreeMap<String, String> = [
+        ("src/a.clj".to_string(), "h0".to_string()),
+        ("src/c.clj".to_string(), "h3".to_string()),
+    ]
+    .into();
+    let d = diff_workspace_hashes(&prev, &curr, Some("x"), Some("y"));
+    assert_eq!(d.changed_files, vec!["src/a.clj", "src/b.clj"]);
+    assert_eq!(d.deleted_files, vec!["src/c.clj"]);
+    assert!(d.head_changed);
+    let same = diff_workspace_hashes(&curr, &curr, Some("x"), Some("y"));
+    assert!(same.changed_files.is_empty() && same.deleted_files.is_empty() && same.head_changed);
+    assert_eq!(should_recycle_on_tree_change(&same), None);
+}
+
+#[test]
+fn end_to_end_live_git_restore_commit_and_checkout_safety() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(bin)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "bad json ({e}) for {args:?}:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code(), j)
+    };
+    let run_changed = || {
+        run(&[
+            "test",
+            "run-changed",
+            "--project-dir",
+            pdir,
+            "--no-lint",
+            "--output",
+            "json",
+        ])
+    };
+    let eval_inc = || {
+        run(&[
+            "repl",
+            "eval-code",
+            "--project-dir",
+            pdir,
+            "--code",
+            "(require 'demo.core) (demo.core/inc-val 1)",
+            "--output",
+            "json",
+        ])
+    };
+    let pid_of = |j: &serde_json::Value| j["Session"]["Pid"].as_u64().unwrap();
+
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    let core_v1 = "(ns demo.core)\n(defn inc-val [x] (+ x 1))\n";
+    fs::write(root.join("src/demo/core.clj"), core_v1).unwrap();
+    for i in 0..9 {
+        fs::write(
+            root.join(format!("src/demo/n{i}.clj")),
+            format!("(ns demo.n{i})\n(defn v [] {i})\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("test/demo/core_test.clj"),
+        "(ns demo.core-test (:require [clojure.test :refer [deftest is]] [demo.core :as c]))\n(deftest inc-val-test (is (= 3 (c/inc-val 2))))\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q", "-b", "master"]);
+    git(root, &["config", "user.name", "test"]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "--no-verify", "-m", "init"]);
+
+    // Branch `other`: 10 modified source files, identical deps.edn.
+    git(root, &["checkout", "-q", "-b", "other"]);
+    fs::write(
+        root.join("src/demo/core.clj"),
+        "(ns demo.core)\n(defn inc-val [x] (+ x 2))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/core_test.clj"),
+        "(ns demo.core-test (:require [clojure.test :refer [deftest is]] [demo.core :as c]))\n(deftest inc-val-test (is (= 4 (c/inc-val 2))))\n",
+    )
+    .unwrap();
+    for i in 0..8 {
+        fs::write(
+            root.join(format!("src/demo/n{i}.clj")),
+            format!("(ns demo.n{i})\n(defn v [] {})\n", i + 100),
+        )
+        .unwrap();
+    }
+    git(root, &["commit", "-q", "--no-verify", "-am", "other"]);
+    git(root, &["checkout", "-q", "master"]);
+
+    // 1. Broken edit: tests fail, eval sees the edited var.
+    fs::write(
+        root.join("src/demo/core.clj"),
+        "(ns demo.core)\n(defn inc-val [x] (+ x 100))\n",
+    )
+    .unwrap();
+    let (code, j) = run_changed();
+    assert_eq!(code, Some(254), "{j}");
+    assert_eq!(j["Status"], "TEST_FAILED");
+    assert_eq!(j["Session"]["ColdStarted"], true);
+    let pid = pid_of(&j);
+    let (code, j) = eval_inc();
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Values"], serde_json::json!(["101"]));
+    assert_eq!(pid_of(&j), pid);
+
+    // 2a. `git checkout -- file` leaves a clean tree; run-changed still reloads and re-tests it.
+    git(root, &["checkout", "--", "src/demo/core.clj"]);
+    let (code, j) = run_changed();
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Status"], "OK");
+    assert_eq!(pid_of(&j), pid);
+    assert_eq!(j["ChangedFiles"], serde_json::json!(["src/demo/core.clj"]));
+    assert_eq!(j["TotalPass"], 1);
+    let (_, j) = eval_inc();
+    assert_eq!(j["Values"], serde_json::json!(["2"]), "{j}");
+
+    // 2b. Edit again, observe it in eval, restore, and eval immediately: no stale var.
+    fs::write(
+        root.join("src/demo/core.clj"),
+        "(ns demo.core)\n(defn inc-val [x] (+ x 100))\n",
+    )
+    .unwrap();
+    let (_, j) = eval_inc();
+    assert_eq!(j["Values"], serde_json::json!(["101"]), "{j}");
+    git(root, &["checkout", "--", "src/demo/core.clj"]);
+    let (code, j) = eval_inc();
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Values"], serde_json::json!(["2"]), "{j}");
+    assert_eq!(pid_of(&j), pid);
+    assert_eq!(j["Session"]["ColdStarted"], false);
+    let (code, j) = run_changed();
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Status"], "OK");
+    assert_eq!(pid_of(&j), pid);
+
+    // 3. Passing edit, tested, then committed: same JVM, no reload needed.
+    fs::write(
+        root.join("src/demo/core.clj"),
+        "(ns demo.core)\n;; helper comment\n(defn inc-val [x] (+ x 1))\n(defn helper [] :ok)\n",
+    )
+    .unwrap();
+    let (code, j) = run_changed();
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(pid_of(&j), pid);
+    git(root, &["commit", "-q", "--no-verify", "-am", "update"]);
+    let (code, j) = eval_inc();
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Values"], serde_json::json!(["2"]));
+    assert_eq!(pid_of(&j), pid);
+    assert_eq!(j["Session"]["ColdStarted"], false);
+    assert_eq!(j["ReloadedNamespaces"], serde_json::json!([]));
+    assert_eq!(j["Warnings"], serde_json::json!([]));
+    let (code, j) = run_changed();
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(pid_of(&j), pid);
+    assert_eq!(j["Session"]["ColdStarted"], false);
+    assert_eq!(j["ChangedFiles"], serde_json::json!([]));
+
+    // 4. Branch switch touching 10 source files: the managed JVM is recycled.
+    git(root, &["checkout", "-q", "other"]);
+    let (code, j) = eval_inc();
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Values"], serde_json::json!(["3"]));
+    assert_eq!(j["Session"]["ColdStarted"], true);
+    let new_pid = pid_of(&j);
+    assert_ne!(new_pid, pid);
+    assert!(
+        j["Warnings"][0].as_str().unwrap().contains("Auto-recycled"),
+        "{j}"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while is_pid_alive(pid as u32) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        !is_pid_alive(pid as u32),
+        "old JVM {pid} still alive after recycle"
+    );
+    let (_, j) = run(&[
+        "repl",
+        "eval-code",
+        "--project-dir",
+        pdir,
+        "--code",
+        "(require 'demo.n0) (demo.n0/v)",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(j["Values"], serde_json::json!(["100"]), "{j}");
+    assert_eq!(pid_of(&j), new_pid);
+    let (code, j) = run(&[
+        "test",
+        "run-namespaces",
+        "--project-dir",
+        pdir,
+        "--namespaces",
+        "demo.core-test",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Status"], "OK");
+    assert_eq!(pid_of(&j), new_pid);
+    let (code, j) = run_changed();
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Status"], "OK");
+    assert_eq!(pid_of(&j), new_pid);
+    assert_eq!(j["Session"]["ColdStarted"], false);
+
+    let stop = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args(["repl", "stop-session", "--project-dir", pdir])
+        .output()
+        .unwrap();
     assert!(stop.status.success());
 }

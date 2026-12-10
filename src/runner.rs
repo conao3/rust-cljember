@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -7,10 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::bencode::NreplClient;
 use crate::daemon::{
-    ManagedSessionState, SessionSummary, StoredDef, ensure_session, save_state, touch_activity,
+    ManagedSessionState, SessionSummary, StoredDef, TreeSyncDiff, compute_workspace_file_hashes,
+    current_git_head, diff_workspace_hashes, ensure_session, save_state,
+    should_recycle_on_tree_change, touch_activity,
 };
-use crate::deps_edn::resolve_project_config;
-use crate::ns_graph::{DefInfo, ProjectNsGraph, diff_defs, scan_project_graph};
+use crate::deps_edn::{ProjectConfig, resolve_project_config};
+use crate::ns_graph::{AstDiff, DefInfo, ProjectNsGraph, diff_defs, scan_project_graph};
 use crate::planner::{PlanError, plan_reload};
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +85,9 @@ pub struct EvalReport {
     pub stderr: String,
     pub exception: Option<String>,
     pub truncated: bool,
+    /// Namespaces reloaded before evaluation because their files changed since the last sync.
+    pub reloaded_namespaces: Vec<String>,
+    pub warnings: Vec<String>,
     pub elapsed_ms: u64,
 }
 
@@ -297,15 +302,50 @@ pub fn run_clj_kondo(project_dir: &Path, files: &[String]) -> Option<LintResult>
 pub fn execute_eval(opts: &EvalOptions) -> Result<EvalReport, String> {
     let t0 = Instant::now();
     let cfg = resolve_project_config(&opts.project_dir, &opts.explicit_aliases, &[])?;
-    let (session, state_opt, _) = ensure_session(
+    let graph = scan_project_graph(&opts.project_dir, &cfg.active_paths, &cfg.exclude_test_ns).ok();
+    let mut warnings = Vec::new();
+    let (session, mut state_opt, state_path, sync) = ensure_synced_session(
         &opts.project_dir,
         &cfg,
+        graph.as_ref(),
         opts.port_override,
         opts.fresh_session,
         opts.idle_ttl_sec,
-        Duration::from_secs(90),
+        &mut warnings,
     )?;
     let mut client = NreplClient::connect(session.port, Duration::from_millis(opts.timeout_ms))?;
+    let (reloaded, sync_err) = match (&sync, &graph) {
+        (Some(sync), Some(graph)) => reload_stale_tree(
+            &mut client,
+            state_opt.as_ref(),
+            graph,
+            &sync.diff,
+            opts.max_bytes,
+        )?,
+        _ => (Vec::new(), None),
+    };
+    if let Some(err) = sync_err {
+        if let Some(st) = &state_opt {
+            touch_activity(&st.touch_path);
+        }
+        return Ok(EvalReport {
+            status: "COMPILE_ERROR".to_string(),
+            session,
+            ns: opts.ns.clone(),
+            values: Vec::new(),
+            stdout: String::new(),
+            stderr: String::new(),
+            exception: Some(err),
+            truncated: false,
+            reloaded_namespaces: reloaded,
+            warnings,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        });
+    }
+    if let (Some(sync), Some(graph), Some(st)) = (sync, &graph, state_opt.as_mut()) {
+        record_sync(st, graph, sync.curr_hashes, sync.curr_head);
+        let _ = save_state(&state_path, st);
+    }
     let code_lit = serde_json::to_string(&opts.code)
         .map_err(|e| format!("failed to encode Clojure code string: {e}"))?;
     let wrapped = format!(
@@ -341,6 +381,8 @@ pub fn execute_eval(opts: &EvalOptions) -> Result<EvalReport, String> {
         stderr: resp.stderr,
         exception: resp.ex.or(resp.root_ex),
         truncated: resp.truncated,
+        reloaded_namespaces: reloaded,
+        warnings,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })
 }
@@ -354,52 +396,48 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
     )?;
     let graph = scan_project_graph(&opts.project_dir, &cfg.active_paths, &cfg.exclude_test_ns)?;
 
-    let (changed_files, deleted_files) = if !opts.explicit_paths.is_empty() {
+    let (mut changed_files, mut deleted_files) = if !opts.explicit_paths.is_empty() {
         (opts.explicit_paths.clone(), Vec::new())
     } else {
         detect_git_changed_files(&opts.project_dir)?
     };
 
-    let mut changed_ns = BTreeSet::new();
-    for rel in &changed_files {
-        let norm = rel.trim_start_matches("./").replace('\\', "/");
-        if let Some(ns) = graph.ns_by_rel_path.get(&norm) {
-            changed_ns.insert(ns.clone());
-        }
-    }
-
-    let (session, mut state_opt, state_path) = ensure_session(
+    let mut warnings = Vec::new();
+    let (session, mut state_opt, state_path, sync) = ensure_synced_session(
         &opts.project_dir,
         &cfg,
+        Some(&graph),
         opts.port_override,
         opts.fresh_session,
         opts.idle_ttl_sec,
-        Duration::from_secs(90),
+        &mut warnings,
     )?;
 
-    let mut warnings = Vec::new();
+    // Files whose bytes differ from what the warm JVM last loaded (e.g. `git restore`) are
+    // stale even when `git status` reports a clean tree.
+    if let Some(sync) = &sync {
+        if opts.explicit_paths.is_empty() {
+            changed_files.extend(sync.diff.changed_files.iter().cloned());
+            changed_files.sort();
+            changed_files.dedup();
+        }
+        deleted_files.extend(sync.diff.deleted_files.iter().cloned());
+        deleted_files.sort();
+        deleted_files.dedup();
+    }
+
+    let changed_ns = namespaces_for_files(&graph, &changed_files);
     let mut unmap_pairs: Vec<(String, String)> = Vec::new();
     let mut removed_ns: Vec<String> = Vec::new();
 
     if let Some(st) = &state_opt {
         // Detect deleted namespaces from previous snapshots
         if !deleted_files.is_empty() {
-            for prev_ns in st.ast_snapshots.keys() {
-                if !graph.all_namespaces.contains(prev_ns) {
-                    removed_ns.push(prev_ns.clone());
-                }
-            }
+            removed_ns = removed_namespaces(st, &graph);
         }
         // AST-diff changed namespaces for deleted def* / modified defmulti / modified defprotocol
         for ns in &changed_ns {
-            if let (Some(prev_stored), Some(curr_info)) =
-                (st.ast_snapshots.get(ns), graph.files_by_ns.get(ns))
-            {
-                let prev_defs: BTreeMap<String, DefInfo> = prev_stored
-                    .iter()
-                    .map(|(k, v)| (k.clone(), DefInfo::from(v)))
-                    .collect();
-                let diff = diff_defs(&prev_defs, &curr_info.defs);
+            if let Some(diff) = ns_ast_diff(st, &graph, ns) {
                 for sym in diff.unmap_syms {
                     unmap_pairs.push((ns.clone(), sym));
                 }
@@ -522,10 +560,28 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
     }
     let test_ms = t_test.elapsed().as_millis() as u64;
 
-    // Update AST snapshots in managed session state only when reload succeeded
+    // Update AST snapshots (and, for managed sessions, the synced file hashes) only when the
+    // reload succeeded.
     if let Some(st) = state_opt.as_mut() {
         if reload_err.is_none() {
-            update_snapshots(st, &graph);
+            match sync {
+                Some(sync) => {
+                    let hashes = if opts.explicit_paths.is_empty() || st.file_hashes.is_empty() {
+                        sync.curr_hashes
+                    } else {
+                        // Only the explicit paths (and deletions) were reloaded; keep the old
+                        // hashes for the rest so their pending changes are still detected.
+                        merge_synced_hashes(
+                            &st.file_hashes,
+                            &sync.curr_hashes,
+                            &changed_files,
+                            &deleted_files,
+                        )
+                    };
+                    record_sync(st, &graph, hashes, sync.curr_head);
+                }
+                None => update_snapshots(st, &graph),
+            }
         }
         touch_activity(&st.touch_path);
         let _ = save_state(&state_path, st);
@@ -577,31 +633,63 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
 pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedReport, String> {
     let t0 = Instant::now();
     let cfg = resolve_project_config(&opts.project_dir, &opts.explicit_aliases, &[])?;
-    let (session, state_opt, _) = ensure_session(
+    let graph = scan_project_graph(&opts.project_dir, &cfg.active_paths, &cfg.exclude_test_ns).ok();
+    let mut warnings = Vec::new();
+    let (session, mut state_opt, state_path, sync) = ensure_synced_session(
         &opts.project_dir,
         &cfg,
+        graph.as_ref(),
         opts.port_override,
         opts.fresh_session,
         opts.idle_ttl_sec,
-        Duration::from_secs(90),
+        &mut warnings,
     )?;
-    let reload_list = if opts.reload {
-        opts.namespaces.clone()
-    } else {
-        Vec::new()
-    };
     let explicit_set: BTreeSet<String> = opts.namespaces.iter().cloned().collect();
     let _ = (opts.max_length, opts.max_depth);
     let mut client = NreplClient::connect(session.port, Duration::from_millis(opts.timeout_ms))?;
-    let (reload_ms, reload_err) = reload_via_nrepl(
-        &mut client,
-        &[],
-        &[],
-        &explicit_set,
-        &reload_list,
-        &opts.namespaces,
-        opts.max_bytes,
-    )?;
+    let t_sync = Instant::now();
+    let (mut reload_list, sync_err) = match (&sync, &graph) {
+        (Some(sync), Some(graph)) => reload_stale_tree(
+            &mut client,
+            state_opt.as_ref(),
+            graph,
+            &sync.diff,
+            opts.max_bytes,
+        )?,
+        _ => (Vec::new(), None),
+    };
+    let sync_ms = t_sync.elapsed().as_millis() as u64;
+    let (reload_ms, reload_err) = if sync_err.is_some() {
+        (0, sync_err)
+    } else {
+        let explicit_reload = if opts.reload {
+            opts.namespaces.clone()
+        } else {
+            Vec::new()
+        };
+        let res = reload_via_nrepl(
+            &mut client,
+            &[],
+            &[],
+            &explicit_set,
+            &explicit_reload,
+            &opts.namespaces,
+            opts.max_bytes,
+        )?;
+        for ns in explicit_reload {
+            if !reload_list.contains(&ns) {
+                reload_list.push(ns);
+            }
+        }
+        res
+    };
+    let reload_ms = reload_ms + sync_ms;
+    if reload_err.is_none()
+        && let (Some(sync), Some(graph), Some(st)) = (sync, &graph, state_opt.as_mut())
+    {
+        record_sync(st, graph, sync.curr_hashes, sync.curr_head);
+        let _ = save_state(&state_path, st);
+    }
     let t_test = Instant::now();
     let test_results = if reload_err.is_none() {
         run_tests_serial(&mut client, &opts.namespaces, opts.max_bytes)?
@@ -643,10 +731,222 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
         total_error,
         test_results,
         lint: None,
-        warnings: Vec::new(),
+        warnings,
         error_message: reload_err,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })
+}
+
+/// Source-tree view captured when a managed session is attached.
+struct WorkspaceSync {
+    curr_hashes: BTreeMap<String, String>,
+    curr_head: Option<String>,
+    /// Changes since the last sync still to be applied to the warm JVM (empty after a recycle).
+    diff: TreeSyncDiff,
+}
+
+type SyncedSession = (
+    SessionSummary,
+    Option<ManagedSessionState>,
+    PathBuf,
+    Option<WorkspaceSync>,
+);
+
+/// Attach to (or start) the session and compare the managed JVM's last-synced source tree with
+/// the disk. Bulk or structural tree switches recycle the managed JVM; external and discovered
+/// sessions are never tracked or recycled (`None` sync).
+fn ensure_synced_session(
+    project_dir: &Path,
+    cfg: &ProjectConfig,
+    graph: Option<&ProjectNsGraph>,
+    port_override: Option<u16>,
+    fresh_session: bool,
+    idle_ttl_sec: u64,
+    warnings: &mut Vec<String>,
+) -> Result<SyncedSession, String> {
+    let (session, state_opt, state_path) = ensure_session(
+        project_dir,
+        cfg,
+        port_override,
+        fresh_session,
+        idle_ttl_sec,
+        Duration::from_secs(90),
+    )?;
+    let Some(graph) = graph else {
+        return Ok((session, state_opt, state_path, None));
+    };
+    if session.kind != "managed" || state_opt.is_none() {
+        return Ok((session, state_opt, state_path, None));
+    }
+    let curr_hashes = compute_workspace_file_hashes(project_dir, graph);
+    let curr_head = current_git_head(project_dir);
+    let mut diff = TreeSyncDiff::default();
+    if let Some(st) = &state_opt
+        && !st.file_hashes.is_empty()
+    {
+        diff = diff_workspace_hashes(
+            &st.file_hashes,
+            &curr_hashes,
+            st.git_head.as_deref(),
+            curr_head.as_deref(),
+        );
+        diff.protocol_or_type_changed = namespaces_for_files(graph, &diff.changed_files)
+            .iter()
+            .any(|ns| ns_ast_diff(st, graph, ns).is_some_and(|d| d.protocol_or_type_changed));
+    }
+    if let Some(reason) = should_recycle_on_tree_change(&diff) {
+        warnings.push(format!(
+            "Auto-recycled the warm JVM: {reason}. Namespaces, protocols, and vars from the previous source tree were discarded."
+        ));
+        let (session, state_opt, state_path) = ensure_session(
+            project_dir,
+            cfg,
+            None,
+            true,
+            idle_ttl_sec,
+            Duration::from_secs(90),
+        )?;
+        return Ok((
+            session,
+            state_opt,
+            state_path,
+            Some(WorkspaceSync {
+                curr_hashes,
+                curr_head,
+                diff: TreeSyncDiff::default(),
+            }),
+        ));
+    }
+    Ok((
+        session,
+        state_opt,
+        state_path,
+        Some(WorkspaceSync {
+            curr_hashes,
+            curr_head,
+            diff,
+        }),
+    ))
+}
+
+fn namespaces_for_files(graph: &ProjectNsGraph, files: &[String]) -> BTreeSet<String> {
+    files
+        .iter()
+        .filter_map(|rel| {
+            let norm = rel.trim_start_matches("./").replace('\\', "/");
+            graph.ns_by_rel_path.get(&norm).cloned()
+        })
+        .collect()
+}
+
+/// Namespaces recorded in the last snapshot that no longer exist in the project.
+fn removed_namespaces(st: &ManagedSessionState, graph: &ProjectNsGraph) -> Vec<String> {
+    st.ast_snapshots
+        .keys()
+        .filter(|ns| !graph.all_namespaces.contains(*ns))
+        .cloned()
+        .collect()
+}
+
+/// AST diff of `ns` between the last snapshot and the current source, if both exist.
+fn ns_ast_diff(st: &ManagedSessionState, graph: &ProjectNsGraph, ns: &str) -> Option<AstDiff> {
+    let prev_stored = st.ast_snapshots.get(ns)?;
+    let curr_info = graph.files_by_ns.get(ns)?;
+    let prev_defs: BTreeMap<String, DefInfo> = prev_stored
+        .iter()
+        .map(|(k, v)| (k.clone(), DefInfo::from(v)))
+        .collect();
+    Some(diff_defs(&prev_defs, &curr_info.defs))
+}
+
+/// Bring the warm JVM in line with files changed since the last sync: drop deleted namespaces
+/// and vars, then reload the reverse closure of the stale namespaces that are already loaded.
+/// Returns the reload order and `Some(error)` on a compile/load error or dependency cycle.
+fn reload_stale_tree(
+    client: &mut NreplClient,
+    st: Option<&ManagedSessionState>,
+    graph: &ProjectNsGraph,
+    diff: &TreeSyncDiff,
+    max_bytes: usize,
+) -> Result<(Vec<String>, Option<String>), String> {
+    if diff.changed_files.is_empty() && diff.deleted_files.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let stale_ns = namespaces_for_files(graph, &diff.changed_files);
+    let mut removed_ns = Vec::new();
+    let mut unmap_pairs = Vec::new();
+    if let Some(st) = st {
+        if !diff.deleted_files.is_empty() {
+            removed_ns = removed_namespaces(st, graph);
+        }
+        for ns in &stale_ns {
+            if let Some(d) = ns_ast_diff(st, graph, ns) {
+                unmap_pairs.extend(d.unmap_syms.into_iter().map(|sym| (ns.clone(), sym)));
+            }
+        }
+    }
+    let plan = match plan_reload(
+        &graph.all_namespaces,
+        &graph.deps,
+        &graph.test_namespaces,
+        &stale_ns,
+    ) {
+        Ok(p) => p,
+        Err(PlanError::CycleDetected { namespaces }) => {
+            return Ok((
+                Vec::new(),
+                Some(format!(
+                    "Namespace dependency cycle detected among: {}",
+                    namespaces.join(", ")
+                )),
+            ));
+        }
+    };
+    // Empty `changed_ns` / test sets: every reload is guarded by `find-ns`, so namespaces the
+    // JVM never loaded stay unloaded.
+    let (_, err) = reload_via_nrepl(
+        client,
+        &removed_ns,
+        &unmap_pairs,
+        &BTreeSet::new(),
+        &plan.reload_order,
+        &[],
+        max_bytes,
+    )?;
+    Ok((plan.reload_order, err))
+}
+
+/// Last-synced hashes advanced only for the files that were actually reloaded or deleted.
+fn merge_synced_hashes(
+    prev: &BTreeMap<String, String>,
+    curr: &BTreeMap<String, String>,
+    reloaded_files: &[String],
+    deleted_files: &[String],
+) -> BTreeMap<String, String> {
+    let mut out = prev.clone();
+    for rel in reloaded_files {
+        let norm = rel.trim_start_matches("./").replace('\\', "/");
+        match curr.get(&norm) {
+            Some(h) => out.insert(norm, h.clone()),
+            None => out.remove(&norm),
+        };
+    }
+    for rel in deleted_files {
+        out.remove(rel);
+    }
+    out
+}
+
+/// Record that the warm JVM now matches the given source tree.
+fn record_sync(
+    st: &mut ManagedSessionState,
+    graph: &ProjectNsGraph,
+    hashes: BTreeMap<String, String>,
+    head: Option<String>,
+) {
+    st.file_hashes = hashes;
+    st.git_head = head;
+    update_snapshots(st, graph);
 }
 
 fn update_snapshots(state: &mut ManagedSessionState, graph: &ProjectNsGraph) {

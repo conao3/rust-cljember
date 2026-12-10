@@ -37,7 +37,7 @@ Run one zero-config command from any Clojure `deps.edn` repository:
 cljember test run-changed --output table
 ```
 
-`cljember` attaches to an existing `.nrepl-port` or automatically starts a managed background nREPL (injecting `nrepl/nrepl` via a trailing `-Sdeps` alias override so project `:main-opts` aliases never hijack startup), reloads changed namespaces and their reverse dependents in verified topological order, runs affected `deftest`s in the warm JVM, and reports bounded `clj-kondo` and test diagnostics with zero MCP schema tokens.
+`cljember` attaches to an existing `.nrepl-port` or automatically starts a managed background nREPL (injecting `nrepl/nrepl` via a trailing `-Sdeps` alias override so project `:main-opts` aliases never hijack startup), tracks content hashes across `.clj`/`.cljc` files so `git restore` reloads stale namespaces, `git commit` keeps the warm JVM alive, and bulk `git checkout` switches auto-recycle cleanly, reloads changed namespaces and their reverse dependents in verified topological order, runs affected `deftest`s in the warm JVM, and reports bounded `clj-kondo` and test diagnostics with zero MCP schema tokens.
 
 ## Before / After
 

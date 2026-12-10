@@ -675,6 +675,9 @@ fn print_eval(report: &EvalReport, output: OutputFormat) {
             if report.truncated {
                 println!("[output truncated]");
             }
+            for w in &report.warnings {
+                println!("WARNING: {w}");
+            }
         }
     }
 }
