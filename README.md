@@ -85,15 +85,15 @@ On 4 harder multi-iteration tasks (`malli-validate`, `malli-transform-infer`, `h
 | `bare` (`focused`) | 12/12 (100%) | 87.1 | 83.6 | 16.7 | 66.9 | 7.4 | 32 / 32 | $3.349 |
 | `clojure-mcp` | 12/12 (100%) | 97.9 | 99.0 | 14.9 | 84.0 | 12.4 | 15 / 27 | $3.535 |
 | `clojure-mcp-light` | 12/12 (100%) | 89.5 | 85.8 | 23.7 | 62.1 | 8.0 | 28 / 31 | $3.121 |
-| **`cljember` (v0.4.0)** | **12/12 (100%)** | **67.9** | **65.6** | **8.6** | **57.0** | **7.1** | **0 / 12** | **$3.067** |
+| **`cljember`** | **12/12 (100%)** | **67.9** | **65.6** | **8.6** | **57.0** | **7.1** | **0 / 12** | **$3.067** |
 | *Theoretical lower bound (0 s exec, ~139 tok/s)* | *—* | *—* | *~57.0* | *0.0* | *~57.0* | *—* | *—* | *—* |
 
 - **-21.6% mean wall time per trial** (`65.6 s` vs `83.6 s` `bare`, **-33.7%** vs `clojure-mcp` `99.0 s`), **-48.4% mean execution time** (`8.6 s` vs `16.7 s`; `malli-validate` drops from `18.7 s` to **`0.9 s`/trial** = **-95.4% / 21.6× faster execution**), **-14.8% mean LLM time** (`57.0 s` vs `66.9 s`), **0 foreground cold JVMs** (`0` vs `32`), and **wins all 4/4 hard tasks** on both median and mean wall time (`malli-validate`: **1.68×**, `malli-transform-infer`: **1.20×**, `honeysql-618`: **1.20×**, `edamame-151`: **1.18×**).
-- **Explicit per-trial lower bound (`~57.0 s`/trial at 0 s execution)**: Across all 12 trials, Sonnet decodes at a constant **131–147 output tokens/s** (`~7,932` output tokens/trial ÷ `57.0 s` = `139.2 tok/s`), fixing an irreducible **~57.0 s/trial LLM generation floor** (`87%` of total wall time; `98%` on `malli-validate`). Measured against the reducible gap above this floor (`83.6 s - 57.0 s = 26.6 s`/trial), `cljember v0.4.0` eliminates **67.7% of all theoretically reducible time** (`26.6 s` -> `8.6 s`/trial). (In the v0.3.0 run without `--scope affected` overrides, `cljember` recorded `63.1 s` median / `66.6 s` mean / `$2.774` cost; see [`bench/RESULTS.md`](bench/RESULTS.md).)
+- **Explicit per-trial lower bound (`~57.0 s`/trial at 0 s execution)**: Across all 12 trials, Sonnet decodes at **131–147 output tokens/s** (`~7,932` output tokens/trial ÷ `57.0 s` = `139.2 tok/s`), fixing an irreducible **~57.0 s/trial LLM generation floor** (`87%` of total wall time; `98%` on `malli-validate`). Measured against the reducible gap above this floor (`83.6 s - 57.0 s = 26.6 s`/trial), `cljember` eliminates **67.7% of all theoretically reducible time** (`26.6 s` -> `8.6 s`/trial).
 
-On a **4-turn human-review iterative session** (`iter-malli-validate`, `k = 3` sessions × 4 consecutive requirement revisions via `claude -p --resume`, `bare` with `--focus` vs `cljember` v0.4.0):
+On a **4-turn human-review iterative session** (`iter-malli-validate`, `k = 3` sessions × 4 consecutive requirement revisions via `claude -p --resume`, `bare` with `--focus` vs `cljember`):
 
-| Phase (per session mean, `k = 3`) | `bare` (`focused`) | `cljember` v0.4.0 | Exec Speedup / Delta |
+| Phase (per session mean, `k = 3`) | `bare` (`focused`) | `cljember` | Exec Speedup / Delta |
 |---|---:|---:|---|
 | Turn 1: Initial implementation | 58.7 s (exec 13.3 s) | **45.7 s (exec 1.1 s)** | **12.1× faster exec** |
 | Turn 2: Review #1 (return ergonomics & defaults) | 31.9 s (exec 8.7 s) | **22.1 s (exec 0.5 s)** | **17.4× faster exec / 1.44× wall** |
@@ -103,14 +103,12 @@ On a **4-turn human-review iterative session** (`iter-malli-validate`, `k = 3` s
 
 On **3 deep multi-file compiler/linter stress tests** (`babashka/sci` 43 ns, `clj-kondo` 92 ns; 2–6 edited files each, `k = 3`, **18 trials**, `--timeout 480`, `--prompt-hint focused` on both arms):
 
-| Task | `bare` (`focused`) Med / Mean | `cljember` v0.4.0 Med / Mean | Delta (Wall / LLM / FG JVMs) |
+| Task | `bare` (`focused`) Med / Mean | `cljember` Med / Mean | Delta (Wall / LLM / FG JVMs) |
 |---|---:|---:|---|
-| `sci-1146` (`babashka/sci`, 5 files) | 184.8 s / 281.9 s (1 TO) | **125.1 s / 150.9 s (0 TO)** | **-32.3% med / -46.5% mean**, **-23.7% tools**, 19 -> 4 JVMs |
-| `kondo-3080` (`clj-kondo`, 92 ns) | 182.1 s / 187.2 s (0 TO) | **133.2 s / 130.1 s (0 TO)** | **-26.9% med / -30.5% mean**, **-73.2% exec**, 12 -> **0** JVMs |
-| `kondo-3070` (`clj-kondo`, 6 files) | 480.0 s / 461.7 s (2 TO) | 480.0 s / 474.3 s (2 TO) | Focused test **3–11× faster** (`0.8–3.9 s`), 50 -> **3** JVMs* |
-| **All 3 Deep Tasks (9 trials / arm)** | **236.1 s / 310.3 s** (3 TO) | **138.2 s / 251.8 s** (2 TO) | **-41.5% med (1.71×)**, **-27.5% LLM time**, **81 -> 7** fg JVMs |
-
-*\*On `kondo-3070`, `v0.4.0` exposed an empty-output error-display bug during 112-ns `--scope affected` runs (`720 tests, 0 fail, 1 error` hid the failing namespace name); see [`bench/RESULTS.md`](bench/RESULTS.md#6-experiment-d-deep-multi-file-compiler--linter-stress-tests-deep3-k3-18-uncontended-trials).*
+| `sci-1146` (`babashka/sci`, 5 files) | 184.8 s / 281.9 s (1 TO) | **165.0 s / 158.1 s (0 TO)** | **-43.9% mean (1.78×)**, **0 TO**, 19 -> **5** JVMs |
+| `kondo-3080` (`clj-kondo`, 92 ns) | 182.1 s / 187.2 s (0 TO) | **125.5 s / 123.7 s (0 TO)** | **-31.1% med / -33.9% mean (1.51×)**, **-76.5% exec**, 12 -> **1** JVM |
+| `kondo-3070` (`clj-kondo`, 6 files) | 480.0 s / 461.7 s (2 TO) | **370.2 s / 367.8 s (0 TO)** | **-22.9% med / -20.3% mean**, **-13.4% tools**, 50 -> **0** JVMs, **-14.2% cost** |
+| **All 3 Deep Tasks (9 trials / arm)** | **236.1 s / 310.3 s** (3 TO) | **165.0 s / 216.5 s** (**0 TO**) | **-30.2% mean (1.43×)**, **-27.0% LLM**, **81 -> 6** fg JVMs, **-7.5% cost** |
 
 ## Name
 
