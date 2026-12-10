@@ -3495,3 +3495,73 @@ fn end_to_end_live_repl_trace_records_calls_args_returns_and_exceptions() {
     );
     assert!(t.contains("Result: 9\n"), "{t}");
 }
+
+#[test]
+fn runtime_dir_rejects_foreign_or_world_writable_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    struct RestoreEnvAndCleanup {
+        prev_xdg: Option<std::ffi::OsString>,
+        fallback_base: PathBuf,
+    }
+    impl Drop for RestoreEnvAndCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.fallback_base);
+            let _ = fs::remove_file(&self.fallback_base);
+            match &self.prev_xdg {
+                Some(v) => unsafe { std::env::set_var("XDG_RUNTIME_DIR", v) },
+                None => unsafe { std::env::remove_var("XDG_RUNTIME_DIR") },
+            }
+        }
+    }
+
+    let uid = unsafe { libc::getuid() };
+    let fallback_base = PathBuf::from(format!("/tmp/cljember-runtime-{uid}"));
+    let _cleanup = RestoreEnvAndCleanup {
+        prev_xdg: std::env::var_os("XDG_RUNTIME_DIR"),
+        fallback_base: fallback_base.clone(),
+    };
+    unsafe { std::env::remove_var("XDG_RUNTIME_DIR") };
+
+    // Pre-create fallback dir with world-writable permissions (0777).
+    let _ = fs::remove_dir_all(&fallback_base);
+    let _ = fs::remove_file(&fallback_base);
+    let fallback_sub = fallback_base.join("cljember");
+    fs::create_dir_all(&fallback_sub).unwrap();
+    fs::set_permissions(&fallback_base, fs::Permissions::from_mode(0o777)).unwrap();
+    fs::set_permissions(&fallback_sub, fs::Permissions::from_mode(0o777)).unwrap();
+
+    let res = cljember::daemon::runtime_dir();
+    assert!(
+        res.is_err(),
+        "runtime_dir() must reject world-writable fallback dir, got: {res:?}"
+    );
+
+    // Pre-create fallback base as a symlink to a tempdir: must also be rejected.
+    fs::remove_dir_all(&fallback_base).unwrap();
+    let target = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(target.path(), &fallback_base).unwrap();
+    let sym_res = cljember::daemon::runtime_dir();
+    assert!(
+        sym_res.is_err(),
+        "runtime_dir() must reject symlink fallback dir, got: {sym_res:?}"
+    );
+
+    // Fresh fallback creation must succeed with mode 0700 on both dirs.
+    fs::remove_file(&fallback_base).unwrap();
+    let ok_dir = cljember::daemon::runtime_dir().expect("fresh fallback runtime_dir should work");
+    assert_eq!(ok_dir, fallback_sub);
+    let base_mode = fs::symlink_metadata(&fallback_base)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    let sub_mode = fs::symlink_metadata(&fallback_sub)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(base_mode, 0o700, "fallback base should be 0700");
+    assert_eq!(sub_mode, 0o700, "fallback sub dir should be 0700");
+}
