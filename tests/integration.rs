@@ -2849,3 +2849,87 @@ fn git_changed_files_in_subdirectory_project_map_to_namespaces() {
         Some("a.ü.x")
     );
 }
+
+#[test]
+fn kill_decision_ignores_reused_pid() {
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    fs::write(root.join("deps.edn"), r#"{:paths ["src"]}"#).unwrap();
+    let runtime = TempDir::new().unwrap();
+    let rdir = runtime.path().join("cljember");
+    fs::create_dir_all(&rdir).unwrap();
+
+    let (canon, hash) = cljember::daemon::project_hash(root).unwrap();
+    let state_path = rdir.join(format!("{hash}.json"));
+
+    let sleeper = Command::new("sleep").arg("60").spawn().unwrap();
+    struct KillChild(std::process::Child);
+    impl Drop for KillChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut guard = KillChild(sleeper);
+    let pid = guard.0.id();
+
+    let fake_state = serde_json::json!({
+        "project_dir": canon.to_string_lossy(),
+        "pid": pid,
+        "pid_start_time": "0-mismatch",
+        "port": 1,
+        "aliases": [],
+        "manifest_hash": "deadbeef",
+        "started_at_ms": 1,
+        "last_used_ms": 1,
+        "idle_ttl_sec": 60,
+        "log_path": rdir.join(format!("{hash}.log")).to_string_lossy(),
+        "touch_path": rdir.join(format!("{hash}.touch")).to_string_lossy(),
+    });
+    let fake_json = serde_json::to_string_pretty(&fake_state).unwrap();
+    fs::write(&state_path, &fake_json).unwrap();
+
+    // 1. stop-session must ignore the reused PID and remove the stale state file.
+    let out = Command::new(bin)
+        .args(["repl", "stop-session", "--output", "json"])
+        .arg("--project-dir")
+        .arg(root)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stop-session failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        j["Stopped"], false,
+        "should not report stopping a reused PID: {j}"
+    );
+    assert!(
+        guard.0.try_wait().unwrap().is_none(),
+        "unrelated process with reused PID must remain alive after stop-session"
+    );
+    assert!(!state_path.exists(), "stale state file should be removed");
+
+    // 2. ensure_session / classify_managed must also ignore the reused PID (even with --fresh-session).
+    fs::write(&state_path, &fake_json).unwrap();
+    let _ = Command::new(bin)
+        .args(["repl", "eval-code", "--code", "1", "--fresh-session"])
+        .arg("--project-dir")
+        .arg(root)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        guard.0.try_wait().unwrap().is_none(),
+        "unrelated process with reused PID must remain alive after ensure_session"
+    );
+    assert!(
+        !state_path.exists(),
+        "stale state file should be removed by classify_managed"
+    );
+}
