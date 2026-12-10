@@ -96,15 +96,15 @@ To eliminate any full-suite strawman and test genuine multi-turn iteration (`4�
 
 ### 4.1 Aggregate Comparison (12 Trials per Arm, Fair Focused Baseline)
 
-| Arm | Resolved | Med Wall (s) | IQR (s) | Sum Wall (s) | Sum Exec (s) | Sum LLM (s) | Turns | Out Tokens | FG / Total JVMs | Paren Err | Total Cost ($) |
+| Arm | Resolved | Med Wall (s) | Mean Wall (s) | Mean Exec (s) | Mean LLM (s) | Sum Wall (12t, s) | Mean Turns | Mean Out Tok | FG / Total JVMs | Paren Err | 12-Trial Cost ($) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `bare` (`focused`) | 12/12 (100%) | 87.1 | 22.6 | 1,003.5 | 200.5 | 803.0 | 89 | 111,575 | 32 / 32 | 4 | $3.349 |
-| `clojure-mcp` | 12/12 (100%) | 97.9 | 36.9 | 1,187.4 | 179.3 | 1,008.1 | 149 | 116,671 | 15 / 27 | 9 | $3.535 |
-| `clojure-mcp-light` | 12/12 (100%) | 89.5 | 39.3 | 1,029.8 | 284.4 | 745.4 | 96 | 104,988 | 28 / 31 | 7 | $3.121 |
-| **`cljember` (v0.4.0)** | **12/12 (100%)** | **67.9** | **30.8** | **787.2** | **103.4** | **683.8** | **85** | **95,185** | **0 / 12** | **5** | **$3.067** |
-| *Theoretical LLM lower bound (0 s exec, ~139 tok/s)* | *—* | *~57* | *—* | *~684* | *0.0* | *~684* | *—* | *~95k* | *—* | *—* | *—* |
+| `bare` (`focused`) | 12/12 (100%) | 87.1 | 83.6 | 16.7 | 66.9 | 1,003.5 | 7.4 | 9,298 | 32 / 32 | 4 | $3.349 |
+| `clojure-mcp` | 12/12 (100%) | 97.9 | 99.0 | 14.9 | 84.0 | 1,187.4 | 12.4 | 9,723 | 15 / 27 | 9 | $3.535 |
+| `clojure-mcp-light` | 12/12 (100%) | 89.5 | 85.8 | 23.7 | 62.1 | 1,029.8 | 8.0 | 8,749 | 28 / 31 | 7 | $3.121 |
+| **`cljember` (v0.4.0)** | **12/12 (100%)** | **67.9** | **65.6** | **8.6** | **57.0** | **787.2** | **7.1** | **7,932** | **0 / 12** | **5** | **$3.067** |
+| *Theoretical lower bound (0 s exec, ~139 tok/s)* | *—* | *—* | *~57.0* | *0.0* | *~57.0* | *~684* | *—* | *~7,900* | *—* | *—* | *—* |
 
-*(Measured against the reducible gap above the `~684 s` LLM decode floor — `1,003.5 s - 683.8 s = 319.7 s` — `cljember` v0.4.0 removes **67.7%** of all theoretically reducible time; on `malli-validate`, execution drops from `56.2 s` to `2.6 s` = **95.4%** removed. Reference: `cljember` v0.3.0 recorded `63.1 s` median, `799.3 s` sum, `117.7 s` exec, `681.7 s` LLM, `84` turns, `94,002` output tokens, `0 / 12` JVMs, `$2.774` cost.)*
+*(Per-trial numbers are averages across 12 trials. Measured against the reducible gap above the `~57.0 s`/trial LLM decode floor — `83.6 s - 57.0 s = 26.6 s`/trial, or `319.7 s` across 12 trials — `cljember` v0.4.0 removes **67.7%** of all theoretically reducible time; on `malli-validate`, execution drops from `18.7 s` to `0.9 s`/trial = **95.4%** removed. Reference: `cljember` v0.3.0 recorded `63.1 s` median, `66.6 s` mean, `9.8 s` mean exec, `56.8 s` mean LLM, `0 / 12` JVMs, `$2.774` cost.)*
 
 ### 4.2 Per-Task Breakdown (`hard4-k3`, `k = 3` Medians)
 

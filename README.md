@@ -80,15 +80,16 @@ In uncontended 4-arm Claude Code (`sonnet`, `--setting-sources ""`, zero host ho
 
 On 4 harder multi-iteration tasks (`malli-validate`, `malli-transform-infer`, `honeysql-618`, `edamame-151`, `k = 3`, **48 trials**) even when **`bare` is given focused `--focus` test commands** (`--prompt-hint focused` on all 4 arms):
 
-| Arm | Resolved | Med Wall (s) | Sum Wall (s) | Sum Exec (s) | Sum LLM (s) | Turns | FG / Total JVMs | Total Cost |
+| Arm | Resolved | Med Wall (s) | Mean Wall (s) | Mean Exec (s) | Mean LLM (s) | Mean Turns | FG / Total JVMs | 12-Trial Cost |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `bare` (`focused`) | 12/12 (100%) | 87.1 | 1,003.5 | 200.5 | 803.0 | 89 | 32 / 32 | $3.349 |
-| `clojure-mcp` | 12/12 (100%) | 97.9 | 1,187.4 | 179.3 | 1,008.1 | 149 | 15 / 27 | $3.535 |
-| `clojure-mcp-light` | 12/12 (100%) | 89.5 | 1,029.8 | 284.4 | 745.4 | 96 | 28 / 31 | $3.121 |
-| **`cljember` (v0.4.0)** | **12/12 (100%)** | **67.9** | **787.2** | **103.4** | **683.8** | **85** | **0 / 12** | **$3.067** |
+| `bare` (`focused`) | 12/12 (100%) | 87.1 | 83.6 | 16.7 | 66.9 | 7.4 | 32 / 32 | $3.349 |
+| `clojure-mcp` | 12/12 (100%) | 97.9 | 99.0 | 14.9 | 84.0 | 12.4 | 15 / 27 | $3.535 |
+| `clojure-mcp-light` | 12/12 (100%) | 89.5 | 85.8 | 23.7 | 62.1 | 8.0 | 28 / 31 | $3.121 |
+| **`cljember` (v0.4.0)** | **12/12 (100%)** | **67.9** | **65.6** | **8.6** | **57.0** | **7.1** | **0 / 12** | **$3.067** |
+| *Theoretical lower bound (0 s exec, ~139 tok/s)* | *—* | *—* | *~57.0* | *0.0* | *~57.0* | *—* | *—* | *—* |
 
-- **-21.6% total wall time** (`787.2 s` vs `1,003.5 s` `bare`, **-33.7%** vs `clojure-mcp` `1,187.4 s`), **-48.4% execution time** (`103.4 s` vs `200.5 s`; `malli-validate` drops from `56.2 s` to **`2.6 s`** = **-95.4% / 21.6× faster execution**), **-14.8% LLM thinking time** (`683.8 s` vs `803.0 s`), **0 foreground cold JVMs** (`0` vs `32`), and **wins all 4/4 hard tasks** on both median and total wall time (`malli-validate`: **1.68×**, `malli-transform-infer`: **1.20×**, `honeysql-618`: **1.20×**, `edamame-151`: **1.18×**).
-- **Explicit lower bound (`~684 s` at 0 s execution)**: Across all 12 trials, Sonnet decodes at a constant **131–147 output tokens/s** (`95,185` tokens ÷ `683.8 s` = `139.2 tok/s`), fixing an irreducible **~684 s LLM generation floor** (`87%` of total wall time; `98%` on `malli-validate`). Measured against the reducible gap above this floor (`1,003.5 s - 683.8 s = 319.7 s`), `cljember v0.4.0` eliminates **67.7% of all theoretically reducible time** (`319.7 s` -> `103.4 s`). (In the v0.3.0 run without `--scope affected` overrides, `cljember` recorded `63.1 s` median / `799.3 s` total / `$2.774` cost; see [`bench/RESULTS.md`](bench/RESULTS.md).)
+- **-21.6% mean wall time per trial** (`65.6 s` vs `83.6 s` `bare`, **-33.7%** vs `clojure-mcp` `99.0 s`), **-48.4% mean execution time** (`8.6 s` vs `16.7 s`; `malli-validate` drops from `18.7 s` to **`0.9 s`/trial** = **-95.4% / 21.6× faster execution**), **-14.8% mean LLM time** (`57.0 s` vs `66.9 s`), **0 foreground cold JVMs** (`0` vs `32`), and **wins all 4/4 hard tasks** on both median and mean wall time (`malli-validate`: **1.68×**, `malli-transform-infer`: **1.20×**, `honeysql-618`: **1.20×**, `edamame-151`: **1.18×**).
+- **Explicit per-trial lower bound (`~57.0 s`/trial at 0 s execution)**: Across all 12 trials, Sonnet decodes at a constant **131–147 output tokens/s** (`~7,932` output tokens/trial ÷ `57.0 s` = `139.2 tok/s`), fixing an irreducible **~57.0 s/trial LLM generation floor** (`87%` of total wall time; `98%` on `malli-validate`). Measured against the reducible gap above this floor (`83.6 s - 57.0 s = 26.6 s`/trial), `cljember v0.4.0` eliminates **67.7% of all theoretically reducible time** (`26.6 s` -> `8.6 s`/trial). (In the v0.3.0 run without `--scope affected` overrides, `cljember` recorded `63.1 s` median / `66.6 s` mean / `$2.774` cost; see [`bench/RESULTS.md`](bench/RESULTS.md).)
 
 ## Name
 
