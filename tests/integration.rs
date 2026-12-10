@@ -2778,3 +2778,74 @@ fn end_to_end_live_renamed_namespace_fails_dependents() {
         "managed session: {j}"
     );
 }
+
+#[test]
+fn git_changed_files_in_subdirectory_project_map_to_namespaces() {
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let sub = root.join("sub");
+    fs::create_dir_all(sub.join("src/a/ü")).unwrap();
+    fs::create_dir_all(root.join("other/src")).unwrap();
+    fs::write(sub.join("deps.edn"), r#"{:paths ["src"]}"#).unwrap();
+    fs::write(sub.join("src/a/b.clj"), "(ns a.b)\n(def x 1)\n").unwrap();
+    fs::write(sub.join("src/a/old.clj"), "(ns a.old)\n").unwrap();
+    fs::write(root.join("other/src/c.clj"), "(ns c)\n").unwrap();
+    // Absolute and relative --paths entries normalize to project-relative paths.
+    let abs_b = sub.join("src/a/b.clj").to_string_lossy().to_string();
+    let abs_u = sub.join("src/a/ü/x.clj").to_string_lossy().to_string();
+    let normalized = cljember::runner::normalize_explicit_paths(
+        &sub,
+        &[abs_b, abs_u, "./src/a/b.clj".to_string()],
+    );
+    assert_eq!(
+        normalized,
+        vec![
+            "src/a/b.clj".to_string(),
+            "src/a/ü/x.clj".to_string(),
+            "src/a/b.clj".to_string(),
+        ]
+    );
+
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    init_git_repo(root);
+
+    // Edit sub/src/a/b.clj, add non-ASCII sub/src/a/ü/x.clj, rename sub/src/a/old.clj, and edit outside sub/.
+    fs::write(sub.join("src/a/b.clj"), "(ns a.b)\n(def x 2)\n").unwrap();
+    fs::write(sub.join("src/a/ü/x.clj"), "(ns a.ü.x)\n").unwrap();
+    fs::write(root.join("other/src/c.clj"), "(ns c)\n(def y 1)\n").unwrap();
+    let mv = Command::new("git")
+        .current_dir(root)
+        .args(["mv", "sub/src/a/old.clj", "sub/src/a/new_ns.clj"])
+        .output()
+        .unwrap();
+    assert!(mv.status.success());
+
+    let (changed, deleted) = cljember::runner::detect_git_changed_files(&sub).unwrap();
+    assert_eq!(
+        changed,
+        vec![
+            "src/a/b.clj".to_string(),
+            "src/a/new_ns.clj".to_string(),
+            "src/a/ü/x.clj".to_string(),
+        ]
+    );
+    assert_eq!(deleted, vec!["src/a/old.clj".to_string()]);
+
+    let cfg = resolve_project_config(&sub, &[], &[]).unwrap();
+    let graph =
+        cljember::ns_graph::scan_project_graph(&sub, &cfg.active_paths, &cfg.exclude_test_ns)
+            .unwrap();
+    assert_eq!(
+        graph.ns_by_rel_path.get("src/a/b.clj").map(String::as_str),
+        Some("a.b")
+    );
+    assert_eq!(
+        graph
+            .ns_by_rel_path
+            .get("src/a/ü/x.clj")
+            .map(String::as_str),
+        Some("a.ü.x")
+    );
+}
