@@ -1,0 +1,31 @@
+{
+  "id": "malli-validate",
+  "repo": "metosin/malli",
+  "scale": "large",
+  "category": "hard-feature",
+  "date": "2026-01-16",
+  "base_commit": "572a2a0eeabecbee7641e929bb72528257692b42",
+  "gold_commit": "78b8ac282bbb1148d8cc9f7356971b4ad817d100",
+  "test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner",
+    "--focus",
+    "malli.experimental.validate-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner"
+  ],
+  "target_test_ns": "malli.experimental.validate-test",
+  "test_paths": [
+    "test/malli/experimental/validate_test.cljc"
+  ],
+  "src_paths": [
+    "src/malli/experimental/validate.cljc"
+  ],
+  "prompt": "Implement a new experimental `:validate` schema in `src/malli/experimental/validate.cljc` (namespace `malli.experimental.validate`) that lets users attach a custom validation function returning arbitrary error maps.\n\nRequirements:\n1. Export `(defn schemas [] {:validate ...})` returning a registry map for `:validate`.\n2. Schema syntax: `[:validate f]` (or with properties `[:validate {...} f]`), where `f` is a 1-arg function `(fn [x] ...)` that returns `nil` / empty seq when `x` is valid, or a sequence of custom error maps containing at least `{:in [...] :type ... :value ...}` when invalid.\n3. `m/validate` must return `true` when `f` returns `nil`/empty and `false` otherwise.\n4. `m/explain` must return `nil` when valid, and otherwise include each error map returned by `f` in `:errors` with `:path` set to the schema's path, `:in` prefixed with the current value path (e.g., inside `[:map [:value ...]]`, an error with `:in [:a]` becomes `:in [:value :a]` and `:path [:value]`), `:schema` set to the `:validate` schema instance, and `:type` / `:value` preserved from `f`'s error map.\n5. Multiple errors returned by `f` must all be emitted into `:errors` in order.\n6. `malli.error/humanize` must work seamlessly on explanations produced by `:validate` (producing `\"unknown error\"` by default, and resolving custom `:error/message` and `:error/fn` entries keyed by `:type`).\n7. Implement the standard Malli `IntoSchema` / `Schema` / `Cached` / `LensSchema` / `ParserInfo` protocols consistent with other schemas in `malli.core`."
+}

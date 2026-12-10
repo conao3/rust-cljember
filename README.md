@@ -71,8 +71,19 @@ In uncontended 4-arm Claude Code (`sonnet`, `--setting-sources ""`, zero host ho
 | `clojure-mcp-light` | 12/12 (100%) | 29.9 | 21.9 | 14.7 | 0.0 | 111,648 | 22,567 | 17 | 1 | $0.832 |
 | **`cljember`** | **12/12 (100%)** | **23.4** | **26.7** | **0.0** | **8.7** | **112,852** | **22,532** | **15** | **0** | **$0.866** |
 
-- **2.70× faster** median wall time than `bare`, **2.11× faster** than `clojure-mcp`, and **1.28× faster** than `clojure-mcp-light` (which was bypassed on 24/24 trials when no nREPL was pre-started).
+- **2.70× faster** median wall time than `bare`, **2.11× faster** than `clojure-mcp`, and **1.28× faster** than `clojure-mcp-light` (which was bypassed on 33/36 trials across all suites when no nREPL was pre-started).
 - **25.9% lower total API cost** and **12.0% fewer median tokens** than `clojure-mcp`, with **0.0 s** median foreground JVM wait and **0** paren errors.
+
+On 4 harder multi-iteration tasks (`malli-validate`, `malli-transform-infer`, `honeysql-618`, `edamame-151`, `k = 3`, **48 additional trials**) even when **`bare` is given focused `--focus` test commands** (`--prompt-hint focused` on all 4 arms, so LLM thinking accounts for 80% of wall time):
+
+| Arm | Resolved | Med Wall (s) | Sum Exec (s) | Sum LLM (s) | JVM Starts | Total Cost |
+|---|---:|---:|---:|---:|---:|---:|
+| `bare` (`focused`) | 12/12 (100%) | 87.1 | 200.5 | 803.0 | 32 | $3.349 |
+| `clojure-mcp` | 12/12 (100%) | 97.9 | 179.3 | 1,008.1 | 27 | $3.535 |
+| `clojure-mcp-light` | 12/12 (100%) | 89.5 | 284.4 | 745.4 | 31 | $3.121 |
+| **`cljember` (v0.2.0 + `warm-up`)** | **12/12 (100%)** | **78.9** | **197.2** | **791.1** | **21** | **$3.186** |
+
+`cljember` is the only REPL tool that beats `bare-focused` on both wall time (`78.9 s` vs `87.1 s`), JVM starts (`21` vs `32`, **-34%**), and cost (`$3.186` vs `$3.349`), winning 3 of 4 hard tasks (`malli-validate`: **21% faster / 24% cheaper**; `malli-transform-infer`: **17% faster / 10% cheaper**; `edamame-151`: **16% faster**), while `clojure-mcp` regresses behind `bare` (`97.9 s`, `$3.535`) due to extra MCP turns.
 
 ## Name
 
@@ -112,12 +123,13 @@ All commands follow AWS-CLI grammar (`cljember [global-opts] <command> <subcomma
 
 | Command | Subcommand | Description |
 |---|---|---|
-| `test` | `run-changed` | Ensure warm nREPL, reload changed namespaces & reverse dependents, run affected `deftest`s + `clj-kondo` |
+| `test` | `run-changed` | Ensure warm nREPL, reload changed namespaces & reverse dependents, run direct tests first (`--scope direct|affected`) + parallel indirect tests + `clj-kondo` |
 | `test` | `run-namespaces` | Reload and run explicit test namespace(s) in the warm nREPL |
+| `repl` | `warm-up` | Non-blocking background nREPL pre-warm (3–12 ms; ideal for Claude Code `SessionStart` hooks) |
 | `repl` | `eval-code` | Evaluate Clojure expression(s) in the warm nREPL with bounded output |
 | `repl` | `list-sessions` | List managed background nREPL sessions |
 | `repl` | `stop-session` | Stop a managed background nREPL session |
-| `agent` | `init-config` | Emit a minimal 0-MCP-token instruction snippet for Claude Code, Codex, or Gemini CLI |
+| `agent` | `init-config` | Emit a minimal 0-MCP-token instruction snippet (plus `SessionStart` warm-up hook for Claude Code) |
 
 ## Verified planner
 
@@ -125,7 +137,7 @@ The dependency-closure and topological reload planner in [`src/planner.rs`](src/
 
 ## Benchmark
 
-See [`bench/README.md`](bench/README.md) and [`bench/RESULTS.md`](bench/RESULTS.md) for the reproducible 12-task real-world Clojure OSS benchmark harness (`clj-agent-bench`) across 6 repositories comparing `bare`, `clojure-mcp`, `clojure-mcp-light`, and `cljember`. Funding roadmap draft: [`docs/clojurists-together-proposal.md`](docs/clojurists-together-proposal.md).
+See [`bench/README.md`](bench/README.md) and [`bench/RESULTS.md`](bench/RESULTS.md) for the reproducible 16-task real-world Clojure OSS benchmark harness (`clj-agent-bench`) across 6 repositories (96 uncontended `k = 3` trials comparing `bare`, `clojure-mcp`, `clojure-mcp-light`, and `cljember`). Funding roadmap draft: [`docs/clojurists-together-proposal.md`](docs/clojurists-together-proposal.md).
 
 ## Development
 

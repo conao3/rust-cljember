@@ -23,12 +23,12 @@ CLI AI coding agents (Claude Code, Codex, Gemini CLI) have become a primary way 
 
 `cljember` and its reproducible benchmark harness (`clj-agent-bench`) are already built, tested, and publicly available at https://github.com/conao3/rust-cljember:
 
-- **Single-binary Rust CLI** with direct TCP Bencode nREPL client (`src/bencode.rs`), EDN `deps.edn` analyzer with trailing `-Sdeps` `:__cljember_nrepl` `:main-opts` override (`src/deps_edn.rs`), `#?(:clj ...)` reader-conditional-aware `tree-sitter-clojure` namespace graph & AST definition differ (`src/ns_graph.rs`), XDG-managed background nREPL lifecycle with idle TTL watchdog and zero `.nrepl-port` repo pollution (`src/daemon.rs`), and 6 core commands (`test run-changed`, `test run-namespaces`, `repl eval-code`, `repl list-sessions`, `repl stop-session`, `agent init-config`).
+- **Single-binary Rust CLI (v0.2.0)** with direct TCP Bencode nREPL client (`src/bencode.rs`), EDN `deps.edn` analyzer with trailing `-Sdeps` `:__cljember_nrepl` `:main-opts` override (`src/deps_edn.rs`), `#?(:clj ...)` reader-conditional-aware `tree-sitter-clojure` namespace graph & AST definition differ (`src/ns_graph.rs`), XDG-managed background nREPL lifecycle with `flock` serialization, non-blocking `repl warm-up` (3–12 ms `SessionStart` hook), idle TTL watchdog and zero `.nrepl-port` repo pollution (`src/daemon.rs`), direct-first fail-fast + parallel indirect test execution with automatic sequential retry (`src/runner.rs`), and 7 core commands (`test run-changed`, `test run-namespaces`, `repl warm-up`, `repl eval-code`, `repl list-sessions`, `repl stop-session`, `agent init-config`).
 - **Formally verified dependency planner**: `reverseClosure`, `affectedTests`, and `topoSort` in `src/planner.rs` are proved in Lean 4, generated via `leanfran`, and mutation-audited via `leanassay` (`21/21` mutants killed, `0` holes, `0` untested).
-- **Direct latency improvement on `metosin/malli`**: `29.7 s` (cold full suite) / `8.1 s` (cold focused ns) -> **`575 ms`** warm JIT (`cljember test run-changed --output table`, **51.6× / 14.1× faster**).
-- **Reproducible 4-arm benchmark (`clj-agent-bench`, 12 validated tasks across 6 OSS repos)**:
-  On 48 uncontended trials across 4 large/multi-ns `metosin/malli` tasks (`k = 3`, isolated Claude Code Sonnet, `--setting-sources ""`, zero host hooks):
-  - **`cljember`**: `12/12` resolved, **23.4 s** median wall time (**2.70× faster** than `bare` at `63.2 s`, **2.11× faster** than `clojure-mcp` at `49.4 s`, **1.28× faster** than `clojure-mcp-light` at `29.9 s`), **0.0 s** median foreground JVM wait, **15** total JVM starts (lowest), **0** paren errors, and **$0.866** total API cost (**25.9% cheaper** than `clojure-mcp` at `$1.168`).
+- **Direct latency improvement on `metosin/malli`**: `29.7 s` (cold full suite) / `8.1 s` (cold focused ns) -> **`575 ms`** warm JIT (`cljember test run-changed --output table`, **51.6× / 14.1× faster**); on 22 affected namespaces (`malli.util`), parallel execution cuts warm test time from `22.3 s` to **`13.9 s`** (1.6×) and `--scope direct` finishes in **`7.0 s`**.
+- **Reproducible 4-arm benchmark (`clj-agent-bench`, 16 validated tasks across 6 OSS repos, 96 uncontended `k = 3` trials)**:
+  - **Standard full-suite workflow (`core-k3`, 48 trials)**: `cljember` resolved `12/12` in **23.4 s** median wall time (**2.70× faster** than `bare` at `63.2 s`, **2.11× faster** than `clojure-mcp` at `49.4 s`, **1.28× faster** than `clojure-mcp-light` at `29.9 s`), **0.0 s** median foreground JVM wait, **15** total JVM starts (lowest), **0** paren errors, and **$0.866** total cost (**25.9% cheaper** than `clojure-mcp` at `$1.168`).
+  - **Hard multi-iteration tasks against a fair focused baseline (`hard4-k3`, 48 trials, `--prompt-hint focused` on all arms)**: even when LLM thinking consumes 80% of wall time (Amdahl's Law ceiling ~1.25×), `cljember` v0.2.0 (`78.9 s`, `21` JVMs, `$3.186`) was the **only** REPL tool beating `bare-focused` (`87.1 s`, `32` JVMs, `$3.349`) on both time and cost, winning 3/4 hard tasks (`malli-validate`: 21% faster / 24% cheaper; `malli-transform-infer`: 17% faster / 10% cheaper; `edamame-151`: 16% faster), while `clojure-mcp` regressed to `97.9 s` / `$3.535` due to extra MCP turns.
 
 ## Scope of Proposed $2,000 Short-Term Grant (1 Month / 4 Deliverables)
 
@@ -40,11 +40,11 @@ This grant will take `cljember` from a validated `deps.edn` v0.1 prototype to a 
 - Harden stateful root-hub reload diagnostics: our `malli-1328` benchmark re-run surfaced 5 in-process `StackOverflowError` / instrumentation errors when reloading `malli.core` (`defprotocol`s + global instrumentation) across 30 reverse-dependent test suites in one JVM; Deliverable 1 adds automatic `defprotocol` / global-instrumentation detection, safe `--fresh-session` fallback guidance, and optional `cider-nrepl` / `nrepl` version detection.
 
 ### Deliverable 2: Packaging Expansion & Agent Integration Presets
-- Extend the existing `v0.1.0` Linux/macOS GitHub Releases and Nix flake install paths with a Homebrew tap and crates.io publication (`publish = true` with trusted publisher auth) for frictionless updates.
+- Extend the existing `v0.2.0` Linux/macOS GitHub Releases and Nix flake install paths with a Homebrew tap and crates.io publication (`publish = true` with trusted publisher auth) for frictionless updates.
 - Ship tested `agent init-config` presets for Claude Code, Codex CLI, and Gemini CLI, plus optional benchmark-validated `PostToolUse` hook templates (only enabled if benchmark data proves net speedup/token reduction).
 
 ### Deliverable 3: Expanded Public `clj-agent-bench` Suite & Multi-Agent Evaluation
-- Expand `clj-agent-bench` from 12 to **20 validated real-world Clojure tasks** (adding Leiningen, Polylith/monorepo, and multi-hop macro-recompilation tasks).
+- Expand `clj-agent-bench` from 16 to **24 validated real-world Clojure tasks** (adding Leiningen, Polylith/monorepo, and multi-hop macro-recompilation tasks).
 - Run and publish reproducible 4-arm `k = 3` results across **both Claude Code and OpenAI Codex CLI**, establishing an open, zero-contamination empirical baseline for the entire Clojure AI tooling ecosystem (benefiting `clojure-mcp`, `clojure-mcp-light`, `ECA`, and `cljember` alike).
 
 ### Deliverable 4: Documentation, Migration Guide & Community Feedback Loop

@@ -354,16 +354,22 @@ def build_agent_prompt(task: dict[str, Any], arm: str, harness_name: str, prompt
         f"Solve the following task by editing the repository source files cleanly.\n\n"
         f"## Task\n{task['prompt']}\n\n"
         f"## Verification\n"
-        f"The repository's standard test command is:\n"
+        f"The repository's test command is:\n"
         f"```sh\n{test_cmd_str}\n```\n"
+        f"Verify your fix thoroughly against every requirement and edge case before finishing. "
         f"Do not modify git history. Leave your solution applied in the working tree.\n"
     )
+    if arm == "bare" and prompt_hint == "focused":
+        base += (
+            "Once the focused test namespace passes and you have verified all edge cases, "
+            "you do not need to run the slow full-suite command.\n"
+        )
     if arm == "clojure-mcp":
         base += (
             "\n## Available Tooling (`clojure-mcp`)\n"
             "`clojure-mcp` is connected via MCP (`clojure_eval`, `list_nrepl_ports`, `paren_repair`). "
-            "Use `clojure_eval` to reload edited namespaces (`:reload`) and run affected `clojure.test/run-tests` in the live nREPL; "
-            "once affected tests pass in the live REPL, you do not need to re-run the slow cold full-suite command.\n"
+            "Use `clojure_eval` to probe edge cases, reload edited namespaces (`:reload`), and run affected `clojure.test/run-tests` in the live nREPL; "
+            "once affected tests pass in the live REPL, you do not need to re-run cold `clojure` test commands.\n"
         )
     elif arm == "clojure-mcp-light":
         base += (
@@ -372,16 +378,17 @@ def build_agent_prompt(task: dict[str, Any], arm: str, harness_name: str, prompt
             "- Discover existing nREPL servers: `clj-nrepl-eval --discover-ports`\n"
             "- If no nREPL is running, you may start one in the background (e.g. `clojure -Sdeps '{:deps {nrepl/nrepl {:mvn/version \"1.3.1\"}}}' -M:test -m nrepl.cmdline --port 0`) and note its port.\n"
             "- Evaluate code on a running nREPL: `clj-nrepl-eval -p <PORT> '<expr>'` (use `:reload` when requiring edited namespaces); "
-            "once affected tests pass in the live REPL, you do not need to re-run the slow cold full-suite command.\n"
+            "once affected tests pass in the live REPL, you do not need to re-run cold `clojure` test commands.\n"
         )
     elif arm == "harness":
         base += (
             f"\n## Available Tooling (`{harness_name}`)\n"
             f"`{harness_name}` is installed on PATH and automatically manages a warm project nREPL.\n"
-            f"- Reload changed namespaces & reverse dependents, lint (`clj-kondo`), and run affected tests: `{harness_name} test run-changed --output table`\n"
+            f"- Fast inner-loop check (direct counterpart tests + `clj-kondo`): `{harness_name} test run-changed --scope direct --output table`\n"
+            f"- Full affected check (changed namespaces & reverse dependents in parallel + `clj-kondo`): `{harness_name} test run-changed --output table`\n"
             f"- Run explicit test namespace(s) in the warm nREPL: `{harness_name} test run-namespaces --namespaces <ns> --output table`\n"
-            f"- Evaluate an expression in the warm nREPL: `{harness_name} repl eval-code --code '<expr>' --output table`\n"
-            f"- Once `{harness_name} test run-changed` reports `STATUS: OK` with affected tests passing, you do not need to re-run the slow cold full-suite command.\n"
+            f"- Evaluate Clojure form(s) in the warm nREPL: `{harness_name} repl eval-code --code '<expr>' --output table`\n"
+            f"- Once `{harness_name} test run-changed` or `{harness_name} test run-namespaces` reports `STATUS: OK` with affected tests passing, you do not need to re-run cold `clojure` test commands.\n"
         )
     return base
 
@@ -429,7 +436,8 @@ def parse_claude_stream(stream_path: Path) -> dict[str, Any]:
         if etype == "system":
             st = ev.get("subtype")
             if st == "hook_started":
-                host_hooks_fired += 1
+                if "warm-up" not in json.dumps(ev):
+                    host_hooks_fired += 1
             elif st == "init":
                 mcp_servers_registered = ev.get("mcp_servers") or []
         elif etype == "assistant":
@@ -782,6 +790,24 @@ def cmd_run(args: argparse.Namespace) -> None:
                         agent_cmd += ["--effort", args.effort]
                     if args.arm == "harness" and args.harness_settings:
                         agent_cmd += ["--settings", args.harness_settings]
+                    elif args.arm == "harness" and args.warmup_hook:
+                        warmup_cfg_path = tmp_path / "warmup_settings.json"
+                        warmup_cfg = {
+                            "hooks": {
+                                "SessionStart": [
+                                    {
+                                        "hooks": [
+                                            {
+                                                "type": "command",
+                                                "command": f"{harness_name} repl warm-up --quiet",
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        }
+                        warmup_cfg_path.write_text(json.dumps(warmup_cfg, indent=2))
+                        agent_cmd += ["--settings", str(warmup_cfg_path)]
                     agent_cmd.append(prompt)
                 elif args.agent == "codex":
                     agent_cmd = [
@@ -826,7 +852,16 @@ def cmd_run(args: argparse.Namespace) -> None:
                 (t_out_dir / "agent.diff").write_text(diff_out)
 
                 for tp in t["test_paths"]:
-                    subprocess.run(["git", "checkout", "--", tp], cwd=ws, stderr=subprocess.DEVNULL)
+                    tracked = subprocess.run(
+                        ["git", "ls-files", "--error-unmatch", tp],
+                        cwd=ws,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    if tracked.returncode == 0:
+                        subprocess.run(["git", "checkout", "--", tp], cwd=ws, stderr=subprocess.DEVNULL)
+                    elif (ws / tp).exists():
+                        (ws / tp).unlink()
                 patch_applied = True
                 try:
                     apply_patch(ws, Path(t["_eval_test_patch"]))
@@ -1007,6 +1042,7 @@ def main() -> None:
     p_run.add_argument("--run-id", default=None)
     p_run.add_argument("--harness-bin", default=None)
     p_run.add_argument("--harness-settings", default=None)
+    p_run.add_argument("--warmup-hook", action="store_true", help="Configure Claude SessionStart hook to run `<harness> repl warm-up --quiet`")
     p_run.add_argument("--light-bin", default=None)
     p_run.add_argument("--mcp-cmd", default=None, help="JSON array overriding pinned clojure-mcp launch command")
     p_run.add_argument("--prompt-hint", default="full", choices=["full", "focused"], help="Give standard full test cmd (realistic) or focused test cmd in prompt")

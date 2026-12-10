@@ -1,0 +1,31 @@
+{
+  "id": "malli-transform-infer",
+  "repo": "metosin/malli",
+  "scale": "large",
+  "category": "hard-refactor",
+  "date": "2025-05-15",
+  "base_commit": "50ef806dde448ed5a9a525c1542d0c9057fd92a3",
+  "gold_commit": "0ed3a7f73728457ceceffeeb796d01dbbd6f4e29",
+  "test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner",
+    "--focus",
+    "malli.transform-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "kaocha.runner"
+  ],
+  "target_test_ns": "malli.transform-test",
+  "test_paths": [
+    "test/malli/transform_test.cljc"
+  ],
+  "src_paths": [
+    "src/malli/transform.cljc"
+  ],
+  "prompt": "In `src/malli/transform.cljc`, fix how child decoders and encoders are inferred for `:enum` and `:=` schemas across transformers.\n\nCurrently, `json-transformer` incorrectly infers string-style numeric conversions for `:enum` and `:=` children (for example, encoding `[:enum 1 2]` or `[:= 1.1]` turns numbers `1` and `1.1` into strings `\"1\"` and `\"1.1\"` under `mt/json-transformer`, even though JSON natively preserves numbers).\n\nRequirements:\n1. Infer child decode/encode functions for `:enum` and `:=` from the active transformer's own type decoders/encoders (rather than hardcoding string conversion).\n2. With `nil` transformer, neither decoding nor encoding occurs.\n3. With `(mt/json-transformer)`, keywords and symbols inside `:enum` / `:=` encode to and decode from strings, while integers (`1`, `2`) and doubles (`1.1`, `2.2`) stay numbers (`1`, `1.1`) on both encode and decode.\n4. With `(mt/string-transformer)`, keywords, symbols, integers, and doubles inside `:enum` / `:=` all encode to strings (`\"kikka\"`, `\"1\"`, `\"1.1\"`) and decode back to their original types.\n5. All existing `malli.transform-test` and full-suite tests must continue to pass."
+}

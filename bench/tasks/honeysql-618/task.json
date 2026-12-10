@@ -1,0 +1,31 @@
+{
+  "id": "honeysql-618",
+  "repo": "seancorfield/honeysql",
+  "scale": "medium",
+  "category": "hard-bugfix",
+  "date": "2026-09-24",
+  "base_commit": "38f1660bd6ec62f98caf4281e20f90f9e81781d4",
+  "gold_commit": "9f223053b9f4abe3a49fa42d218414822abccef0",
+  "test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "cognitect.test-runner",
+    "-n",
+    "honey.insert-columns-test"
+  ],
+  "full_test_cmd": [
+    "clojure",
+    "-M:test",
+    "-m",
+    "cognitect.test-runner"
+  ],
+  "target_test_ns": "honey.insert-columns-test",
+  "test_paths": [
+    "test/honey/insert_columns_test.cljc"
+  ],
+  "src_paths": [
+    "src/honey/sql.cljc"
+  ],
+  "prompt": "Fix HoneySQL issue #618 in `src/honey/sql.cljc` so column order cascades correctly for `:insert-into` statements with `:values` maps.\n\nRequirements:\n1. When no explicit column list is provided (`:columns` or `[:insert-into [:t [:col1 :col2]]]`) and `:values` contains an ordered map such as `(array-map :dname \"Gizmo\" :did 5)` or `(array-map :did 5 :dname \"Gizmo\")`, preserve the map's key order in the generated SQL column list and parameter vector.\n2. When an explicit column override IS provided via `:columns [:did :dname]` or `:insert-into [:t [:did :dname]]`, honor that explicit column order for BOTH `(array-map :dname \"Gizmo\" :did 5)` AND `(hash-map :dname \"Gizmo\" :did 5)` (producing `[\"INSERT INTO t (did, dname) VALUES (?, ?)\" 5 \"Gizmo\"]`).\n3. Ensure all existing HoneySQL formatting tests across the entire test suite continue to pass without regression."
+}
