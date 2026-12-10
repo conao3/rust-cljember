@@ -2570,3 +2570,211 @@ fn end_to_end_live_verbose_quoted_and_ansi_test_output() {
         "{stdout}"
     );
 }
+
+fn init_git_repo(root: &Path) {
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "init"]);
+}
+
+#[test]
+fn end_to_end_live_deleted_namespace_fails_dependents() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let _guard = StopGuard {
+        bin,
+        runtime: runtime.path(),
+        pdir,
+    };
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/foo.clj"),
+        "(ns demo.foo)\n(defn val [] 42)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/foo_test.clj"),
+        "(ns demo.foo-test\n  (:require [clojure.test :refer [deftest is]]\n            [demo.foo :as foo]))\n\n(deftest val-test\n  (is (= 42 (foo/val))))\n",
+    )
+    .unwrap();
+    init_git_repo(root);
+
+    let run = |args: &[&str]| -> (Option<i32>, serde_json::Value) {
+        let out = Command::new(bin)
+            .args(args)
+            .arg("--project-dir")
+            .arg(pdir)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let j: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("invalid json ({e}): stdout={stdout:?} stderr={stderr:?}"));
+        (out.status.code(), j)
+    };
+
+    // Warm the managed daemon and load demo.foo + demo.foo-test.
+    let (code, j) = run(&[
+        "test",
+        "run-namespaces",
+        "--namespaces",
+        "demo.foo-test",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    let port = j["Session"]["Port"].as_u64().unwrap().to_string();
+
+    // Delete src/demo/foo.clj via git rm.
+    let rm = Command::new("git")
+        .current_dir(root)
+        .args(["rm", "-q", "src/demo/foo.clj"])
+        .output()
+        .unwrap();
+    assert!(rm.status.success());
+
+    // 1. Managed session must fail (not OK with 0 tests).
+    let (code, j) = run(&["test", "run-changed", "--output", "json"]);
+    assert_eq!(code, Some(254), "managed session: {j}");
+    assert!(
+        matches!(j["Status"].as_str(), Some("COMPILE_ERROR" | "TEST_FAILED")),
+        "managed session: {j}"
+    );
+
+    // 2. Attached --port session (no managed state/sync) must also fail.
+    let (code, j) = run(&["test", "run-changed", "--port", &port, "--output", "json"]);
+    assert_eq!(code, Some(254), "port session: {j}");
+    assert!(
+        matches!(j["Status"].as_str(), Some("COMPILE_ERROR" | "TEST_FAILED")),
+        "port session: {j}"
+    );
+}
+
+#[test]
+fn end_to_end_live_renamed_namespace_fails_dependents() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let _guard = StopGuard {
+        bin,
+        runtime: runtime.path(),
+        pdir,
+    };
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/foo.clj"),
+        "(ns demo.foo)\n(defn val [] 42)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/foo_test.clj"),
+        "(ns demo.foo-test\n  (:require [clojure.test :refer [deftest is]]\n            [demo.foo :as foo]))\n\n(deftest val-test\n  (is (= 42 (foo/val))))\n",
+    )
+    .unwrap();
+    init_git_repo(root);
+
+    let run = |args: &[&str]| -> (Option<i32>, serde_json::Value) {
+        let out = Command::new(bin)
+            .args(args)
+            .arg("--project-dir")
+            .arg(pdir)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let j: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("invalid json ({e}): stdout={stdout:?} stderr={stderr:?}"));
+        (out.status.code(), j)
+    };
+
+    // Warm the managed daemon and load demo.foo + demo.foo-test.
+    let (code, j) = run(&[
+        "test",
+        "run-namespaces",
+        "--namespaces",
+        "demo.foo-test",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    let port = j["Session"]["Port"].as_u64().unwrap().to_string();
+
+    // Rename src/demo/foo.clj -> src/demo/bar.clj with (ns demo.bar), leaving foo_test stale.
+    let mv = Command::new("git")
+        .current_dir(root)
+        .args(["mv", "src/demo/foo.clj", "src/demo/bar.clj"])
+        .output()
+        .unwrap();
+    assert!(mv.status.success());
+    fs::write(
+        root.join("src/demo/bar.clj"),
+        "(ns demo.bar)\n(defn val [] 42)\n",
+    )
+    .unwrap();
+
+    // 1. Attached --port session (no managed sync baseline) must remove old ns and fail dependents.
+    let (code, j) = run(&["test", "run-changed", "--port", &port, "--output", "json"]);
+    assert_eq!(code, Some(254), "port session: {j}");
+    assert!(
+        matches!(j["Status"].as_str(), Some("COMPILE_ERROR" | "TEST_FAILED")),
+        "port session: {j}"
+    );
+
+    // 2. Managed session must also fail.
+    let (code, j) = run(&["test", "run-changed", "--output", "json"]);
+    assert_eq!(code, Some(254), "managed session: {j}");
+    assert!(
+        matches!(j["Status"].as_str(), Some("COMPILE_ERROR" | "TEST_FAILED")),
+        "managed session: {j}"
+    );
+}
