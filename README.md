@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.svg" alt="cljember: Zero-config warm nREPL and changed-namespace test verification for Clojure AI agents" width="880">
+  <img src="docs/assets/banner.png" alt="cljember: Zero-config warm nREPL and changed-namespace test verification for Clojure AI coding agents" width="880">
 </p>
 
 <p align="center"><strong>Zero-config warm nREPL and changed-namespace test verification for Clojure AI coding agents</strong></p>
@@ -10,6 +10,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-cljember" alt="License: Apache-2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-edition%202024-orange" alt="Rust edition 2024"></a>
   <a href="audit/lean-toolchain"><img src="https://img.shields.io/badge/Lean-v4.35.0-blue" alt="Lean v4.35.0"></a>
+  <a href="https://github.com/conao3/rust-cljember/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-cljember?style=flat" alt="GitHub stars"></a>
 </p>
 
 <p align="center">
@@ -37,7 +38,7 @@ Run one zero-config command from any Clojure `deps.edn` repository:
 cljember test run-changed --output table
 ```
 
-`cljember` attacks both sides of a Clojure agent loop — **LLM exploration** and **JVM verification**:
+`cljember` attacks both sides of a Clojure agent loop: **LLM exploration** and **JVM verification**.
 
 - **Zero-JVM Tree-sitter code intelligence (`9–70 ms`)**: `repl warm-up --context` injects a compact project map (aliases, namespaces, test counterparts, protocols, multimethods) at Claude Code `SessionStart` while booting the nREPL asynchronously; `code outline`, `code show-def`, and `code find-refs` replace blind `cat`/`grep`/`sed` over multi-thousand-line `.cljc` files.
 - **Zero-config warm nREPL & verified reload**: attaches to an existing `.nrepl-port` or automatically manages a background nREPL (injecting `nrepl/nrepl` via a trailing `-Sdeps` alias override so project `:main-opts` aliases never hijack startup), tracks `.clj`/`.cljc` content hashes across `git restore` / `git commit` / `git checkout`, reloads changed namespaces and reverse dependents in Lean 4–verified topological order, runs direct tests first then parallel indirect tests with failing `deftest` source inlined, and reports bounded `clj-kondo` diagnostics with zero MCP schema tokens.
@@ -95,7 +96,7 @@ On 4 harder multi-iteration tasks (`malli-validate`, `malli-transform-infer`, `h
 
 ## Install
 
-`cljember` is distributed as a single native binary — no Rust or Lean 4 toolchain is required at runtime (only your project's existing `clojure` CLI / JVM, plus optional `clj-kondo`).
+`cljember` ships as a single native binary. You don't need a Rust or Lean 4 toolchain at runtime (only your project's existing `clojure` CLI / JVM, plus optional `clj-kondo`).
 
 ### GitHub Releases (prebuilt binaries)
 
