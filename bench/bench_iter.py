@@ -44,15 +44,13 @@ def build_turn1_prompt(scenario: dict[str, Any], arm: str, harness_name: str) ->
     elif arm == "harness":
         base += (
             f"\n## Available Tooling (`{harness_name}`)\n"
-            f"`{harness_name}` is installed on PATH, provides instant (zero-JVM) Tree-sitter Clojure navigation, and manages a warm project nREPL (already preloading in the background).\n"
-            f"- Search definitions: `{harness_name} code search --query <pattern> --output text`\n"
-            f"- Inspect namespace structure: `{harness_name} code outline --ns <ns> --output text`\n"
-            f"- Fetch exact S-expression definitions + 1-hop callees in one call: `{harness_name} code show-def --symbols <ns/name1,ns/name2> --depth 1 --output text`\n"
-            f"- Find definitions, protocol impls, defmethods, and usages: `{harness_name} code find-refs --symbol <ns/name> --output text`\n"
-            f"- Verify edits in the warm nREPL (reloads changed ns, runs direct tests + `clj-kondo`, inlines failing `deftest` source): `{harness_name} test run-changed --output table`\n"
-            f"- Run explicit test namespace(s): `{harness_name} test run-namespaces --namespaces <ns> --output table`\n"
-            f"- Evaluate Clojure form(s) in the warm nREPL: `{harness_name} repl eval-code --code '<expr>' --output table`\n"
-            f"- Once `{harness_name} test run-changed` or `{harness_name} test run-namespaces` reports `STATUS: OK`, finish immediately without running redundant cold `clojure` commands.\n"
+            f"`{harness_name}` is installed on PATH and manages a warm project nREPL (already preloading in the background). Use these 5 commands instead of rg/cat/sed over .clj files and cold `clojure -M:test`:\n"
+            f"1. Explore (1 call, no JVM): `{harness_name} code slice --query \"<terms>\" --output text` (call graph + defs + tests; also accepts `--symbols <ns/a>,<ns/b>` or `--ns <ns>`)\n"
+            f"2. Keyword dataflow (no JVM): `{harness_name} code trace-key --key :<kw> --output text` (writes vs reads by defn)\n"
+            f"3. Live runtime trace: `{harness_name} repl trace --vars <ns/fn1>,<ns/fn2> --code '<expr>' --output table`\n"
+            f"4. Warm REPL eval: `{harness_name} repl eval-code --code '<expr>' --output table`\n"
+            f"5. Verify (warm nREPL, never cold `clojure -M:test`): `{harness_name} test run-changed --output table` | `{harness_name} test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table`\n"
+            f"Once `{harness_name} test run-changed` or `{harness_name} test run-namespaces` reports `STATUS: OK`, finish immediately without running redundant cold `clojure` commands.\n"
         )
     return base
 

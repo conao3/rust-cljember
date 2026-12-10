@@ -7,9 +7,9 @@ use std::process::Command;
 use cljember::bencode::{Value, decode_from_reader};
 use cljember::cli::evaluate_post_edit_hook;
 use cljember::code_intel::{
-    SearchOptions, ShowDefOptions, analyze_source, delimiter_balance, failing_test_names,
-    failing_test_snippets, find_refs, hub_namespaces, outline_namespace, search_defs, show_defs,
-    show_defs_with,
+    KeyRole, SliceOptions, TraceKeyOptions, analyze_source, delimiter_balance, failing_test_names,
+    failing_test_snippets, hub_namespaces, render_repo_context, render_slice_text,
+    render_trace_key_text, scan_project, slice_in, trace_key,
 };
 use cljember::daemon::{
     TreeSyncDiff, diff_workspace_hashes, is_pid_alive, parse_port_from_log,
@@ -215,14 +215,25 @@ fn cli_help_version_and_syntax_exit_252() {
     let stdout = String::from_utf8_lossy(&init.stdout);
     assert!(stdout.contains("cljember test run-changed --output table"));
     assert!(stdout.contains("cljember repl eval-code"));
-    assert!(stdout.contains("cljember code outline"));
-    assert!(stdout.contains("cljember code show-def"));
-    assert!(stdout.contains("cljember code find-refs"));
-    assert!(stdout.contains("--scope affected"));
-    assert!(stdout.contains("cljember code search"));
-    assert!(stdout.contains("cljember code replace-def"));
-    assert!(stdout.contains("--depth 1"));
-    assert!(stdout.contains("--vars"));
+    for cmd in [
+        "cljember code slice --query",
+        "cljember code trace-key --key",
+        "cljember repl trace --vars",
+        "cljember repl eval-code --code",
+        "cljember test run-namespaces --namespaces",
+    ] {
+        assert!(stdout.contains(cmd), "missing {cmd}: {stdout}");
+    }
+    for removed in [
+        "code search",
+        "code outline",
+        "code show-def",
+        "code find-refs",
+        "code replace-def",
+    ] {
+        assert!(!stdout.contains(removed), "stale {removed}");
+    }
+    assert!(stdout.contains("--vars <ns/test>"));
     assert!(stdout.contains("hook-post-edit"));
     assert!(stdout.contains("SessionStart"));
     assert!(stdout.contains("cljember repl warm-up --context"));
@@ -259,6 +270,55 @@ fn cli_help_version_and_syntax_exit_252() {
     let help_out = String::from_utf8_lossy(&help.stdout);
     assert!(help_out.contains("--quiet") && help_out.contains("--wait"));
     assert!(help_out.contains("--context") && help_out.contains("--max-chars"));
+
+    // The `code` group exposes exactly `slice` and `trace-key`; pruned commands are gone.
+    let code_help = Command::new(bin).args(["code", "--help"]).output().unwrap();
+    assert!(code_help.status.success());
+    let code_help = String::from_utf8_lossy(&code_help.stdout);
+    assert!(code_help.contains("slice") && code_help.contains("trace-key"));
+    for removed in ["search", "outline", "show-def", "find-refs", "replace-def"] {
+        let out = Command::new(bin).args(["code", removed]).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(252),
+            "code {removed} must be removed"
+        );
+        assert!(!code_help.contains(removed), "{code_help}");
+    }
+    let repl_help = Command::new(bin).args(["repl", "--help"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&repl_help.stdout).contains("trace"));
+    let trace_help = Command::new(bin)
+        .args(["repl", "trace", "--help"])
+        .output()
+        .unwrap();
+    let trace_help = String::from_utf8_lossy(&trace_help.stdout);
+    for flag in [
+        "--vars",
+        "--code",
+        "--max-calls",
+        "--max-length",
+        "--max-depth",
+    ] {
+        assert!(trace_help.contains(flag), "missing {flag}");
+    }
+    // `repl trace` requires --vars; `code slice` needs a target; both exit 252.
+    let out = Command::new(bin)
+        .args(["repl", "trace", "--code", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(252));
+    let out = Command::new(bin)
+        .args(["repl", "trace", "--vars", "not-qualified", "--code", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(252));
+    let out = Command::new(bin).args(["code", "slice"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(252));
+    let out = Command::new(bin)
+        .args(["code", "slice", "--query", "  "])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(252));
 }
 
 #[test]
@@ -1164,179 +1224,284 @@ fn write_intel_fixture(root: &Path) {
     fs::write(root.join("test/demo/core_test.clj"), CORE_TEST_SRC).unwrap();
 }
 
-#[test]
-fn code_outline_extracts_rich_definitions() {
-    let td = TempDir::new().unwrap();
-    let root = td.path();
-    write_intel_fixture(root);
-    let cfg = resolve_project_config(root, &[], &[]).unwrap();
-
-    let proto = outline_namespace(root, &cfg, "demo.proto")
-        .unwrap()
-        .unwrap();
-    assert_eq!(proto.file, "src/demo/proto.cljc");
-    let kinds: Vec<(&str, &str, &str)> = proto
-        .defs
-        .iter()
-        .map(|d| (d.kind.as_str(), d.name.as_str(), d.signature.as_str()))
-        .collect();
-    assert_eq!(
-        kinds,
-        vec![
-            ("defprotocol", "Visitor", "(-accept, -validate)"),
-            ("defmulti", "area", ":shape"),
-            ("defmethod", "area", ":square"),
-            ("defmethod", "area", "::circle"),
-            ("defrecord", "Point", "[x y]"),
-        ],
-        "CLJS-only branch must be pruned"
-    );
-    let visitor = &proto.defs[0];
-    assert_eq!((visitor.start_line, visitor.end_line), (3, 6));
-    assert_eq!(proto.defs[3].dispatch.as_deref(), Some("::circle"));
-    assert_eq!((proto.defs[3].start_line, proto.defs[3].end_line), (12, 13));
-
-    let core = outline_namespace(root, &cfg, "demo.core").unwrap().unwrap();
-    let sig = |name: &str| {
-        core.defs
-            .iter()
-            .find(|d| d.name == name)
-            .map(|d| d.signature.clone())
-            .unwrap()
-    };
-    assert_eq!(sig("inc-val"), "[x]", "docstring and attr-map are skipped");
-    assert_eq!(sig("multi"), "([x] [x opts])");
-    assert_eq!(sig("twice"), "[x]");
-    assert_eq!(core.requires, vec!["demo.proto :as p".to_string()]);
-
-    let user = outline_namespace(root, &cfg, "src/demo/user.clj")
-        .unwrap()
-        .unwrap();
-    assert_eq!(user.namespace, "demo.user");
-    assert!(
-        user.requires
-            .contains(&"demo.other :refer [helper]".to_string())
-    );
-    assert!(user.requires.contains(&"demo.proto :as dp".to_string()));
-
-    let test_outline = outline_namespace(root, &cfg, "test/demo/core_test.clj")
-        .unwrap()
-        .unwrap();
-    assert_eq!(test_outline.defs[0].kind, "deftest");
-    assert_eq!(test_outline.defs[0].name, "inc-val-test");
-    assert!(
-        outline_namespace(root, &cfg, "no.such.ns")
-            .unwrap()
-            .is_none()
-    );
-
-    // CLI: compact text output and JSON
-    let bin = env!("CARGO_BIN_EXE_cljember");
-    let out = Command::new(bin)
-        .args(["code", "outline", "--ns", "demo.core", "--output", "text"])
-        .arg("--project-dir")
-        .arg(root)
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        text.starts_with("demo.core src/demo/core.clj 23L\n"),
-        "{text}"
-    );
-    assert!(text.contains("L4-8 defn inc-val [x]\n"), "{text}");
-    assert!(
-        text.contains("L10-12 defn multi ([x] [x opts])\n"),
-        "{text}"
-    );
-    assert!(
-        !text.contains('+') || !text.contains("+--"),
-        "no ASCII boxes"
-    );
-
-    let out = Command::new(bin)
-        .args(["code", "outline", "--file", "src/demo/proto.cljc"])
-        .arg("--project-dir")
-        .arg(root)
-        .output()
-        .unwrap();
-    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(j["Namespace"], "demo.proto");
-    assert_eq!(j["Defs"][3]["Dispatch"], "::circle");
-
-    let missing = Command::new(bin)
-        .args(["code", "outline", "--ns", "no.such.ns"])
-        .arg("--project-dir")
-        .arg(root)
-        .output()
-        .unwrap();
-    assert_eq!(missing.status.code(), Some(254));
-    let neither = Command::new(bin)
-        .args(["code", "outline"])
-        .output()
-        .unwrap();
-    assert_eq!(neither.status.code(), Some(252));
+fn intel_cfg(root: &Path) -> cljember::deps_edn::ProjectConfig {
+    resolve_project_config(root, &[], &[]).unwrap()
 }
 
 #[test]
-fn code_show_def_batches_symbols_and_protocol_methods() {
+fn clj_kondo_exports_do_not_shadow_src_namespaces() {
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("resources/clj-kondo.exports/demo/demo")).unwrap();
+    fs::create_dir_all(root.join("resources/demo")).unwrap();
+    fs::write(root.join("deps.edn"), r#"{:paths ["src" "resources"]}"#).unwrap();
+    fs::write(
+        root.join("src/demo/core.clj"),
+        "(ns demo.core)\n(defn real-fn \"The real one.\" [x] (inc x))\n(defn caller [] (real-fn 1))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("resources/clj-kondo.exports/demo/demo/core.clj"),
+        "(ns demo.core)\n(defn stub-fn [])\n",
+    )
+    .unwrap();
+    // A plain duplicate under `resources/` (alphabetically before `src/`) must rank after src.
+    fs::write(
+        root.join("resources/demo/core.clj"),
+        "(ns demo.core)\n(defn dup-fn [])\n",
+    )
+    .unwrap();
+    let cfg = intel_cfg(root);
+    let intel = scan_project(root, &cfg).unwrap();
+    assert!(
+        intel
+            .files
+            .iter()
+            .all(|f| !f.rel_path.contains("clj-kondo.exports")),
+        "kondo export stubs are skipped"
+    );
+    assert_eq!(
+        intel.file_for_ns("demo.core").unwrap().rel_path,
+        "src/demo/core.clj"
+    );
+    let ctx = render_repo_context(root, &cfg, &intel, 4000);
+    assert!(ctx.contains("demo.core (src/demo/core.clj, 3L)"), "{ctx}");
+    assert!(!ctx.contains("resources/demo/core.clj"), "{ctx}");
+
+    let ns_slice = slice_in(
+        &intel,
+        &SliceOptions {
+            ns_prefix: Some("demo.core".to_string()),
+            max_defs: 10,
+            max_bytes: 24576,
+            depth: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let names: Vec<&str> = ns_slice.graph.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, vec!["real-fn", "caller"]);
+    assert!(ns_slice.graph.iter().all(|n| n.file == "src/demo/core.clj"));
+
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let out = Command::new(bin)
+        .args(["code", "slice", "--symbols", "demo.core/real-fn"])
+        .arg("--project-dir")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["Graph"][0]["File"], "src/demo/core.clj");
+    assert_eq!(j["Graph"][0]["Callers"][0], "demo.core/caller");
+    let stub = Command::new(bin)
+        .args(["code", "slice", "--symbols", "demo.core/stub-fn"])
+        .arg("--project-dir")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(stub.status.code(), Some(254));
+}
+
+const FLOW_SRC: &str = r#"(ns demo.flow
+  (:require [demo.core :as c]))
+
+(defn make [x]
+  {:callstack [x] :depth 0})
+
+(defn push [ctx f]
+  (-> ctx
+      (update :callstack conj f)
+      (assoc :last f)))
+
+(defn deep [ctx]
+  (assoc-in ctx [:frame :callstack] []))
+
+(defn top [ctx]
+  (first (:callstack ctx)))
+
+(defn size [{:keys [callstack]}]
+  (count callstack))
+
+(defn size2 [ctx]
+  (let [{cs :callstack} ctx] (count cs)))
+
+(defn peek-it [ctx]
+  (get ctx :callstack))
+
+(defn path [ctx]
+  (get-in ctx [:callstack 0]))
+
+(defn thread [ctx]
+  (-> ctx :callstack first))
+
+(defmulti handle :type)
+
+(defmethod handle :callstack [m] (dissoc m :callstack))
+
+(defn route [k]
+  (case k
+    :callstack 1
+    (:other :more) 2
+    3))
+
+(defn same? [k] (= :callstack k))
+
+(defn each [xs] (for [{:keys [callstack]} xs] callstack))
+
+(defn qualified [m]
+  {:demo.flow/callstack 1 ::callstack 2})
+
+(defn qk [{:demo.flow/keys [callstack]}] callstack)
+
+(defn body-vec [x] [x :callstack-not])
+"#;
+
+#[test]
+fn code_trace_key_classifies_writes_reads_dispatches_and_destructuring() {
     let td = TempDir::new().unwrap();
     let root = td.path();
     write_intel_fixture(root);
-    let cfg = resolve_project_config(root, &[], &[]).unwrap();
-
-    let targets: Vec<String> = [
-        "demo.core/inc-val",
-        "-accept",
-        "demo.proto/area:::circle",
-        "area:triangle",
-        "demo.core/missing",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    let r = show_defs(root, &cfg, &targets, 24576).unwrap();
-    assert_eq!(r.status, "OK");
-    assert_eq!(r.not_found, vec!["demo.core/missing".to_string()]);
-    let locs: Vec<&str> = r.defs.iter().map(|d| d.location.as_str()).collect();
-    assert_eq!(
-        locs,
-        vec![
-            "src/demo/core.clj:L4-L8 (demo.core/inc-val [defn])",
-            "src/demo/proto.cljc:L3-L6 (demo.proto/Visitor [defprotocol])",
-            "src/demo/proto.cljc:L12-L13 (demo.proto/area ::circle [defmethod])",
-            "src/demo/user.clj:L8-L8 (demo.proto/area :triangle [defmethod])",
-        ]
-    );
-    // Exact verbatim balanced S-expressions (a `)` inside the docstring does not end the form).
-    let inc = &r.defs[0].source;
-    assert!(CORE_SRC.contains(inc.as_str()));
-    assert!(inc.starts_with("(defn inc-val") && inc.ends_with("(+ x 1))"));
-    assert_eq!(
-        r.defs[2].source,
-        "(defmethod area ::circle [{:keys [r]}]\n  (* 3 r r))"
-    );
-
-    // Byte cap: later matches are listed as omitted rather than cut mid-form silently.
-    let capped = show_defs(root, &cfg, &targets, 200).unwrap();
-    assert!(!capped.omitted.is_empty());
-    let total: usize = capped
-        .defs
+    fs::write(root.join("src/demo/flow.clj"), FLOW_SRC).unwrap();
+    fs::write(
+        root.join("test/demo/flow_test.clj"),
+        "(ns demo.flow-test (:require [clojure.test :refer [deftest is]]))\n(deftest t (is (= 1 (:callstack {:callstack 1}))))\n",
+    )
+    .unwrap();
+    let cfg = intel_cfg(root);
+    let opts = |key: &str| TraceKeyOptions {
+        key: key.to_string(),
+        limit: 60,
+        max_bytes: 24576,
+        ..Default::default()
+    };
+    let t = std::time::Instant::now();
+    let r = trace_key(root, &cfg, &opts(":callstack")).unwrap();
+    let elapsed = t.elapsed();
+    let roles: Vec<(&str, &str)> = r
+        .hits
         .iter()
-        .map(|d| d.source.len() + d.location.len())
-        .sum();
-    assert!(total <= 200, "{total}");
+        .map(|h| (h.role.as_str(), h.def_name.as_str()))
+        .collect();
+    assert_eq!(
+        roles,
+        vec![
+            ("write", "make"),
+            ("write", "push"),
+            ("write", "deep"),
+            ("write", "handle :callstack"),
+            ("read", "top"),
+            ("read", "size"),
+            ("read", "size2"),
+            ("read", "peek-it"),
+            ("read", "path"),
+            ("read", "thread"),
+            ("read", "each"),
+            ("dispatch", "handle :callstack"),
+            ("dispatch", "route"),
+            ("other", "same?"),
+        ],
+        "{r:#?}"
+    );
+    assert_eq!(
+        (r.write_count, r.read_count, r.dispatch_count, r.other_count),
+        (4, 7, 2, 1)
+    );
+    assert_eq!(r.total_hits, 14);
+    assert_eq!(r.key, ":callstack");
+    assert!(!r.truncated);
+    assert!(r.hits.iter().all(|h| h.namespace == "demo.flow"));
+    assert!(elapsed.as_millis() < 500, "trace-key took {elapsed:?}");
+    let size = r.hits.iter().find(|h| h.def_name == "size").unwrap();
+    assert_eq!(
+        (size.line, size.snippet.as_str()),
+        (18, "(defn size [{:keys [callstack]}]")
+    );
 
-    // CLI: comma-separated and repeated --symbols, compact text
+    // Bare names normalize to the same keyword; tests are opt-in.
+    let bare = trace_key(root, &cfg, &opts("callstack")).unwrap();
+    assert_eq!(bare.total_hits, 14);
+    let with_tests = trace_key(root, &cfg, &{
+        let mut o = opts(":callstack");
+        o.include_tests = true;
+        o
+    })
+    .unwrap();
+    assert_eq!(with_tests.total_hits, 16);
+    assert!(
+        with_tests
+            .hits
+            .iter()
+            .any(|h| h.namespace == "demo.flow-test")
+    );
+
+    // Qualified keys: `:demo.flow/callstack`, `::callstack`, and `{:demo.flow/keys [..]}`.
+    let q = trace_key(root, &cfg, &opts(":demo.flow/callstack")).unwrap();
+    let q_roles: Vec<(&str, &str)> = q
+        .hits
+        .iter()
+        .map(|h| (h.role.as_str(), h.def_name.as_str()))
+        .collect();
+    assert_eq!(q_roles, vec![("write", "qualified"), ("read", "qk")]);
+    assert_eq!(
+        trace_key(root, &cfg, &opts("demo.flow/callstack"))
+            .unwrap()
+            .total_hits,
+        2
+    );
+
+    // Role filter keeps the per-role counts; limit truncates.
+    let w = trace_key(root, &cfg, &{
+        let mut o = opts(":callstack");
+        o.role = Some(KeyRole::Write);
+        o
+    })
+    .unwrap();
+    assert_eq!(w.hits.len(), 4);
+    assert!(w.hits.iter().all(|h| h.role == "write"));
+    assert_eq!(w.read_count, 7);
+    let lim = trace_key(root, &cfg, &{
+        let mut o = opts(":callstack");
+        o.limit = 2;
+        o
+    })
+    .unwrap();
+    assert_eq!(lim.hits.len(), 2);
+    assert!(lim.truncated);
+    let ns = trace_key(root, &cfg, &{
+        let mut o = opts(":callstack");
+        o.ns_prefix = Some("demo.core".to_string());
+        o
+    })
+    .unwrap();
+    assert_eq!(ns.total_hits, 0);
+
+    let text = render_trace_key_text(&r);
+    assert!(
+        text.starts_with("# trace-key :callstack | 14 hits (write 4, read 7, dispatch 2, other 1)")
+    );
+    assert!(text.contains("\n## write (4)\ndemo.flow/make (src/demo/flow.clj:L4-L5)\n  L5: {:callstack [x] :depth 0})\n"), "{text}");
+    assert!(
+        text.contains(
+            "\n## dispatch (2)\ndemo.flow/handle :callstack (src/demo/flow.clj:L35-L35)\n  L35: "
+        ),
+        "{text}"
+    );
+
     let bin = env!("CARGO_BIN_EXE_cljember");
     let out = Command::new(bin)
         .args([
             "code",
-            "show-def",
-            "--symbols",
-            "demo.core/inc-val,demo.core/answer",
-            "--symbols",
-            "demo.proto/Point",
+            "trace-key",
+            "--key",
+            ":callstack",
+            "--role",
+            "read",
             "--output",
             "text",
         ])
@@ -1345,147 +1510,320 @@ fn code_show_def_batches_symbols_and_protocol_methods() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        text.contains(";; src/demo/core.clj:L16-L16 (demo.core/answer [def])\n(def answer 42)\n")
-    );
-    assert!(text.contains("(defrecord Point [x y]"));
-    assert!(text.contains("(defn inc-val"));
-
-    let none = Command::new(bin)
-        .args(["code", "show-def", "--symbols", "nope/nothing"])
+    let t = String::from_utf8_lossy(&out.stdout);
+    assert!(t.contains("## read (7)") && !t.contains("## write"), "{t}");
+    let out = Command::new(bin)
+        .args(["code", "trace-key", "--key", "callstack"])
         .arg("--project-dir")
         .arg(root)
         .output()
         .unwrap();
-    assert_eq!(none.status.code(), Some(254));
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["Key"], ":callstack");
+    assert_eq!(j["WriteCount"], 4);
+    assert_eq!(j["Hits"][0]["Role"], "write");
+    assert_eq!(j["Hits"][0]["DefName"], "make");
+    assert!(j["Hits"][0].get("DefStartLine").is_none());
+    let bad = Command::new(bin)
+        .args(["code", "trace-key", "--key", ":"])
+        .arg("--project-dir")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(252));
 }
 
 #[test]
-fn code_find_refs_resolves_aliases_refers_defmethods_and_impls() {
+fn code_slice_bundles_cross_file_call_graph_defs_and_tests() {
     let td = TempDir::new().unwrap();
     let root = td.path();
     write_intel_fixture(root);
-    let cfg = resolve_project_config(root, &[], &[]).unwrap();
-
-    let hits = |sym: &str| -> Vec<(String, String, usize, String)> {
-        find_refs(root, &cfg, sym, 60)
-            .unwrap()
-            .refs
-            .into_iter()
-            .map(|h| (h.kind, h.file, h.line, h.enclosing_def))
-            .collect()
-    };
-    let s = |k: &str, f: &str, l: usize, e: &str| (k.to_string(), f.to_string(), l, e.to_string());
-
-    assert_eq!(
-        hits("demo.core/inc-val"),
-        vec![
-            s("def", "src/demo/core.clj", 4, "defn inc-val"),
-            s("ref", "src/demo/core.clj", 12, "defn multi"),
-            s("ref", "src/demo/other.clj", 2, "ns"),
-            s("ref", "src/demo/other.clj", 4, "defn helper"),
-            s("ref", "src/demo/user.clj", 6, "defn run"),
-            s("ref", "test/demo/core_test.clj", 7, "deftest inc-val-test"),
-        ]
-    );
-    // Bare names resolve to their defining namespace.
-    assert_eq!(hits("inc-val"), hits("demo.core/inc-val"));
-
-    assert_eq!(
-        hits("demo.proto/-accept"),
-        vec![
-            s("def", "src/demo/proto.cljc", 5, "defprotocol Visitor"),
-            s("impl", "src/demo/core.clj", 20, "extend-type String"),
-            s("impl", "src/demo/proto.cljc", 17, "defrecord Point"),
-        ]
-    );
-    assert_eq!(
-        hits("demo.proto/area"),
-        vec![
-            s("def", "src/demo/proto.cljc", 8, "defmulti area"),
-            s(
-                "defmethod",
-                "src/demo/proto.cljc",
-                10,
-                "defmethod area :square"
-            ),
-            s(
-                "defmethod",
-                "src/demo/proto.cljc",
-                12,
-                "defmethod area ::circle"
-            ),
-            s(
-                "defmethod",
-                "src/demo/user.clj",
-                8,
-                "defmethod area :triangle"
-            ),
-        ]
-    );
-    // `::circle`, `::p/circle` and `:demo.proto/circle` are the same keyword.
-    let kw: Vec<(String, usize)> = hits(":demo.proto/circle")
-        .into_iter()
-        .map(|(_, f, l, _)| (f, l))
-        .collect();
-    assert_eq!(
-        kw,
-        vec![
-            ("src/demo/core.clj".to_string(), 23),
-            ("src/demo/proto.cljc".to_string(), 12),
-            ("src/demo/user.clj".to_string(), 10),
-        ]
-    );
-    // `dc/inc-val` must not match a same-named var in an unrelated namespace.
+    fs::write(
+        root.join("test/demo/user_test.clj"),
+        "(ns demo.user-test (:require [clojure.test :refer [deftest is]] [demo.core :refer [inc-val]]))\n(deftest refer-test (is (= 2 (inc-val 1))))\n(deftest unrelated-test (is (= :inc-val :inc-val)))\n",
+    )
+    .unwrap();
     fs::write(
         root.join("src/demo/shadow.clj"),
-        "(ns demo.shadow)\n(defn inc-val [y] y)\n(defn z [] (inc-val 1))\n",
+        "(ns demo.shadow)\n(defn opts [] {})\n(defn answer [] 1)\n(defn h [] 2)\n(defn g [opts {:keys [answer]}] (let [[x] opts] (fn [y] (+ x y answer (h)))))\n",
     )
     .unwrap();
-    assert!(
-        hits("demo.core/inc-val")
-            .iter()
-            .all(|(_, f, _, _)| f != "src/demo/shadow.clj")
-    );
-    // A plain defn sharing a name with an impl method is not matched by unrelated impls.
+    // One large file with many strong hits and a second file with one strong hit.
+    let big: String = (0..8)
+        .map(|i| {
+            format!(
+                "(defn parse-token-{i}\n  \"Parse one token.\"\n  [s]\n  (str \"token\" s {i}))\n\n"
+            )
+        })
+        .collect();
     fs::write(
-        root.join("src/demo/plain.clj"),
-        "(ns demo.plain)\n(defn -validate [x] x)\n",
+        root.join("src/demo/big.clj"),
+        format!("(ns demo.big)\n\n{big}"),
     )
     .unwrap();
+    fs::write(
+        root.join("src/demo/lexer.clj"),
+        "(ns demo.lexer)\n(defn lex [s] (re-seq #\"\\w+\" s))\n(defn tokenize-and-parse [s] (map str (lex s)))\n",
+    )
+    .unwrap();
+    let giant_body: String = (0..300).map(|i| format!("  (println {i})\n")).collect();
+    fs::write(
+        root.join("src/demo/huge.clj"),
+        format!("(ns demo.huge)\n(defn giant []\n{giant_body})\n(defn small [] (giant))\n"),
+    )
+    .unwrap();
+    let cfg = intel_cfg(root);
+    let intel = scan_project(root, &cfg).unwrap();
+    let base = SliceOptions {
+        depth: 1,
+        max_defs: 10,
+        max_bytes: 24576,
+        with_tests: true,
+        ..Default::default()
+    };
+    let syms = |s: &[&str]| SliceOptions {
+        symbols: s.iter().map(|x| x.to_string()).collect(),
+        ..base.clone()
+    };
+
+    // --symbols: cross-file callees through an alias and a :refer, sources bundled.
+    let r = slice_in(&intel, &syms(&["demo.user/run"])).unwrap();
+    assert_eq!(r.status, "OK");
+    assert_eq!(r.graph.len(), 1);
     assert_eq!(
-        hits("demo.plain/-validate"),
-        vec![s("def", "src/demo/plain.clj", 2, "defn -validate")]
+        r.graph[0].callees,
+        vec![
+            "demo.core/inc-val".to_string(),
+            "demo.other/helper".to_string()
+        ]
     );
-    let capped = find_refs(root, &cfg, "demo.core/inc-val", 2).unwrap();
-    assert!(capped.truncated && capped.refs.len() == 2 && capped.total == 6);
+    assert!(r.graph[0].callers.is_empty());
+    let defs: Vec<(&str, &str)> = r
+        .defs
+        .iter()
+        .map(|d| (d.relation.as_str(), d.name.as_str()))
+        .collect();
+    assert_eq!(
+        defs,
+        vec![("seed", "run"), ("callee", "inc-val"), ("callee", "helper")]
+    );
+    assert!(r.defs[1].source.contains("(+ x 1)"));
+
+    // Callers across files (alias, :refer, same ns) and related deftests (counterpart first;
+    // a keyword `:inc-val` is not a reference).
+    let r = slice_in(&intel, &syms(&["demo.core/inc-val"])).unwrap();
+    let callers: BTreeSet<&str> = r.graph[0].callers.iter().map(String::as_str).collect();
+    assert_eq!(
+        callers,
+        BTreeSet::from(["demo.core/multi", "demo.user/run", "demo.other/helper"])
+    );
+    let tests: Vec<&str> = r.tests.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(tests, vec!["inc-val-test", "refer-test"]);
+    assert!(r.tests.iter().all(|t| t.relation == "test"));
+    let no_tests = slice_in(
+        &intel,
+        &SliceOptions {
+            with_tests: false,
+            ..syms(&["demo.core/inc-val"])
+        },
+    )
+    .unwrap();
+    assert!(no_tests.tests.is_empty());
+
+    // Shadowed params/locals are not callees; self-references are not callees.
+    let r = slice_in(&intel, &syms(&["demo.shadow/g"])).unwrap();
+    assert_eq!(r.graph[0].callees, vec!["demo.shadow/h".to_string()]);
+    let r = slice_in(&intel, &syms(&["demo.core/multi"])).unwrap();
+    assert_eq!(r.graph[0].callees, vec!["demo.core/inc-val".to_string()]);
+
+    // defmethods are callers of their defmulti; records and extend-type impls of a protocol.
+    let r = slice_in(&intel, &syms(&["demo.proto/area"])).unwrap();
+    let area = r.graph.iter().find(|n| n.kind == "defmulti").unwrap();
+    assert!(
+        area.callers
+            .contains(&"demo.proto/area :triangle".to_string()),
+        "{area:?}"
+    );
+    assert!(
+        area.callers
+            .contains(&"demo.proto/area :square".to_string())
+    );
+    let r = slice_in(&intel, &syms(&["demo.proto/Visitor"])).unwrap();
+    assert!(
+        r.graph[0].callers.contains(&"demo.proto/Point".to_string()),
+        "{r:?}"
+    );
+    assert!(
+        r.graph[0]
+            .callers
+            .contains(&"demo.core:(extend-type String)".to_string()),
+        "{:?}",
+        r.graph[0].callers
+    );
+
+    // --query: one large file cannot crowd out a second file with a strong hit.
+    let q = slice_in(
+        &intel,
+        &SliceOptions {
+            query: Some("parse token".to_string()),
+            max_defs: 4,
+            with_tests: false,
+            ..base.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(q.terms, vec!["parse", "token"]);
+    assert_eq!(q.graph.len(), 4);
+    assert!(q.total_matched >= 9);
+    assert!(q.truncated);
+    let files: Vec<&str> = q.graph.iter().map(|n| n.file.as_str()).collect();
+    assert_eq!(
+        files.iter().filter(|f| **f == "src/demo/big.clj").count(),
+        3,
+        "{files:?}"
+    );
+    assert!(files.contains(&"src/demo/lexer.clj"), "{files:?}");
+    let lexer = q
+        .graph
+        .iter()
+        .find(|n| n.name == "tokenize-and-parse")
+        .unwrap();
+    assert_eq!(lexer.callees, vec!["demo.lexer/lex".to_string()]);
+
+    // --query scoped by --ns; `:kw` terms are matched as text.
+    let scoped = slice_in(
+        &intel,
+        &SliceOptions {
+            query: Some(":inc".to_string()),
+            ns_prefix: Some("demo.other".to_string()),
+            ..base.clone()
+        },
+    )
+    .unwrap();
+    let names: Vec<&str> = scoped.graph.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, vec!["helper"]);
+
+    // --ns alone: the namespace's definitions with signatures; bodies by relevance.
+    let ns = slice_in(
+        &intel,
+        &SliceOptions {
+            ns_prefix: Some("demo.core".to_string()),
+            with_tests: false,
+            ..base.clone()
+        },
+    )
+    .unwrap();
+    let names: Vec<&str> = ns.graph.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, vec!["inc-val", "multi", "twice", "answer", "use-kw"]);
+    assert_eq!(ns.total_matched, 5);
+    assert_eq!(ns.graph[0].params, "[x]");
+    assert_eq!(ns.defs[0].name, "inc-val");
+
+    // Oversized definitions are cut at a line boundary with the full range noted.
+    let huge = slice_in(
+        &intel,
+        &SliceOptions {
+            max_bytes: 6000,
+            ..syms(&["demo.huge/small"])
+        },
+    )
+    .unwrap();
+    let giant = huge.defs.iter().find(|d| d.name == "giant").unwrap();
+    assert_eq!(giant.relation, "callee");
+    assert!(giant.truncated);
+    assert!(giant.source.len() <= 2048, "{}", giant.source.len());
+    assert!(
+        giant.source.ends_with(";; ... [truncated, full L2-L303]"),
+        "{}",
+        giant.source
+    );
+    assert!(huge.truncated);
+
+    // Text output: compact call graph first, then sources, then tests.
+    let text = render_slice_text(&slice_in(&intel, &syms(&["demo.user/run"])).unwrap());
+    assert!(
+        text.starts_with("# slice symbols=demo.user/run | matched 1, graph 1, defs 3, tests 0\n"),
+        "{text}"
+    );
+    assert!(text.contains("## Call Graph\ndemo.user/run (src/demo/user.clj:L6-L6) [x] | calls: demo.core/inc-val, demo.other/helper | called-by: -\n"), "{text}");
+    assert!(
+        text.contains(
+            "## Definitions\n;; demo.user/run (src/demo/user.clj:L6-L6) defn\n(defn run [x]"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(";; demo.core/inc-val (src/demo/core.clj:L4-L8) defn [callee]\n"),
+        "{text}"
+    );
+    assert!(!text.contains('│') && !text.contains("+---"));
 
     let bin = env!("CARGO_BIN_EXE_cljember");
     let out = Command::new(bin)
         .args([
             "code",
-            "find-refs",
-            "--symbol",
+            "slice",
+            "--symbols",
             "demo.core/inc-val",
             "--output",
-            "table",
+            "text",
         ])
         .arg("--project-dir")
         .arg(root)
         .output()
         .unwrap();
     assert!(out.status.success());
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        text.starts_with("6 refs to demo.core/inc-val (demo.core)\n"),
-        "{text}"
+    let t = String::from_utf8_lossy(&out.stdout);
+    let (g, d, ts) = (
+        t.find("## Call Graph").unwrap(),
+        t.find("## Definitions").unwrap(),
+        t.find("## Related Tests").unwrap(),
     );
-    assert!(
-        text.contains(
-            "ref src/demo/user.clj:6 [defn run] (defn run [x] (dc/inc-val (helper x)))\n"
-        )
-    );
+    assert!(g < d && d < ts, "{t}");
+    let out = Command::new(bin)
+        .args([
+            "code",
+            "slice",
+            "--query",
+            "parse token",
+            "--max-defs",
+            "4",
+            "--no-tests",
+        ])
+        .arg("--project-dir")
+        .arg(root)
+        .output()
+        .unwrap();
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["Query"], "parse token");
+    assert_eq!(j["Graph"].as_array().unwrap().len(), 4);
+    for k in ["Terms", "TotalMatched", "Truncated", "Defs", "Tests"] {
+        assert!(j.get(k).is_some(), "missing {k}");
+    }
+    for k in [
+        "Namespace",
+        "Name",
+        "Kind",
+        "Params",
+        "File",
+        "StartLine",
+        "EndLine",
+        "Score",
+        "Callees",
+        "Callers",
+    ] {
+        assert!(j["Graph"][0].get(k).is_some(), "missing Graph.{k}");
+    }
+    let nf = Command::new(bin)
+        .args(["code", "slice", "--symbols", "nope/nothing"])
+        .arg("--project-dir")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(nf.status.code(), Some(254));
+    let nfj: serde_json::Value = serde_json::from_slice(&nf.stdout).unwrap();
+    assert_eq!(nfj["Status"], "NOT_FOUND");
+    assert_eq!(nfj["NotFound"][0], "nope/nothing");
 }
 
 #[test]
@@ -1553,7 +1891,20 @@ fn repl_warm_up_context_emits_compact_repo_map_quickly() {
         .arg(root)
         .output();
     assert!(best.as_millis() < 50, "warm-up --context took {best:?}");
-    assert!(text.starts_with("cljember project map ("), "{text}");
+    assert!(text.starts_with("cljember workflow (5 commands"), "{text}");
+    let map_at = text.find("cljember project map (").unwrap();
+    for cmd in [
+        "1. Explore (1 call, no JVM): `cljember code slice --query",
+        "2. Keyword dataflow (no JVM): `cljember code trace-key --key",
+        "3. Live runtime trace: `cljember repl trace --vars",
+        "4. Warm REPL eval: `cljember repl eval-code --code",
+        "5. Verify (warm nREPL, never cold `clojure -M:test`): `cljember test run-changed",
+    ] {
+        let at = text
+            .find(cmd)
+            .unwrap_or_else(|| panic!("missing {cmd}: {text}"));
+        assert!(at < map_at, "workflow must precede the namespace list");
+    }
     assert!(text.contains("aliases: :test | paths: src,test)"));
     assert!(text.contains("demo.core (src/demo/core.clj, 23L) [test: demo.core-test] — defs: 5\n"));
     assert!(text.contains(
@@ -1563,17 +1914,16 @@ fn repl_warm_up_context_emits_compact_repo_map_quickly() {
         !text.contains("demo.core-test ("),
         "test namespaces are not listed"
     );
-    for cmd in [
+    for removed in [
         "code outline",
         "code show-def",
         "code find-refs",
-        "test run-changed",
-        "repl eval-code",
+        "code search",
     ] {
-        assert!(text.contains(cmd), "missing {cmd}");
+        assert!(!text.contains(removed), "stale {removed}");
     }
     assert!(text.contains("warm nREPL: ") || text.contains("warm nREPL unavailable"));
-    assert!(text.chars().count() <= 3500);
+    assert!(text.chars().count() <= 4000);
 
     // JSON output is a Claude Code SessionStart hook object.
     let (out, _) = run("json");
@@ -1631,6 +1981,12 @@ fn repl_warm_up_context_emits_compact_repo_map_quickly() {
     assert!(
         big.contains("demo.core (src/demo/core.clj"),
         "most-depended ns prioritized"
+    );
+    assert!(big.starts_with("cljember workflow (5 commands"), "{big}");
+    // Hub namespaces list their key public defs on large repos.
+    assert!(
+        big.contains("defs: 5 (top: inc-val, multi, "),
+        "hub ns lists top defs: {big}"
     );
 }
 
@@ -1790,361 +2146,6 @@ fn pre_bash_hook_redirects_cold_test_runners_only() {
 // ---------------------------------------------------------------------------------------------
 // v0.4: callee expansion, search, structural edits, post-edit hook, smart scope, preload
 // ---------------------------------------------------------------------------------------------
-
-#[test]
-fn code_show_def_depth_includes_callees_and_related_tests() {
-    let td = TempDir::new().unwrap();
-    let root = td.path();
-    write_intel_fixture(root);
-    fs::write(
-        root.join("test/demo/user_test.clj"),
-        "(ns demo.user-test (:require [clojure.test :refer [deftest is]] [demo.core :refer [inc-val]]))\n(deftest refer-test (is (= 2 (inc-val 1))))\n(deftest unrelated-test (is (= :inc-val :inc-val)))\n",
-    )
-    .unwrap();
-    let cfg = resolve_project_config(root, &[], &[]).unwrap();
-    let opts = |depth, with_tests| ShowDefOptions {
-        max_bytes: 32768,
-        depth,
-        with_tests,
-    };
-
-    // depth 1: `run` calls `dc/inc-val` (alias) and `helper` (:refer from demo.other).
-    let r = show_defs_with(root, &cfg, &["demo.user/run".to_string()], &opts(1, false)).unwrap();
-    let rel: Vec<(&str, &str)> = r
-        .defs
-        .iter()
-        .map(|d| (d.relation.as_str(), d.location.as_str()))
-        .collect();
-    assert_eq!(
-        rel,
-        vec![
-            ("primary", "src/demo/user.clj:L6-L6 (demo.user/run [defn])"),
-            (
-                "callee",
-                "src/demo/core.clj:L4-L8 (demo.core/inc-val [defn])"
-            ),
-            (
-                "callee",
-                "src/demo/other.clj:L4-L4 (demo.other/helper [defn])"
-            ),
-        ]
-    );
-
-    // depth 2 deduplicates (`helper` -> `inc-val` is already included); depth is capped at 2.
-    let r2 = show_defs_with(root, &cfg, &["demo.user/run".to_string()], &opts(5, false)).unwrap();
-    assert_eq!(r2.defs.len(), 3);
-
-    // A parameter or let-local shadowing a same-namespace def is not a callee.
-    fs::write(
-        root.join("src/demo/shadow.clj"),
-        "(ns demo.shadow)\n(defn opts [] {})\n(defn answer [] 1)\n(defn h [] 2)\n(defn g [opts {:keys [answer]}] (let [[x] opts] (fn [y] (+ x y answer (h)))))\n",
-    )
-    .unwrap();
-    let rs = show_defs_with(root, &cfg, &["demo.shadow/g".to_string()], &opts(1, false)).unwrap();
-    let names: Vec<&str> = rs.defs.iter().map(|d| d.name.as_str()).collect();
-    assert_eq!(names, vec!["g", "h"]);
-
-    // `multi` calls itself and `inc-val` (same namespace); self-references are not callees.
-    let r3 = show_defs_with(
-        root,
-        &cfg,
-        &["demo.core/multi".to_string()],
-        &opts(1, false),
-    )
-    .unwrap();
-    let names: Vec<(&str, &str)> = r3
-        .defs
-        .iter()
-        .map(|d| (d.relation.as_str(), d.name.as_str()))
-        .collect();
-    assert_eq!(names, vec![("primary", "multi"), ("callee", "inc-val")]);
-
-    // --with-tests: deftests referencing the symbol (alias or :refer), counterpart ns first;
-    // a keyword `:inc-val` is not a reference.
-    let rt = show_defs_with(
-        root,
-        &cfg,
-        &["demo.core/inc-val".to_string()],
-        &opts(0, true),
-    )
-    .unwrap();
-    let tests: Vec<(&str, &str)> = rt
-        .defs
-        .iter()
-        .map(|d| (d.relation.as_str(), d.target.as_str()))
-        .collect();
-    assert_eq!(
-        tests,
-        vec![
-            ("primary", "demo.core/inc-val"),
-            ("test", "demo.core-test/inc-val-test"),
-            ("test", "demo.user-test/refer-test"),
-        ]
-    );
-
-    // Text output tags callees and tests; JSON carries `Relation`.
-    let bin = env!("CARGO_BIN_EXE_cljember");
-    let out = Command::new(bin)
-        .args([
-            "code",
-            "show-def",
-            "--symbols",
-            "demo.user/run",
-            "--depth",
-            "1",
-            "--with-tests",
-            "--output",
-            "text",
-        ])
-        .arg("--project-dir")
-        .arg(root)
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.starts_with(";; src/demo/user.clj:L6-L6 (demo.user/run [defn])\n"));
-    assert!(text.contains(";; # callee src/demo/core.clj:L4-L8 (demo.core/inc-val [defn])\n"));
-    assert!(text.contains(";; # callee src/demo/other.clj:L4-L4 (demo.other/helper [defn])\n"));
-    let json = Command::new(bin)
-        .args([
-            "code",
-            "show-def",
-            "--symbols",
-            "demo.user/run",
-            "--depth",
-            "1",
-        ])
-        .arg("--project-dir")
-        .arg(root)
-        .output()
-        .unwrap();
-    let j: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
-    assert_eq!(j["Defs"][0]["Relation"], "primary");
-    assert_eq!(j["Defs"][1]["Relation"], "callee");
-
-    // max_bytes still bounds the expanded output.
-    let capped = show_defs_with(root, &cfg, &["demo.user/run".to_string()], &{
-        let mut o = opts(1, false);
-        o.max_bytes = 150;
-        o
-    })
-    .unwrap();
-    assert!(!capped.omitted.is_empty());
-}
-
-#[test]
-fn code_search_ranks_name_symbol_doc_body() {
-    let td = TempDir::new().unwrap();
-    let root = td.path();
-    write_intel_fixture(root);
-    let cfg = resolve_project_config(root, &[], &[]).unwrap();
-    let search = |q: &str, ns: Option<&str>, kind: Option<&str>| {
-        search_defs(
-            root,
-            &cfg,
-            &SearchOptions {
-                query: q.to_string(),
-                ns_prefix: ns.map(String::from),
-                kind: kind.map(String::from),
-                limit: 30,
-            },
-        )
-        .unwrap()
-    };
-    // Exact name > name substring (case-insensitive) > body.
-    let r = search("INC-VAL", None, None);
-    let hits: Vec<(String, &str)> = r
-        .hits
-        .iter()
-        .map(|h| (format!("{}/{}", h.ns_name, h.name), h.matched.as_str()))
-        .collect();
-    assert_eq!(hits[0], ("demo.core/inc-val".to_string(), "name"));
-    assert_eq!(
-        hits[1],
-        ("demo.core-test/inc-val-test".to_string(), "symbol")
-    );
-    assert!(hits.contains(&("demo.other/helper".to_string(), "body")));
-    assert!(hits.contains(&("demo.user/run".to_string(), "body")));
-    let pos = |n: &str| hits.iter().position(|h| h.0 == n).unwrap();
-    assert!(pos("demo.core-test/inc-val-test") < pos("demo.other/helper"));
-
-    // Docstring match.
-    let r = search("paren in the", None, None);
-    assert_eq!(r.hits.len(), 1);
-    assert_eq!(r.hits[0].name, "inc-val");
-    assert_eq!(r.hits[0].matched, "doc");
-
-    // Qualified `ns/name` substring.
-    let r = search("other/help", None, None);
-    assert_eq!(r.hits[0].name, "helper");
-    assert_eq!(r.hits[0].matched, "symbol");
-
-    // Filters.
-    let r = search("inc-val", Some("demo.other"), None);
-    assert!(r.hits.iter().all(|h| h.ns_name == "demo.other"));
-    let r = search("inc", None, Some("deftest"));
-    assert_eq!(r.hits.len(), 1);
-    assert_eq!(r.hits[0].kind, "deftest");
-
-    // CLI text: `ns/name (file:L1-L2) kind sig` plus a body snippet line.
-    let bin = env!("CARGO_BIN_EXE_cljember");
-    let out = Command::new(bin)
-        .args([
-            "code",
-            "search",
-            "--query",
-            "assoc opts",
-            "--output",
-            "text",
-        ])
-        .arg("--project-dir")
-        .arg(root)
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        text.contains("demo.core/multi (src/demo/core.clj:L10-L12) defn ([x] [x opts])\n"),
-        "{text}"
-    );
-    assert!(
-        text.contains("    | ([x opts] (assoc opts :x (inc-val x))))\n"),
-        "{text}"
-    );
-    let limited = Command::new(bin)
-        .args(["code", "search", "--query", "inc", "--limit", "1"])
-        .arg("--project-dir")
-        .arg(root)
-        .output()
-        .unwrap();
-    let j: serde_json::Value = serde_json::from_slice(&limited.stdout).unwrap();
-    assert_eq!(j["Hits"].as_array().unwrap().len(), 1);
-    assert_eq!(j["Truncated"], true);
-}
-
-#[test]
-fn code_replace_def_validates_before_atomic_write() {
-    use std::os::unix::fs::PermissionsExt;
-    let td = TempDir::new().unwrap();
-    let root = td.path();
-    write_intel_fixture(root);
-    let core = root.join("src/demo/core.clj");
-    fs::set_permissions(&core, fs::Permissions::from_mode(0o640)).unwrap();
-    let bin = env!("CARGO_BIN_EXE_cljember");
-    let replace = |symbol: &str, code: &str, extra: &[&str]| {
-        Command::new(bin)
-            .args(["code", "replace-def", "--symbol", symbol, "--code", code])
-            .args(extra)
-            .arg("--project-dir")
-            .arg(root)
-            .output()
-            .unwrap()
-    };
-
-    // Valid edit: only the target form changes; permissions are preserved.
-    let out = replace(
-        "demo.core/inc-val",
-        "(defn inc-val\n  \"Increment.\"\n  [x]\n  (+ x 2))\n",
-        &[],
-    );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(j["Status"], "OK");
-    assert_eq!(j["File"], "src/demo/core.clj");
-    assert_eq!(j["OldLines"], "L4-L8");
-    assert_eq!(j["NewLines"], "L4-L7");
-    let after = fs::read_to_string(&core).unwrap();
-    assert_eq!(
-        after,
-        CORE_SRC.replace(
-            "(defn inc-val\n  \"Increment (with a ) paren in the docstring).\"\n  {:added \"1.0\"}\n  [x]\n  (+ x 1))",
-            "(defn inc-val\n  \"Increment.\"\n  [x]\n  (+ x 2))"
-        )
-    );
-    assert_eq!(
-        fs::metadata(&core).unwrap().permissions().mode() & 0o777,
-        0o640
-    );
-    let leftovers: Vec<_> = fs::read_dir(root.join("src/demo"))
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-        .collect();
-    assert!(leftovers.is_empty());
-
-    // Unbalanced replacement: exit 254, exact position, file untouched.
-    let before = fs::read_to_string(&core).unwrap();
-    let bad = replace("demo.core/answer", "(def answer\n  (inc 41)", &[]);
-    assert_eq!(bad.status.code(), Some(254));
-    let err = String::from_utf8_lossy(&bad.stderr);
-    assert!(err.contains("unclosed `(` opened at 1:1"), "{err}");
-    assert!(err.contains("balance: ( 2 vs ) 1"), "{err}");
-    assert_eq!(fs::read_to_string(&core).unwrap(), before);
-
-    // Extra closing delimiter is reported with its position.
-    let bad2 = replace("demo.core/answer", "(def answer 42))", &[]);
-    assert_eq!(bad2.status.code(), Some(254));
-    assert!(String::from_utf8_lossy(&bad2.stderr).contains("unmatched `)` at 1:16"));
-    assert_eq!(fs::read_to_string(&core).unwrap(), before);
-
-    // A `)` inside a string or char literal is not a delimiter.
-    let ok = replace("demo.core/answer", "(def answer (str \")\" \\) 42))", &[]);
-    assert!(
-        ok.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ok.stderr)
-    );
-
-    // Missing and ambiguous symbols are refused with candidates.
-    fs::write(
-        root.join("src/demo/other2.clj"),
-        "(ns demo.other2)\n(defn run [x] x)\n",
-    )
-    .unwrap();
-    let missing = replace("demo.core/nope", "(defn nope [])", &[]);
-    assert_eq!(missing.status.code(), Some(254));
-    let amb = replace("run", "(defn run [x] (inc x))", &[]);
-    assert_eq!(amb.status.code(), Some(254));
-    let amb_err = String::from_utf8_lossy(&amb.stderr);
-    assert!(amb_err.contains("ambiguous"), "{amb_err}");
-    assert!(amb_err.contains("src/demo/other2.clj:L2-L2 (demo.other2/run [defn])"));
-    assert!(amb_err.contains("src/demo/user.clj:L6-L6 (demo.user/run [defn])"));
-    let by_file = replace(
-        "run",
-        "(defn run [x] (inc x))",
-        &["--file", "src/demo/other2.clj"],
-    );
-    assert!(by_file.status.success());
-    assert_eq!(
-        fs::read_to_string(root.join("src/demo/other2.clj")).unwrap(),
-        "(ns demo.other2)\n(defn run [x] (inc x))\n"
-    );
-
-    // `ns/multi:dispatch` targets one defmethod; code from a file:// path.
-    let code_file = root.join("circle.clj");
-    fs::write(
-        &code_file,
-        "(defmethod area ::circle [{:keys [r]}]\n  (* 31416/10000 r r))\n",
-    )
-    .unwrap();
-    let dm = replace(
-        "demo.proto/area:::circle",
-        &format!("file://{}", code_file.display()),
-        &[],
-    );
-    assert!(
-        dm.status.success(),
-        "{}",
-        String::from_utf8_lossy(&dm.stderr)
-    );
-    let proto = fs::read_to_string(root.join("src/demo/proto.cljc")).unwrap();
-    assert!(proto.contains("(* 31416/10000 r r))"));
-    assert!(proto.contains("(defmethod area :square [{:keys [s]}] (* s s))"));
-}
 
 #[test]
 fn post_edit_hook_reports_only_clojure_syntax_errors() {
@@ -3226,4 +3227,271 @@ fn end_to_end_live_removed_cross_ns_defmethod_is_removed() {
     );
     let j2: serde_json::Value = serde_json::from_slice(&run2.stdout).unwrap();
     assert_eq!(j2["Status"], "OK", "expected OK after removal: {j2}");
+}
+
+#[test]
+fn end_to_end_live_repl_trace_records_calls_args_returns_and_exceptions() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let _guard = StopGuard {
+        bin,
+        runtime: runtime.path(),
+        pdir,
+    };
+    let run = |args: &[&str]| {
+        let out = Command::new(bin)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .args(args)
+            .arg("--project-dir")
+            .arg(pdir)
+            .output()
+            .unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "bad json ({e}) for {args:?}:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code(), j)
+    };
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"] :deps {org.clojure/clojure {:mvn/version "1.12.0"}}}"#,
+    )
+    .unwrap();
+    let calc = "(ns demo.calc)\n\
+(defn sq [x] (* x x))\n\
+(defn sum-sq [xs] (reduce + (map sq xs)))\n\
+(defn boom [x] (if (neg? x) (throw (ex-info \"negative\" {:x x})) x))\n\
+(defn safe [x] (try (boom x) (catch Exception _ :caught)))\n\
+(defn printed [] (pr-str (range 100)))\n\
+(defn lazy-printed [] (map pr-str [(range 100)]))\n";
+    fs::write(root.join("src/demo/calc.clj"), calc).unwrap();
+
+    // Nested calls: depth, args, and return values in call order.
+    let (code, j) = run(&[
+        "repl",
+        "trace",
+        "--vars",
+        "demo.calc/sum-sq,demo.calc/sq",
+        "--code",
+        "(demo.calc/sum-sq [1 2 3])",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Status"], "OK");
+    assert_eq!(j["Result"], "14");
+    assert_eq!(j["TotalCalls"], 4);
+    assert_eq!(j["RecordedCalls"], 4);
+    assert_eq!(j["Truncated"], false);
+    let c0 = &j["Calls"][0];
+    assert_eq!(
+        (
+            &c0["Seq"],
+            &c0["Depth"],
+            &c0["Var"],
+            &c0["Args"],
+            &c0["Ret"]
+        ),
+        (
+            &serde_json::json!(1),
+            &serde_json::json!(0),
+            &serde_json::json!("demo.calc/sum-sq"),
+            &serde_json::json!("([1 2 3])"),
+            &serde_json::json!("14")
+        )
+    );
+    let c1 = &j["Calls"][1];
+    assert_eq!(
+        (&c1["Var"], &c1["Depth"]),
+        (&serde_json::json!("demo.calc/sq"), &serde_json::json!(1))
+    );
+    assert_eq!(
+        (&c1["Args"], &c1["Ret"]),
+        (&serde_json::json!("(1)"), &serde_json::json!("1"))
+    );
+    assert!(c1["DurationUs"].is_u64());
+
+    // A caught inner exception is recorded on the inner call; the outer call returns.
+    let (code, j) = run(&[
+        "repl",
+        "trace",
+        "--vars",
+        "demo.calc/safe",
+        "--vars",
+        "demo.calc/boom",
+        "--code",
+        "(demo.calc/safe -1)",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Result"], ":caught");
+    assert_eq!(j["Calls"][0]["Var"], "demo.calc/safe");
+    assert_eq!(j["Calls"][0]["Ret"], ":caught");
+    assert_eq!(j["Calls"][1]["Var"], "demo.calc/boom");
+    assert!(j["Calls"][1].get("Ret").is_none());
+    assert!(
+        j["Calls"][1]["Exception"]
+            .as_str()
+            .unwrap()
+            .contains("negative"),
+        "{j}"
+    );
+
+    // Uncaught exception: EVAL_ERROR (254) with the calls so far; vars are restored.
+    let (code, j) = run(&[
+        "repl",
+        "trace",
+        "--vars",
+        "demo.calc/boom",
+        "--code",
+        "(demo.calc/boom 1) (demo.calc/boom -2)",
+    ]);
+    assert_eq!(code, Some(254), "{j}");
+    assert_eq!(j["Status"], "EVAL_ERROR");
+    assert!(j["Exception"].as_str().unwrap().contains("negative"), "{j}");
+    assert_eq!(j["TotalCalls"], 2);
+    assert_eq!(j["Calls"][0]["Ret"], "1");
+    let (code, j) = run(&[
+        "repl",
+        "eval-code",
+        "--code",
+        "[(demo.calc/boom 5) (.getName (class demo.calc/boom))]",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Values"][0], "[5 \"demo.calc$boom\"]");
+
+    // Print bindings apply only to trace serialization, never inside the traced function.
+    let (code, j) = run(&[
+        "repl",
+        "trace",
+        "--vars",
+        "demo.calc/printed",
+        "--max-length",
+        "5",
+        "--code",
+        "(count (read-string (demo.calc/printed)))",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Result"], "100");
+    assert!(
+        j["Calls"][0]["Ret"].as_str().unwrap().contains("97 98 99)"),
+        "{j}"
+    );
+    // Lazy return values are realized outside the print bindings, too.
+    let (code, j) = run(&[
+        "repl",
+        "trace",
+        "--vars",
+        "demo.calc/lazy-printed",
+        "--max-length",
+        "5",
+        "--code",
+        "(count (read-string (first (demo.calc/lazy-printed))))",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Result"], "100", "{j}");
+    let out = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args([
+            "repl",
+            "trace",
+            "--vars",
+            "demo.calc/sq",
+            "--ns",
+            "a(b",
+            "--code",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(252));
+
+    // A missing var is an EVAL_ERROR; --max-calls bounds the recorded calls.
+    let (code, j) = run(&["repl", "trace", "--vars", "demo.calc/nope", "--code", "1"]);
+    assert_eq!(code, Some(254), "{j}");
+    assert!(
+        j["Exception"].as_str().unwrap().contains("No such var"),
+        "{j}"
+    );
+    let (code, j) = run(&[
+        "repl",
+        "trace",
+        "--vars",
+        "demo.calc/sq",
+        "--max-calls",
+        "2",
+        "--code",
+        "(mapv demo.calc/sq (range 5))",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Result"], "[0 1 4 9 16]");
+    assert_eq!(
+        (j["TotalCalls"].as_u64(), j["RecordedCalls"].as_u64()),
+        (Some(5), Some(2))
+    );
+    assert_eq!(j["Truncated"], true);
+
+    // --ns evaluates in that namespace; edited files are reloaded before tracing.
+    fs::write(
+        root.join("src/demo/calc.clj"),
+        calc.replace("(* x x)", "(* x x x)"),
+    )
+    .unwrap();
+    let (code, j) = run(&[
+        "repl",
+        "trace",
+        "--ns",
+        "demo.calc",
+        "--vars",
+        "demo.calc/sq",
+        "--code",
+        "(sum-sq [2])",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Result"], "8");
+    assert!(
+        j["ReloadedNamespaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n == "demo.calc"),
+        "{j}"
+    );
+
+    // Table output: indented trace lines.
+    let out = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args([
+            "repl",
+            "trace",
+            "--vars",
+            "demo.calc/sum-sq,demo.calc/sq",
+            "--code",
+            "(demo.calc/sum-sq [1 2])",
+            "--output",
+            "table",
+            "--project-dir",
+            pdir,
+        ])
+        .output()
+        .unwrap();
+    let t = String::from_utf8_lossy(&out.stdout);
+    assert!(t.starts_with("STATUS: OK\nSession: "), "{t}");
+    assert!(t.contains("\n#1 [d=0, "), "{t}");
+    assert!(t.contains("demo.calc/sum-sq ([1 2]) => 9\n"), "{t}");
+    assert!(
+        t.contains("\n  #2 [d=1, ") && t.contains("demo.calc/sq (1) => 1\n"),
+        "{t}"
+    );
+    assert!(t.contains("Result: 9\n"), "{t}");
 }

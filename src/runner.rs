@@ -409,34 +409,88 @@ pub fn run_clj_kondo(project_dir: &Path, files: &[String]) -> Option<LintResult>
     })
 }
 
-pub fn execute_eval(opts: &EvalOptions) -> Result<EvalReport, String> {
-    let t0 = Instant::now();
-    let cfg = resolve_project_config(&opts.project_dir, &opts.explicit_aliases, &[])?;
-    let graph = scan_project_graph(&opts.project_dir, &cfg.active_paths, &cfg.exclude_test_ns).ok();
+/// A connected warm nREPL client whose JVM has been brought in line with the source tree
+/// (same workspace sync safety for `repl eval-code` and `repl trace`).
+struct EvalSession {
+    session: SessionSummary,
+    state: Option<ManagedSessionState>,
+    client: NreplClient,
+    reloaded: Vec<String>,
+    /// Compile/load error from reloading stale namespaces (the sync is then not recorded).
+    sync_error: Option<String>,
+    warnings: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_eval_session(
+    project_dir: &Path,
+    explicit_aliases: &[String],
+    port_override: Option<u16>,
+    fresh_session: bool,
+    idle_ttl_sec: u64,
+    timeout_ms: u64,
+    max_bytes: usize,
+) -> Result<EvalSession, String> {
+    let cfg = resolve_project_config(project_dir, explicit_aliases, &[])?;
+    let graph = scan_project_graph(project_dir, &cfg.active_paths, &cfg.exclude_test_ns).ok();
     let mut warnings = Vec::new();
-    let (session, mut state_opt, state_path, sync) = ensure_synced_session(
-        &opts.project_dir,
+    let (session, mut state, state_path, sync) = ensure_synced_session(
+        project_dir,
         &cfg,
         graph.as_ref(),
-        opts.port_override,
-        opts.fresh_session,
-        opts.idle_ttl_sec,
+        port_override,
+        fresh_session,
+        idle_ttl_sec,
         &mut warnings,
     )?;
-    let mut client = NreplClient::connect(session.port, Duration::from_millis(opts.timeout_ms))?;
-    await_preload(&mut client, opts.timeout_ms, &mut warnings)?;
-    let (reloaded, sync_err) = match (&sync, &graph) {
+    let mut client = NreplClient::connect(session.port, Duration::from_millis(timeout_ms))?;
+    await_preload(&mut client, timeout_ms, &mut warnings)?;
+    let (reloaded, sync_error) = match (&sync, &graph) {
         (Some(sync), Some(graph)) => reload_stale_tree(
             &mut client,
-            state_opt.as_ref(),
+            state.as_ref(),
             graph,
             &sync.diff,
             &cfg.active_paths,
-            opts.max_bytes,
+            max_bytes,
         )?,
         _ => (Vec::new(), None),
     };
-    if let Some(err) = sync_err {
+    if sync_error.is_none()
+        && let (Some(sync), Some(graph), Some(st)) = (sync, &graph, state.as_mut())
+    {
+        record_sync(st, graph, sync.curr_hashes, sync.curr_head);
+        let _ = save_state(&state_path, st);
+    }
+    Ok(EvalSession {
+        session,
+        state,
+        client,
+        reloaded,
+        sync_error,
+        warnings,
+    })
+}
+
+pub fn execute_eval(opts: &EvalOptions) -> Result<EvalReport, String> {
+    let t0 = Instant::now();
+    let EvalSession {
+        session,
+        state: state_opt,
+        mut client,
+        reloaded,
+        sync_error,
+        warnings,
+    } = open_eval_session(
+        &opts.project_dir,
+        &opts.explicit_aliases,
+        opts.port_override,
+        opts.fresh_session,
+        opts.idle_ttl_sec,
+        opts.timeout_ms,
+        opts.max_bytes,
+    )?;
+    if let Some(err) = sync_error {
         if let Some(st) = &state_opt {
             touch_activity(&st.touch_path);
         }
@@ -453,10 +507,6 @@ pub fn execute_eval(opts: &EvalOptions) -> Result<EvalReport, String> {
             warnings,
             elapsed_ms: t0.elapsed().as_millis() as u64,
         });
-    }
-    if let (Some(sync), Some(graph), Some(st)) = (sync, &graph, state_opt.as_mut()) {
-        record_sync(st, graph, sync.curr_hashes, sync.curr_head);
-        let _ = save_state(&state_path, st);
     }
     let code_lit = serde_json::to_string(&opts.code)
         .map_err(|e| format!("failed to encode Clojure code string: {e}"))?;
@@ -497,6 +547,318 @@ pub fn execute_eval(opts: &EvalOptions) -> Result<EvalReport, String> {
         warnings,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct TraceOptions {
+    pub project_dir: std::path::PathBuf,
+    /// Fully qualified `ns/fn` vars to trace.
+    pub vars: Vec<String>,
+    pub code: String,
+    pub ns: Option<String>,
+    pub explicit_aliases: Vec<String>,
+    pub fresh_session: bool,
+    pub port_override: Option<u16>,
+    pub idle_ttl_sec: u64,
+    pub timeout_ms: u64,
+    pub max_calls: usize,
+    pub max_length: u64,
+    pub max_depth: u64,
+    pub max_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct TraceCall {
+    pub seq: u64,
+    pub depth: u64,
+    pub var: String,
+    pub args: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ret: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exception: Option<String>,
+    pub duration_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct TraceReport {
+    pub status: String,
+    pub session: SessionSummary,
+    pub result: Option<String>,
+    pub total_calls: u64,
+    pub recorded_calls: usize,
+    pub truncated: bool,
+    pub calls: Vec<TraceCall>,
+    pub stdout: String,
+    pub stderr: String,
+    pub exception: Option<String>,
+    pub reloaded_namespaces: Vec<String>,
+    pub warnings: Vec<String>,
+    pub elapsed_ms: u64,
+}
+
+/// Validate a `--ns` value for splicing into Clojure code.
+pub fn validate_trace_ns(ns: &str) -> Result<(), String> {
+    if is_symbol_like(ns) && !ns.contains('/') {
+        Ok(())
+    } else {
+        Err(format!("invalid --ns: {ns:?}"))
+    }
+}
+
+/// Validate `--vars` entries (`ns/name`, symbol-like) for splicing into Clojure code.
+pub fn validate_trace_vars(vars: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for v in vars.iter().map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        let ok = v
+            .rsplit_once('/')
+            .is_some_and(|(ns, name)| is_symbol_like(ns) && is_symbol_like(name));
+        if !ok {
+            return Err(format!(
+                "--vars entry must be a qualified ns/fn symbol: {v}"
+            ));
+        }
+        if !out.iter().any(|x| x == v) {
+            out.push(v.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Err("--vars must name at least one ns/fn var".to_string());
+    }
+    Ok(out)
+}
+
+const TRACE_FS: char = '\u{1f}';
+const TRACE_RS: char = '\u{1e}';
+
+/// Clojure program wrapping the target vars with `with-redefs-fn` while evaluating `code`.
+/// Print bindings are established only around trace serialization, never around user code.
+fn trace_expr(opts: &TraceOptions, vars: &[String]) -> Result<String, String> {
+    let code_lit = serde_json::to_string(&opts.code)
+        .map_err(|e| format!("failed to encode Clojure code string: {e}"))?;
+    let val_cap = (opts.max_bytes / 8).max(256);
+    let target_ns = match &opts.ns {
+        Some(n) => format!("'{n}"),
+        None => "nil".to_string(),
+    };
+    let template = r##"(let [fs (str (char 31))
+      rs (str (char 30))
+      clean (fn [s] (-> (str s) (.replace fs "?") (.replace rs "?")))
+      cap (fn [s] (let [s (str s)] (if (> (count s) __VAL_CAP__) (str (subs s 0 __VAL_CAP__) "...") s)))
+      ;; Realize the printed prefix of lazy values first, outside the print bindings, so user
+      ;; code inside lazy seqs never runs under `*print-length*` / `*print-level*`.
+      force-prefix (fn force-prefix [x lvl]
+                     (when (and (coll? x) (<= lvl __PLEVEL__))
+                       (doseq [e (take (inc __PLEN__) x)] (force-prefix e (inc lvl)))))
+      show (fn [x] (try (force-prefix x 0)
+                        (binding [*print-length* __PLEN__ *print-level* __PLEVEL__] (cap (pr-str x)))
+                        (catch Throwable t (str "#<print-error " (.getName (class t)) ">"))))
+      ex-str (fn [t] (cap (str (.getName (class t)) ": " (.getMessage ^Throwable t))))
+      targets '[__VARS__]
+      target-ns __NS__
+      calls (atom [])
+      total (atom 0)
+      depth (java.lang.ThreadLocal.)
+      result (atom nil)
+      err (atom nil)]
+  (try
+    (when target-ns (require target-ns))
+    (doseq [s targets] (require (symbol (namespace s))))
+    (let [missing (vec (remove resolve targets))]
+      (when (seq missing)
+        (throw (ex-info (str "No such var(s): " (apply str (interpose ", " missing))) {})))
+      (let [vars (mapv resolve targets)
+            wrap (fn [v orig]
+                   (let [vname (subs (str v) 2)]
+                     (fn [& args]
+                       (let [n (swap! total inc)
+                             d (or (.get depth) 0)
+                             rec? (<= n __MAX_CALLS__)
+                             a (when rec? (show (or args ())))
+                             t0 (System/nanoTime)]
+                         (.set depth (inc d))
+                         (try
+                           (let [r (apply orig args)]
+                             (when rec?
+                               (swap! calls conj [n d vname a true (show r) nil (quot (- (System/nanoTime) t0) 1000)]))
+                             r)
+                           (catch Throwable t
+                             (when rec?
+                               (swap! calls conj [n d vname a false nil (ex-str t) (quot (- (System/nanoTime) t0) 1000)]))
+                             (throw t))
+                           (finally (.set depth d)))))))]
+        (with-redefs-fn (zipmap vars (map (fn [v] (wrap v @v)) vars))
+          (fn []
+            (binding [*ns* (if target-ns (the-ns target-ns) *ns*)]
+              (let [rdr (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. __CODE__))
+                    eof (Object.)]
+                (loop [last-v nil]
+                  (let [form (read {:eof eof} rdr)]
+                    (if (identical? form eof)
+                      (reset! result (show last-v))
+                      (recur (eval form)))))))))))
+    (catch Throwable t (reset! err (ex-str t))))
+  (let [sb (StringBuilder. (str "CLJEMBER-TRACE" fs (if @err "error" "ok") fs @total fs
+                                (clean (or @result "")) fs (clean (or @err ""))))
+        trunc (atom (> @total __MAX_CALLS__))]
+    (doseq [[n d v a ok? r e us] (sort-by first @calls)]
+      (let [line (str rs n fs d fs v fs (clean a) fs (if ok? "1" "0") fs (clean (or r "")) fs (clean (or e "")) fs us)]
+        (if (<= (+ (.length sb) (count line)) __MAX_BYTES__)
+          (.append sb line)
+          (reset! trunc true))))
+    (str sb rs "END" fs (if @trunc "1" "0"))))"##;
+    Ok(template
+        .replace("__VAL_CAP__", &val_cap.to_string())
+        .replace("__PLEN__", &opts.max_length.to_string())
+        .replace("__PLEVEL__", &opts.max_depth.to_string())
+        .replace("__VARS__", &vars.join(" "))
+        .replace("__NS__", &target_ns)
+        .replace("__MAX_CALLS__", &opts.max_calls.to_string())
+        .replace("__MAX_BYTES__", &opts.max_bytes.to_string())
+        .replace("__CODE__", &code_lit))
+}
+
+/// Parsed `repl trace` envelope.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TraceEnvelope {
+    pub error: Option<String>,
+    pub total: u64,
+    pub result: Option<String>,
+    pub calls: Vec<TraceCall>,
+    pub truncated: bool,
+}
+
+pub fn parse_trace_envelope(raw: &str) -> Option<TraceEnvelope> {
+    let mut records = raw.split(TRACE_RS);
+    let head: Vec<&str> = records.next()?.split(TRACE_FS).collect();
+    if head.len() != 5 || head[0] != "CLJEMBER-TRACE" {
+        return None;
+    }
+    let failed = head[1] == "error";
+    let mut env = TraceEnvelope {
+        error: failed.then(|| head[4].to_string()),
+        total: head[2].parse().ok()?,
+        result: (!failed).then(|| head[3].to_string()),
+        ..Default::default()
+    };
+    let mut ended = false;
+    for rec in records {
+        let f: Vec<&str> = rec.split(TRACE_FS).collect();
+        if f.first() == Some(&"END") {
+            env.truncated = f.get(1) == Some(&"1");
+            ended = true;
+            continue;
+        }
+        if f.len() != 8 {
+            return None;
+        }
+        let ok = f[4] == "1";
+        env.calls.push(TraceCall {
+            seq: f[0].parse().ok()?,
+            depth: f[1].parse().ok()?,
+            var: f[2].to_string(),
+            args: f[3].to_string(),
+            ret: ok.then(|| f[5].to_string()),
+            exception: (!ok).then(|| f[6].to_string()),
+            duration_us: f[7].parse().ok()?,
+        });
+    }
+    ended.then_some(env)
+}
+
+/// Clip `s` to at most `max` bytes at a char boundary.
+fn clip_utf8(mut s: String, max: usize) -> (String, bool) {
+    if s.len() <= max {
+        return (s, false);
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s.push_str("\n... [truncated]");
+    (s, true)
+}
+
+/// Run `code` in the warm nREPL with `vars` wrapped by a call recorder (args, return values,
+/// exceptions, durations); the original var roots are restored even when `code` throws.
+pub fn execute_trace(opts: &TraceOptions) -> Result<TraceReport, String> {
+    let t0 = Instant::now();
+    let vars = validate_trace_vars(&opts.vars)?;
+    if let Some(n) = &opts.ns {
+        validate_trace_ns(n)?;
+    }
+    let expr = trace_expr(opts, &vars)?;
+    let EvalSession {
+        session,
+        state,
+        mut client,
+        reloaded,
+        sync_error,
+        warnings,
+    } = open_eval_session(
+        &opts.project_dir,
+        &opts.explicit_aliases,
+        opts.port_override,
+        opts.fresh_session,
+        opts.idle_ttl_sec,
+        opts.timeout_ms,
+        opts.max_bytes,
+    )?;
+    let mut report = TraceReport {
+        status: "OK".to_string(),
+        session,
+        result: None,
+        total_calls: 0,
+        recorded_calls: 0,
+        truncated: false,
+        calls: Vec::new(),
+        stdout: String::new(),
+        stderr: String::new(),
+        exception: None,
+        reloaded_namespaces: reloaded,
+        warnings,
+        elapsed_ms: 0,
+    };
+    if let Some(err) = sync_error {
+        report.status = "COMPILE_ERROR".to_string();
+        report.exception = Some(err);
+    } else {
+        let resp = client.eval(&expr, None, test_wire_budget(opts.max_bytes, 1))?;
+        match resp
+            .values
+            .last()
+            .and_then(|v| parse_trace_envelope(&unquote_clojure_string(v)))
+        {
+            Some(env) => {
+                if env.error.is_some() {
+                    report.status = "EVAL_ERROR".to_string();
+                }
+                report.exception = env.error;
+                report.result = env.result;
+                report.total_calls = env.total;
+                report.recorded_calls = env.calls.len();
+                report.truncated = env.truncated;
+                report.calls = env.calls;
+            }
+            None => {
+                report.status = "EVAL_ERROR".to_string();
+                report.exception = Some(fallback_error_output(&resp));
+            }
+        }
+        let (stdout, out_cut) = clip_utf8(resp.stdout, opts.max_bytes);
+        let (stderr, err_cut) = clip_utf8(resp.stderr, opts.max_bytes);
+        report.truncated |= resp.truncated || out_cut || err_cut;
+        report.stdout = stdout;
+        report.stderr = stderr;
+    }
+    if let Some(st) = &state {
+        touch_activity(&st.touch_path);
+    }
+    report.elapsed_ms = t0.elapsed().as_millis() as u64;
+    Ok(report)
 }
 
 pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport, String> {

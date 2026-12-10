@@ -2,21 +2,21 @@ use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
 
-use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use crate::code_intel::{
-    DEFAULT_CONTEXT_MAX_CHARS, DEFAULT_FIND_REFS_LIMIT, DEFAULT_SEARCH_LIMIT,
-    DEFAULT_SHOW_DEF_MAX_BYTES, MAX_SHOW_DEF_DEPTH, ReplaceDefError, SearchOptions, ShowDefOptions,
-    build_repo_context, find_refs, outline_namespace, render_find_refs_text, render_outline_text,
-    render_search_text, render_show_defs_text, replace_def, search_defs, show_defs_with,
-    syntax_diagnostics,
+    DEFAULT_CONTEXT_MAX_CHARS, DEFAULT_SLICE_DEPTH, DEFAULT_SLICE_MAX_BYTES,
+    DEFAULT_SLICE_MAX_DEFS, DEFAULT_TRACE_KEY_LIMIT, DEFAULT_TRACE_KEY_MAX_BYTES, KeyRole,
+    SliceOptions, TraceKeyOptions, build_repo_context, code_slice, render_slice_text,
+    render_trace_key_text, syntax_diagnostics, trace_key, validate_key,
 };
 use crate::daemon::{list_sessions, stop_session, warm_up};
 use crate::deps_edn::{ProjectConfig, resolve_project_config};
 use crate::runner::{
     EvalOptions, EvalReport, RunChangedOptions, RunChangedReport, RunNamespacesOptions, TestScope,
-    execute_eval, execute_run_changed, execute_run_namespaces,
+    TraceOptions, TraceReport, execute_eval, execute_run_changed, execute_run_namespaces,
+    execute_trace, validate_trace_ns, validate_trace_vars,
 };
 
 pub const EXIT_OK: i32 = 0;
@@ -46,6 +46,14 @@ pub enum ScopeArg {
     Affected,
     /// Only test namespaces matching the changed namespaces (`<ns>` / `<ns>-test(s)`)
     Direct,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum, PartialEq, Eq)]
+pub enum RoleArg {
+    All,
+    Write,
+    Read,
+    Dispatch,
 }
 
 #[derive(Debug, Parser)]
@@ -87,7 +95,7 @@ pub enum TopCommand {
         #[command(subcommand)]
         subcommand: ReplSubcommand,
     },
-    /// Tree-sitter code navigation (no JVM): outline, exact definitions, alias-aware references
+    /// Tree-sitter code exploration (no JVM): call-graph slices and keyword dataflow
     Code {
         #[command(subcommand)]
         subcommand: CodeSubcommand,
@@ -101,115 +109,75 @@ pub enum TopCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum CodeSubcommand {
-    /// List a namespace's requires and top-level definitions with signatures and line ranges
-    Outline(OutlineArgs),
-    /// Print exact source of definitions (`ns/name`, `name`, `ns/name:dispatch`), incl. protocol methods
-    ShowDef(ShowDefArgs),
-    /// Find definitions, defmethods, protocol impls, and usages of a symbol across src and test
-    FindRefs(FindRefsArgs),
-    /// Case-insensitive definition search by name, `ns/name`, docstring, or body
-    Search(SearchArgs),
-    /// Replace one top-level definition; the code and the spliced file are syntax-checked first
-    ReplaceDef(ReplaceDefArgs),
+    /// Seed defs by --query/--symbols/--ns + cross-file call graph + exact sources + related deftests
+    Slice(SliceArgs),
+    /// Keyword dataflow: where a map key is written, read, or dispatched on, grouped by defn
+    TraceKey(TraceKeyArgs),
 }
 
 #[derive(Debug, Args)]
-pub struct SearchArgs {
+pub struct SliceArgs {
+    /// Search terms (whitespace/comma separated; `:kw` favors keyword uses)
+    #[arg(long)]
+    pub query: Option<String>,
+
+    /// Exact seeds: `ns/name`, `name`, or `ns/multi:dispatch` (comma-separated and/or repeated)
+    #[arg(long, num_args = 1.., value_delimiter = ',')]
+    pub symbols: Vec<String>,
+
+    /// Namespace prefix: alone, the namespace's top definitions; otherwise scopes the search
+    #[arg(long)]
+    pub ns: Option<String>,
+
+    /// Callee hops whose sources are included after the seeds (0-2)
+    #[arg(long, default_value_t = DEFAULT_SLICE_DEPTH)]
+    pub depth: usize,
+
+    #[arg(long, default_value_t = DEFAULT_SLICE_MAX_DEFS)]
+    pub max_defs: usize,
+
+    #[arg(long, default_value_t = DEFAULT_SLICE_MAX_BYTES)]
+    pub max_bytes: usize,
+
+    /// Omit related deftests
+    #[arg(long, default_value_t = false)]
+    pub no_tests: bool,
+
+    #[arg(long, default_value = ".")]
+    pub project_dir: PathBuf,
+
+    #[arg(long, num_args = 1..)]
+    pub aliases: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct TraceKeyArgs {
+    /// Keyword: `:k`, `k`, `:ns/k`, or `ns/k`
     #[arg(long, required = true)]
-    pub query: String,
+    pub key: String,
 
     /// Only namespaces starting with this prefix
     #[arg(long)]
     pub ns: Option<String>,
 
-    /// Only definitions of this kind (`defn`, `defmulti`, `deftest`, ...)
-    #[arg(long)]
-    pub kind: Option<String>,
+    #[arg(long, value_enum, default_value_t = RoleArg::All)]
+    pub role: RoleArg,
 
-    #[arg(long, default_value_t = DEFAULT_SEARCH_LIMIT)]
+    /// Also scan test namespaces
+    #[arg(long, default_value_t = false)]
+    pub include_tests: bool,
+
+    #[arg(long, default_value_t = DEFAULT_TRACE_KEY_LIMIT)]
     pub limit: usize,
 
-    #[arg(long, default_value = ".")]
-    pub project_dir: PathBuf,
-
-    #[arg(long, num_args = 1..)]
-    pub aliases: Vec<String>,
-}
-
-#[derive(Debug, Args)]
-pub struct ReplaceDefArgs {
-    /// `ns/name`, `name`, or `ns/multi:dispatch`
-    #[arg(long, required = true)]
-    pub symbol: String,
-
-    /// Replacement source, or file://<path> (use file:///dev/stdin for stdin)
-    #[arg(long, required = true)]
-    pub code: String,
-
-    /// Restrict the lookup to this file (disambiguation)
-    #[arg(long)]
-    pub file: Option<String>,
-
-    #[arg(long, default_value = ".")]
-    pub project_dir: PathBuf,
-
-    #[arg(long, num_args = 1..)]
-    pub aliases: Vec<String>,
-}
-
-#[derive(Debug, Args)]
-#[command(group(ArgGroup::new("target").required(true).args(["ns", "file"])))]
-pub struct OutlineArgs {
-    #[arg(long)]
-    pub ns: Option<String>,
-
-    #[arg(long)]
-    pub file: Option<String>,
-
-    #[arg(long, default_value = ".")]
-    pub project_dir: PathBuf,
-
-    #[arg(long, num_args = 1..)]
-    pub aliases: Vec<String>,
-}
-
-#[derive(Debug, Args)]
-pub struct ShowDefArgs {
-    /// Comma-separated and/or repeated targets
-    #[arg(long, required = true, num_args = 1.., value_delimiter = ',')]
-    pub symbols: Vec<String>,
-
-    #[arg(long, default_value = ".")]
-    pub project_dir: PathBuf,
-
-    #[arg(long, num_args = 1..)]
-    pub aliases: Vec<String>,
-
-    #[arg(long, default_value_t = DEFAULT_SHOW_DEF_MAX_BYTES)]
+    #[arg(long, default_value_t = DEFAULT_TRACE_KEY_MAX_BYTES)]
     pub max_bytes: usize,
 
-    /// Also include callee definitions up to this many hops (max 2)
-    #[arg(long, default_value_t = 0)]
-    pub depth: usize,
-
-    /// Also include up to 3 `deftest`s referencing the symbols
-    #[arg(long, default_value_t = false)]
-    pub with_tests: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct FindRefsArgs {
-    #[arg(long, required = true)]
-    pub symbol: String,
-
     #[arg(long, default_value = ".")]
     pub project_dir: PathBuf,
 
     #[arg(long, num_args = 1..)]
     pub aliases: Vec<String>,
-
-    #[arg(long, default_value_t = DEFAULT_FIND_REFS_LIMIT)]
-    pub limit: usize,
 }
 
 #[derive(Debug, Subcommand)]
@@ -323,6 +291,8 @@ pub struct RunNamespacesArgs {
 pub enum ReplSubcommand {
     /// Evaluate Clojure code in the warm project nREPL with bounded output
     EvalCode(EvalCodeArgs),
+    /// Trace calls (args, return values, exceptions, durations) of vars while evaluating code
+    Trace(TraceArgs),
     /// List active managed nREPL sessions
     ListSessions,
     /// Stop the managed background nREPL daemon for a project
@@ -402,6 +372,48 @@ pub struct EvalCodeArgs {
 
     #[arg(long, default_value_t = 16384)]
     pub max_bytes: usize,
+}
+
+#[derive(Debug, Args)]
+pub struct TraceArgs {
+    /// Vars to trace: `ns/fn` (comma-separated and/or repeated)
+    #[arg(long, required = true, num_args = 1.., value_delimiter = ',')]
+    pub vars: Vec<String>,
+
+    /// Clojure expression(s) to run, or file://<path> (use file:///dev/stdin for stdin)
+    #[arg(long, required = true)]
+    pub code: String,
+
+    /// Namespace to require and evaluate the code in
+    #[arg(long)]
+    pub ns: Option<String>,
+
+    #[arg(long, default_value_t = 20)]
+    pub max_calls: usize,
+
+    #[arg(long, default_value_t = 20)]
+    pub max_length: u64,
+
+    #[arg(long, default_value_t = 4)]
+    pub max_depth: u64,
+
+    #[arg(long, default_value_t = 16384)]
+    pub max_bytes: usize,
+
+    #[arg(long)]
+    pub port: Option<u16>,
+
+    #[arg(long, num_args = 1..)]
+    pub aliases: Vec<String>,
+
+    #[arg(long, default_value_t = 1800)]
+    pub idle_ttl_sec: u64,
+
+    #[arg(long, default_value_t = 30000)]
+    pub timeout_ms: u64,
+
+    #[arg(long, default_value = ".")]
+    pub project_dir: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -571,6 +583,35 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                     EXIT_TARGET_ERROR
                 })
             }
+            ReplSubcommand::Trace(args) => {
+                let code = resolve_file_param(&args.code).map_err(|e| (EXIT_SYNTAX, e))?;
+                let vars = validate_trace_vars(&args.vars).map_err(|e| (EXIT_SYNTAX, e))?;
+                if let Some(ns) = &args.ns {
+                    validate_trace_ns(ns).map_err(|e| (EXIT_SYNTAX, e))?;
+                }
+                let report = execute_trace(&TraceOptions {
+                    project_dir: args.project_dir,
+                    vars,
+                    code,
+                    ns: args.ns,
+                    explicit_aliases: args.aliases,
+                    fresh_session: false,
+                    port_override: args.port,
+                    idle_ttl_sec: args.idle_ttl_sec,
+                    timeout_ms: args.timeout_ms,
+                    max_calls: args.max_calls,
+                    max_length: args.max_length,
+                    max_depth: args.max_depth,
+                    max_bytes: args.max_bytes,
+                })
+                .map_err(|e| (EXIT_HOST_ERROR, e))?;
+                print_trace(&report, output);
+                Ok(if report.status == "OK" {
+                    EXIT_OK
+                } else {
+                    EXIT_TARGET_ERROR
+                })
+            }
             ReplSubcommand::ListSessions => {
                 let sessions = list_sessions().map_err(|e| (EXIT_HOST_ERROR, e))?;
                 match output {
@@ -684,37 +725,29 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
             }
         },
         TopCommand::Code { subcommand } => match subcommand {
-            CodeSubcommand::Outline(args) => {
-                let cfg = code_config(&args.project_dir, &args.aliases)?;
-                let target = args.ns.or(args.file).unwrap_or_default();
-                let report = outline_namespace(&args.project_dir, &cfg, &target)
-                    .map_err(|e| (EXIT_HOST_ERROR, e))?
-                    .ok_or_else(|| {
-                        (
-                            EXIT_TARGET_ERROR,
-                            format!("namespace or file not found: {target}"),
-                        )
-                    })?;
-                match output {
-                    OutputFormat::Json => {
-                        println!("{}", serde_json::to_string_pretty(&report).unwrap())
-                    }
-                    OutputFormat::Table | OutputFormat::Text => {
-                        print!("{}", render_outline_text(&report))
-                    }
+            CodeSubcommand::Slice(args) => {
+                let blank = |s: &Option<String>| s.as_deref().is_none_or(|v| v.trim().is_empty());
+                if blank(&args.query)
+                    && blank(&args.ns)
+                    && args.symbols.iter().all(|s| s.trim().is_empty())
+                {
+                    return Err((
+                        EXIT_SYNTAX,
+                        "code slice needs at least one of --query, --symbols, or --ns".to_string(),
+                    ));
                 }
-                Ok(EXIT_OK)
-            }
-            CodeSubcommand::ShowDef(args) => {
                 let cfg = code_config(&args.project_dir, &args.aliases)?;
-                let report = show_defs_with(
+                let report = code_slice(
                     &args.project_dir,
                     &cfg,
-                    &args.symbols,
-                    &ShowDefOptions {
+                    &SliceOptions {
+                        query: args.query,
+                        symbols: args.symbols,
+                        ns_prefix: args.ns,
+                        depth: args.depth,
+                        max_defs: args.max_defs,
                         max_bytes: args.max_bytes,
-                        depth: args.depth.min(MAX_SHOW_DEF_DEPTH),
-                        with_tests: args.with_tests,
+                        with_tests: !args.no_tests,
                     },
                 )
                 .map_err(|e| (EXIT_HOST_ERROR, e))?;
@@ -723,7 +756,7 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                         println!("{}", serde_json::to_string_pretty(&report).unwrap())
                     }
                     OutputFormat::Table | OutputFormat::Text => {
-                        print!("{}", render_show_defs_text(&report))
+                        print!("{}", render_slice_text(&report))
                     }
                 }
                 Ok(if report.status == "OK" {
@@ -732,69 +765,34 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                     EXIT_TARGET_ERROR
                 })
             }
-            CodeSubcommand::FindRefs(args) => {
+            CodeSubcommand::TraceKey(args) => {
+                validate_key(&args.key).map_err(|e| (EXIT_SYNTAX, e))?;
                 let cfg = code_config(&args.project_dir, &args.aliases)?;
-                let report = find_refs(&args.project_dir, &cfg, &args.symbol, args.limit)
-                    .map_err(|e| (EXIT_HOST_ERROR, e))?;
-                match output {
-                    OutputFormat::Json => {
-                        println!("{}", serde_json::to_string_pretty(&report).unwrap())
-                    }
-                    OutputFormat::Table | OutputFormat::Text => {
-                        print!("{}", render_find_refs_text(&report))
-                    }
-                }
-                Ok(EXIT_OK)
-            }
-            CodeSubcommand::Search(args) => {
-                let cfg = code_config(&args.project_dir, &args.aliases)?;
-                let report = search_defs(
+                let report = trace_key(
                     &args.project_dir,
                     &cfg,
-                    &SearchOptions {
-                        query: args.query,
+                    &TraceKeyOptions {
+                        key: args.key,
                         ns_prefix: args.ns,
-                        kind: args.kind,
+                        role: match args.role {
+                            RoleArg::All => None,
+                            RoleArg::Write => Some(KeyRole::Write),
+                            RoleArg::Read => Some(KeyRole::Read),
+                            RoleArg::Dispatch => Some(KeyRole::Dispatch),
+                        },
+                        include_tests: args.include_tests,
                         limit: args.limit,
+                        max_bytes: args.max_bytes,
                     },
                 )
-                .map_err(|e| (EXIT_SYNTAX, e))?;
+                .map_err(|e| (EXIT_HOST_ERROR, e))?;
                 match output {
                     OutputFormat::Json => {
                         println!("{}", serde_json::to_string_pretty(&report).unwrap())
                     }
                     OutputFormat::Table | OutputFormat::Text => {
-                        print!("{}", render_search_text(&report))
+                        print!("{}", render_trace_key_text(&report))
                     }
-                }
-                Ok(EXIT_OK)
-            }
-            CodeSubcommand::ReplaceDef(args) => {
-                let cfg = code_config(&args.project_dir, &args.aliases)?;
-                let code = resolve_file_param(&args.code).map_err(|e| (EXIT_SYNTAX, e))?;
-                let report = replace_def(
-                    &args.project_dir,
-                    &cfg,
-                    &args.symbol,
-                    &code,
-                    args.file.as_deref(),
-                )
-                .map_err(|e| match e {
-                    ReplaceDefError::Target(m) => (EXIT_TARGET_ERROR, m),
-                    ReplaceDefError::Host(m) => (EXIT_HOST_ERROR, m),
-                })?;
-                match output {
-                    OutputFormat::Json => {
-                        println!("{}", serde_json::to_string_pretty(&report).unwrap())
-                    }
-                    OutputFormat::Table | OutputFormat::Text => println!(
-                        "STATUS: {}\n{} {} {} -> {}",
-                        report.status,
-                        report.file,
-                        report.symbol,
-                        report.old_lines,
-                        report.new_lines
-                    ),
                 }
                 Ok(EXIT_OK)
             }
@@ -807,21 +805,15 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                     AgentTarget::Gemini => ("gemini", "GEMINI.md"),
                 };
                 let instructions = "\
-# Clojure Navigation & Verification (`cljember`)
+# Clojure Workflow (`cljember`)
 
-Use `cljember` instead of grep/sed/cat over large .clj/.cljc files and instead of cold-starting `clojure -M:test`.
+Use these 5 commands instead of rg/cat/sed over .clj/.cljc files and instead of cold `clojure -M:test`:
 
-- Explore (1 call, tree-sitter, no JVM):
-  `cljember code search --query <pat> --output text` (defs by name, docstring, or body)
-  `cljember code outline --ns <ns> --output text` (requires + every def with signature and line range)
-  `cljember code show-def --symbols <ns/a>,<b> --depth 1 --output text` (exact source + 1-hop callees; `--with-tests` adds deftests)
-  `cljember code find-refs --symbol <ns/sym> --output text` (alias/:refer-aware defs, defmethods, impls, usages)
-- Edit & verify (warm nREPL preloading in the background; do NOT run cold `clojure -M:test`):
-  `cljember code replace-def --symbol <ns/fn> --code file:///path` (syntax-checked before write)
-  `cljember test run-changed --output table` (fast direct tests, failing `deftest` source inlined; `--scope affected` for all reverse dependents)
-  `cljember test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table`
-  `cljember repl eval-code --code '<expr>' --ns <ns> --output table`
-- Pre-boot the warm nREPL and print the project map (returns immediately): `cljember repl warm-up --context`
+1. Explore (1 call, no JVM): `cljember code slice --query \"<terms>\" --output text` (call graph + defs + tests; also accepts `--symbols <ns/a>,<ns/b>` or `--ns <ns>`)
+2. Keyword dataflow (no JVM): `cljember code trace-key --key :<kw> --output text` (writes vs reads by defn)
+3. Live runtime trace: `cljember repl trace --vars <ns/fn1>,<ns/fn2> --code '<expr>' --output table`
+4. Warm REPL eval: `cljember repl eval-code --code '<expr>' --output table`
+5. Verify (warm nREPL, never cold `clojure -M:test`): `cljember test run-changed --output table` | `cljember test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table`
 "
                 .to_string();
                 let session_start_hook = (args.target == AgentTarget::Claude).then(|| {
@@ -1036,6 +1028,61 @@ fn print_run_changed(report: &RunChangedReport, output: OutputFormat) {
                         println!("{}:{}:{}: {}: {}", f.file, f.row, f.col, f.level, f.message);
                     }
                 }
+            }
+            for w in &report.warnings {
+                println!("WARNING: {w}");
+            }
+        }
+    }
+}
+
+fn print_trace(report: &TraceReport, output: OutputFormat) {
+    match output {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(report).unwrap());
+        }
+        OutputFormat::Table | OutputFormat::Text => {
+            println!("STATUS: {}", report.status);
+            println!(
+                "Session: {} nREPL :{} | Calls: {} recorded / {} total{} | Reloaded: {} ns | {} ms",
+                report.session.kind,
+                report.session.port,
+                report.recorded_calls,
+                report.total_calls,
+                if report.truncated { " (truncated)" } else { "" },
+                report.reloaded_namespaces.len(),
+                report.elapsed_ms
+            );
+            for c in &report.calls {
+                let outcome = match (&c.ret, &c.exception) {
+                    (Some(r), _) => format!("=> {r}"),
+                    (None, Some(e)) => format!("!! {e}"),
+                    (None, None) => String::new(),
+                };
+                println!(
+                    "{}#{} [d={}, {}us] {} {} {outcome}",
+                    "  ".repeat(c.depth.min(16) as usize),
+                    c.seq,
+                    c.depth,
+                    c.duration_us,
+                    c.var,
+                    c.args
+                );
+            }
+            if !report.stdout.is_empty() {
+                print!("{}", report.stdout);
+                if !report.stdout.ends_with('\n') {
+                    println!();
+                }
+            }
+            if let Some(r) = &report.result {
+                println!("Result: {r}");
+            }
+            if !report.stderr.is_empty() {
+                eprint!("{}", report.stderr);
+            }
+            if let Some(ex) = &report.exception {
+                println!("Exception: {ex}");
             }
             for w in &report.warnings {
                 println!("WARNING: {w}");

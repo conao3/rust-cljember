@@ -40,7 +40,7 @@ cljember test run-changed --output table
 
 `cljember` attacks both sides of a Clojure agent loop: **LLM exploration** and **JVM verification**.
 
-- **Zero-JVM Tree-sitter code intelligence (`6–89 ms`)**: `repl warm-up --context` builds a cached project map in parallel with spawning the warm nREPL (which preloads hub namespaces like `malli.core` in the background during Turn 1); `code search`, `code outline`, `code show-def --depth 1 --with-tests`, `code find-refs`, and syntax-checked `code replace-def` replace blind `cat`/`grep`/`sed` over multi-thousand-line `.cljc` files.
+- **Zero-JVM Tree-sitter code intelligence (`6–89 ms`)**: `repl warm-up --context` builds a cached project map in parallel with spawning the warm nREPL (which preloads hub namespaces like `malli.core` in the background during Turn 1); `code slice` (seed definitions by `--query`/`--symbols`/`--ns` with a cross-file call graph, exact sources, and related `deftest`s in one call) and `code trace-key` (map-keyword write/read/dispatch dataflow by `defn`) replace blind `rg`/`cat`/`sed` over multi-thousand-line `.cljc` files, and `repl trace` records live call args, return values, and exceptions without manual `with-redefs` probes.
 - **Zero-config warm nREPL & verified reload**: attaches to an existing `.nrepl-port` or automatically manages a background nREPL (injecting `nrepl/nrepl` via a trailing `-Sdeps` alias override so project `:main-opts` aliases never hijack startup), tracks `.clj`/`.cljc` content hashes across `git restore` / `git commit` / `git checkout`, reloads changed namespaces and reverse dependents in Lean 4–verified topological order, runs smart direct tests (falling back to affected reverse dependents when no direct test exists, or explicit `--scope affected` / `--vars`) with failing `deftest` source inlined, and reports bounded `clj-kondo` diagnostics with zero MCP schema tokens.
 
 ## Before / After
@@ -149,13 +149,11 @@ All commands follow AWS-CLI grammar (`cljember [global-opts] <command> <subcomma
 |---|---|---|
 | `test` | `run-changed` | Ensure warm nREPL, reload changed namespaces & reverse dependents, run smart direct tests (`--scope smart\|direct\|affected`, falling back to affected when no direct test exists, with failing `deftest` source inlined) + `clj-kondo` |
 | `test` | `run-namespaces` | Reload and run explicit test namespace(s) or single `deftest` `--vars` in the warm nREPL |
-| `code` | `search` | Zero-JVM Tree-sitter definition search across names, docstrings, and bodies |
-| `code` | `outline` | Zero-JVM Tree-sitter namespace outline (requires, defs, signatures, line ranges) |
-| `code` | `show-def` | Batch exact balanced S-expression extraction with optional `--depth N` callee bundling and `--with-tests` |
-| `code` | `find-refs` | Alias- and `:refer`-aware search for defs, `defmethod`s, protocol impls, and call sites |
-| `code` | `replace-def` | Atomic top-level definition replacement with pre-write Tree-sitter syntax/paren validation |
+| `code` | `slice` | Zero-JVM exploration in one call: seed definitions by `--query` (cross-file diverse ranking), `--symbols`, and/or `--ns`, a compact call graph (1-hop callers + callees, alias/`:refer`/`defmethod`/protocol-impl aware), exact S-expression sources, and related `deftest`s |
+| `code` | `trace-key` | Zero-JVM keyword dataflow: every `:key` occurrence classified as `write` / `read` / `dispatch` / `other` (incl. `{:keys [..]}` destructuring and `->` threading), grouped by enclosing `ns/defn` |
 | `repl` | `warm-up` | Non-blocking background nREPL pre-warm + hub-namespace preload (`--context` emits cached project map in parallel for Claude Code `SessionStart`) |
 | `repl` | `eval-code` | Evaluate Clojure expression(s) in the warm nREPL with bounded output |
+| `repl` | `trace` | Live call tracer: wraps `--vars` while evaluating `--code` and records args, return values, exceptions, call depth, and durations |
 | `repl` | `list-sessions` | List managed background nREPL sessions |
 | `repl` | `stop-session` | Stop a managed background nREPL session |
 | `agent` | `init-config` | Emit a minimal 0-MCP-token instruction snippet plus Claude Code `SessionStart` / `PreToolUse` / `PostToolUse` hooks |
