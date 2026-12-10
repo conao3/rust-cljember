@@ -44,6 +44,9 @@ impl From<&StoredDef> for DefInfo {
 pub struct ManagedSessionState {
     pub project_dir: String,
     pub pid: u32,
+    /// OS process start-time token captured at spawn to prevent signaling a reused PID.
+    #[serde(default)]
+    pub pid_start_time: Option<String>,
     pub port: u16,
     pub aliases: Vec<String>,
     pub manifest_hash: String,
@@ -256,6 +259,40 @@ pub fn is_pid_alive(pid: u32) -> bool {
     err.raw_os_error() == Some(libc::EPERM)
 }
 
+#[cfg(target_os = "linux")]
+pub fn process_start_time(pid: u32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    // After `(comm)`, fields begin at index 0 = field 3 (`state`); field 22 (`starttime`) is index 19.
+    after_comm
+        .split_whitespace()
+        .nth(19)
+        .map(ToString::to_string)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn process_start_time(pid: u32) -> Option<String> {
+    let out = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+pub fn is_managed_daemon_alive(st: &ManagedSessionState) -> bool {
+    if !is_pid_alive(st.pid) {
+        return false;
+    }
+    let Some(expected) = st.pid_start_time.as_deref() else {
+        return false;
+    };
+    process_start_time(st.pid).as_deref() == Some(expected)
+}
+
 pub fn kill_pid(pid: u32) {
     if !is_pid_alive(pid) {
         return;
@@ -443,12 +480,17 @@ fn spawn_daemon(
         .to_string_lossy()
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
+    let state_escaped = state_path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     let ttl_ms = idle_ttl_sec.saturating_mul(1000);
     let preload = preload_expr(&crate::code_intel::hub_namespaces(canon, config, 2));
     let boot_expr = format!(
         "(require (quote nrepl.server)) \
          (let [s (nrepl.server/start-server :bind \"127.0.0.1\" :port 0) \
                tf (java.io.File. \"{touch_escaped}\") \
+               sf (java.io.File. \"{state_escaped}\") \
                ttl {ttl_ms}] \
            (println (str \"nREPL server started on port \" (:port s))) \
            (flush) \
@@ -457,6 +499,8 @@ fn spawn_daemon(
              (Thread/sleep 15000) \
              (when (and (pos? ttl) (.exists tf) (> (- (System/currentTimeMillis) (.lastModified tf)) ttl)) \
                (nrepl.server/stop-server s) \
+               (.delete sf) \
+               (.delete tf) \
                (System/exit 0)) \
              (recur)))"
     );
@@ -502,10 +546,12 @@ fn spawn_daemon(
         .spawn()
         .map_err(|e| format!("failed to spawn clojure nREPL daemon: {e}"))?;
     let pid = child.id();
+    let pid_start_time = process_start_time(pid);
 
     let state = ManagedSessionState {
         project_dir: canon.to_string_lossy().into_owned(),
         pid,
+        pid_start_time,
         port: 0,
         aliases: config.aliases.clone(),
         manifest_hash,
@@ -545,7 +591,7 @@ fn classify_managed(
     let Some(st) = load_state(canon)?.1 else {
         return Ok(ManagedStatus::Absent);
     };
-    let alive = is_pid_alive(st.pid);
+    let alive = is_managed_daemon_alive(&st);
     let matching = st.manifest_hash == manifest_hash && st.aliases == config.aliases;
     if !fresh_session && alive && matching {
         if st.port == 0 {
@@ -660,7 +706,9 @@ pub fn ensure_session(
     let port = match wait_for_daemon_port(st.pid, &log_path, child.as_mut(), startup_timeout) {
         Ok(p) => p,
         Err(e) => {
-            kill_pid(st.pid);
+            if is_managed_daemon_alive(&st) {
+                kill_pid(st.pid);
+            }
             let _ = fs::remove_file(&state_path);
             return Err(e);
         }
@@ -815,7 +863,7 @@ pub fn list_sessions() -> Result<Vec<SessionSummary>, String> {
         if let Ok(txt) = fs::read_to_string(&p)
             && let Ok(st) = serde_json::from_str::<ManagedSessionState>(&txt)
         {
-            let alive = is_pid_alive(st.pid);
+            let alive = is_managed_daemon_alive(&st);
             if alive && (st.port == 0 || probe_nrepl(st.port, Duration::from_millis(500))) {
                 out.push(SessionSummary {
                     kind: "managed".to_string(),
@@ -840,7 +888,7 @@ pub fn stop_session(project_dir: &Path) -> Result<bool, String> {
     let Some(st) = state_opt else {
         return Ok(false);
     };
-    let was_alive = is_pid_alive(st.pid);
+    let was_alive = is_managed_daemon_alive(&st);
     if was_alive {
         kill_pid(st.pid);
     }
