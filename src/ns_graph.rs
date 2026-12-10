@@ -374,7 +374,7 @@ fn extract_libspec(node: Node<'_>, src: &str, prefix: Option<&str>, out: &mut BT
 #[derive(Debug, Clone, Default)]
 pub struct AstDiff {
     pub unmap_syms: Vec<String>,
-    pub needs_full_closure_reload: bool,
+    pub remove_methods: Vec<(String, String)>,
     pub protocol_or_type_changed: bool,
     pub has_defonce: bool,
 }
@@ -389,8 +389,10 @@ pub fn diff_defs(prev: &BTreeMap<String, DefInfo>, curr: &BTreeMap<String, DefIn
         match curr.get(key) {
             None => {
                 if old.kind == "defmethod" {
-                    diff.unmap_syms.push(old.name.clone());
-                    diff.needs_full_closure_reload = true;
+                    if let Some(dispatch) = key.strip_prefix(&format!("defmethod:{}:", old.name)) {
+                        diff.remove_methods
+                            .push((old.name.clone(), dispatch.to_string()));
+                    }
                 } else {
                     diff.unmap_syms.push(old.name.clone());
                 }
@@ -399,12 +401,10 @@ pub fn diff_defs(prev: &BTreeMap<String, DefInfo>, curr: &BTreeMap<String, DefIn
                 if old.fingerprint != new.fingerprint {
                     if old.kind == "defmulti" || new.kind == "defmulti" {
                         diff.unmap_syms.push(new.name.clone());
-                        diff.needs_full_closure_reload = true;
                     } else if matches!(old.kind.as_str(), "defprotocol" | "deftype" | "defrecord")
                         || matches!(new.kind.as_str(), "defprotocol" | "deftype" | "defrecord")
                     {
                         diff.protocol_or_type_changed = true;
-                        diff.needs_full_closure_reload = true;
                     }
                 }
             }
@@ -412,5 +412,7 @@ pub fn diff_defs(prev: &BTreeMap<String, DefInfo>, curr: &BTreeMap<String, DefIn
     }
     diff.unmap_syms.sort();
     diff.unmap_syms.dedup();
+    diff.remove_methods.sort();
+    diff.remove_methods.dedup();
     diff
 }
