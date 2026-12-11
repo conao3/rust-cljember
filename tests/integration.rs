@@ -219,7 +219,7 @@ fn cli_help_version_and_syntax_exit_252() {
         "1. Explore (no JVM): `cljember code slice --query",
         "2. Eval (warm REPL): `cljember repl eval-code --code",
         "3. Verify (warm nREPL): `cljember test run-changed --output table`",
-        "cljember test run-namespaces --namespaces <ns> [--all] [--vars <ns/test>]",
+        "cljember test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table",
         "native `Edit`/`Write`",
     ] {
         assert!(stdout.contains(cmd), "missing {cmd}: {stdout}");
@@ -1911,7 +1911,7 @@ fn repl_warm_up_context_emits_compact_repo_map_quickly() {
     for cmd in [
         "1. Explore (no JVM): `cljember code slice --query",
         "2. Eval (warm REPL): `cljember repl eval-code --code",
-        "3. Verify (warm nREPL): `cljember test run-changed --output table` | `cljember test run-namespaces --namespaces <ns> [--all] [--vars <ns/test>] --output table`",
+        "3. Verify (warm nREPL): `cljember test run-changed --output table` | `cljember test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table` | `cljember test run-namespaces --all --output table` (full suite)",
         "Edit `.clj`/`.cljc` files with native `Edit`/`Write`",
     ] {
         let at = text
@@ -3948,4 +3948,60 @@ fn runtime_dir_rejects_foreign_or_world_writable_dir() {
         & 0o777;
     assert_eq!(base_mode, 0o700, "fallback base should be 0700");
     assert_eq!(sub_mode, 0o700, "fallback sub dir should be 0700");
+}
+
+#[test]
+fn cli_allows_leading_hyphen_query_and_rejects_namespaces_with_all() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("src/demo")).unwrap();
+    fs::write(tmp.path().join("deps.edn"), "{:paths [\"src\"]}\n").unwrap();
+    fs::write(
+        tmp.path().join("src/demo/core.clj"),
+        "(ns demo.core)\n(defn -multi-schema [x] x)\n",
+    )
+    .unwrap();
+
+    // Leading-hyphen Clojure symbols in --query and --symbols must not be rejected as flags.
+    let out = Command::new(env!("CARGO_BIN_EXE_cljember"))
+        .args([
+            "code",
+            "slice",
+            "--project-dir",
+            tmp.path().to_str().unwrap(),
+            "--query",
+            "-multi-schema",
+            "--output",
+            "text",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "leading-hyphen --query should succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("-multi-schema"),
+        "stdout should contain -multi-schema"
+    );
+
+    // Passing --namespaces together with --all must be rejected (exit 252).
+    let bad = Command::new(env!("CARGO_BIN_EXE_cljember"))
+        .args([
+            "test",
+            "run-namespaces",
+            "--project-dir",
+            tmp.path().to_str().unwrap(),
+            "--namespaces",
+            "demo.core-test",
+            "--all",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad.status.code(),
+        Some(252),
+        "combining --namespaces and --all must exit 252, stderr={}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
 }

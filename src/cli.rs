@@ -106,11 +106,11 @@ pub enum CodeSubcommand {
 #[derive(Debug, Args)]
 pub struct SliceArgs {
     /// Search terms (whitespace/comma separated; `:kw` tokens add a keyword write/read/dispatch flow)
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub query: Option<String>,
 
     /// Exact seeds: `ns/name`, `name`, or `ns/multi:dispatch` (comma-separated and/or repeated)
-    #[arg(long, num_args = 1.., value_delimiter = ',')]
+    #[arg(long, num_args = 1, value_delimiter = ',', allow_hyphen_values = true)]
     pub symbols: Vec<String>,
 
     /// Namespace prefix: alone, the namespace's top definitions; otherwise scopes the search
@@ -210,7 +210,7 @@ pub struct RunNamespacesArgs {
     pub namespaces: Vec<String>,
 
     /// Run every JVM test namespace of the project (in parallel)
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, conflicts_with_all = ["namespaces", "vars"])]
     pub all: bool,
 
     /// Test namespaces to skip with --all
@@ -304,7 +304,7 @@ pub struct WarmUpArgs {
 #[derive(Debug, Args)]
 pub struct EvalCodeArgs {
     /// Clojure expression, or file://<path> (use file:///dev/stdin for stdin)
-    #[arg(long, required = true)]
+    #[arg(long, required = true, allow_hyphen_values = true)]
     pub code: String,
 
     #[arg(long)]

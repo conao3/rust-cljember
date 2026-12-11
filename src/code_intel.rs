@@ -703,7 +703,7 @@ pub const AGENT_WORKFLOW: &str = "\
 cljember workflow (3 commands; use instead of rg/cat/sed/grep -n over .clj files and cold `clojure`/`java` JVM runs):
 1. Explore (no JVM): `cljember code slice --query \"<terms>\" --output text` (call graph, `:kw` flow, line-numbered windowed defs & tests; `--symbols ns/fn` for a full body, `--ns <ns>` for a namespace)
 2. Eval (warm REPL): `cljember repl eval-code --code '<expr>' --output table`
-3. Verify (warm nREPL): `cljember test run-changed --output table` | `cljember test run-namespaces --namespaces <ns> [--all] [--vars <ns/test>] --output table`
+3. Verify (warm nREPL): `cljember test run-changed --output table` | `cljember test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table` | `cljember test run-namespaces --all --output table` (full suite)
 Edit `.clj`/`.cljc` files with native `Edit`/`Write` (delimiters are checked automatically after every edit).
 ";
 
@@ -730,7 +730,7 @@ pub fn build_repo_context(
     let files = collect_files(project_dir, cfg)?;
     let mut hasher = Sha256::new();
     hasher.update(format!(
-        "v6|{max_chars}|{}|{}\n",
+        "v7|{max_chars}|{}|{}\n",
         cfg.aliases.join(","),
         intel_paths(project_dir, cfg).join(",")
     ));
