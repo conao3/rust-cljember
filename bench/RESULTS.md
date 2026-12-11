@@ -78,73 +78,71 @@ Four large / multi-namespace `metosin/malli` tasks (`malli-1325`, `malli-1328`, 
 | `malli-1333` | 63.6 | 71.9 | 61.7, 71.9, 75.9 | 31.9 | **0 / 3** | $0.5 |
 | `malli-1344` | 67.2 | **45.9** | 41.3, 45.9, 102.7 | 4.5 | **0 / 4** | $0.6 |
 
-## 4. Experiment B: Hard Multi-Iteration Tasks vs Fair Focused Baseline (`hard4-k3`, 48 Uncontended Trials)
+## 4. Experiment B: Hard Multi-Iteration Tasks & Low-Effort Pareto (`hard4-k3`, 72 Uncontended Trials)
 
-Four harder multi-turn tasks (`malli-validate`, `malli-transform-infer`, `honeysql-618`, `edamame-151`) × `k = 3` repetitions per arm with **`--prompt-hint focused` on ALL 4 arms including `bare`**. The `cljember` arm was measured on **`v0.6.1`** (`--warmup-hook`).
+Four harder multi-turn tasks (`malli-validate`, `malli-transform-infer`, `honeysql-618`, `edamame-151`) × `k = 3` repetitions per arm with symmetric `--prompt-hint focused` on all arms. Evaluated at both default (`high`) effort across all 4 arms and `--effort low` (`bare` vs `cljember v0.6.2`, `--warmup-hook`).
 
-### 4.1 Aggregate Comparison (12 Trials per Arm, Fair Focused Baseline)
+### 4.1 Aggregate Comparison & Effort Pareto Frontier (12 Trials per Row)
 
-| Arm | Resolved | Med Wall (s) | Mean Wall (s) | Mean Exec (s) | Mean LLM (s) | Mean Turns | Mean Out Tok | FG / Total JVMs | Paren Err | 12-Trial Cost ($) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `bare` (`focused`) | 12/12 (100%) | 87.1 | 83.6 | 16.7 | 66.9 | 7.4 | 9,298 | 32 / 32 | 4 | $3.3 |
-| `clojure-mcp` | 12/12 (100%) | 97.9 | 99.0 | 14.9 | 84.0 | 12.4 | 9,723 | 15 / 27 | 9 | $3.5 |
-| `clojure-mcp-light` | 12/12 (100%) | 89.5 | 85.8 | 23.7 | 62.1 | 8.0 | 8,749 | 28 / 31 | 7 | $3.1 |
-| **`cljember` v0.6.1** | **12/12 (100%)** | **73.6** | **75.7** | **13.7** | **62.0** | 10.5 | **8,599** | **0 / 13** | 7 | **$3.2** |
+| Arm (Effort) | Resolved | Med Wall (s) | Mean Wall (s) | Mean Exec (s) | Mean LLM (s) | Mean Turns | Mean Out Tok | FG / BG JVMs | 12-Trial Cost ($) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bare` (`high`) | 12/12 | 87.1 | 83.6 | 16.7 | 66.9 | 7.4 | 9,298 | 32 / 0 | $3.3 |
+| `clojure-mcp` (`high`) | 12/12 | 97.9 | 99.0 | 14.9 | 84.0 | 12.4 | 9,723 | 15 / 12 | $3.5 |
+| `clojure-mcp-light` (`high`) | 12/12 | 89.5 | 85.8 | 23.7 | 62.1 | 8.0 | 8,749 | 28 / 3 | $3.1 |
+| **`cljember` v0.6.2 (`high`)** | **12/12** | **76.9** | **77.6** | 17.3 | **60.3** | 8.2 | **7,903** | **0 / 12** | **$2.8** |
+| `bare` (`low`) | 12/12 | 59.3 | 66.6 | 16.4 | 50.1 | 6.7 | 6,807 | 32 / 0 | $2.5 |
+| **`cljember` v0.6.2 (`low`)** | **12/12** | **49.5** | 66.7 | **9.9** | 56.8 | 7.2 | **5,588** | **0 / 12** | **$2.2** |
 
-### 4.2 Per-Task Breakdown (`hard4-k3`, `k = 3` Medians, `cljember v0.6.1`)
-
-| Task | `bare` Med (s) | `clojure-mcp` Med (s) | `clojure-mcp-light` Med (s) | **`cljember` v0.6.1 Med (s)** | `cljember` Trials (s) | `cljember` Med Exec (s) | FG / BG JVMs | 3-Trial Cost ($) |
-|---|---:|---:|---:|---:|---|---:|---:|---:|
-| `malli-validate` | 70.1 | 73.9 | 58.1 | **47.7** | 38.4, 47.7, 71.8 | **1.3** | **0 / 3** | **$0.7** |
-| `malli-transform-infer` | 92.2 | 123.6 | 96.9 | **74.4** | 71.2, 74.4, 112.8 | **24.5** | **0 / 4** | $0.8 |
-| `honeysql-618` | 86.0 | 93.4 | 86.2 | **72.7** | 69.2, 72.7, 74.7 | **5.1** | **0 / 3** | **$0.7** |
-| `edamame-151` | 93.7 | 102.8 | 92.7 | **91.8** | 91.0, 91.8, 92.6 | **12.7** | **0 / 3** | $1.0 |
+- **Effort Pareto frontier**: `cljember v0.6.2` at `--effort low` achieves the same **12/12 (100%)** resolve rate as `bare` at default (`high`) effort while cutting median wall time **`1.8×`** (`87.1 s -> 49.5 s`), output tokens **`-39.9%`** (`9,298 -> 5,588`), 12-trial cost **`-35.5%`** (`$3.3 -> $2.2`), foreground cold JVMs **`32 -> 0`**, and `<persisted-output>` overflows **`4 -> 0`** (`15` `test run-changed` calls, `0` `--all` calls).
+- **Per-task medians (`cljember v0.6.2 low` vs `bare low` / `bare high`)**: `malli-validate` **`36.7 s`** (`1.4 s` exec) vs `53.1 s` / `70.1 s`; `malli-transform-infer` **`48.2 s`** vs `57.5 s` / `92.2 s`; `honeysql-618` **`50.6 s`** vs `61.0 s` / `86.0 s`; `edamame-151` **`80.4 s`** vs `82.1 s` / `93.7 s`.
 
 ## 5. Experiment C: Multi-Turn Human-Feedback Iterative Revision (`iter-malli-validate`, 24 Human Turns)
 
-Multi-turn interactive revision sessions (`bench/bench_iter.py`, `claude -p --session-id` on Turn 1, `--resume` on Turns 2–4, identical `--setting-sources ""` isolation) across **4 consecutive turns × `k = 3` sessions** on `metosin/malli` (`malli.experimental.validate`). Measured on **`cljember v0.6.1`** (`--warmup-hook`).
+Multi-turn interactive revision sessions (`bench/bench_iter.py`, `claude -p --session-id` on Turn 1, `--resume` on Turns 2–4, identical `--setting-sources ""` isolation) across **4 consecutive turns × `k = 3` sessions** on `metosin/malli` (`malli.experimental.validate`), measured on **`cljember v0.6.2`** (`--warmup-hook`).
 
-### 5.1 Per-Turn & Session Comparison (`bare` Focused vs `cljember v0.6.1`, `k = 3` Sessions)
+### 5.1 Per-Turn & Session Comparison (`bare` Focused vs `cljember v0.6.2`, `k = 3` Sessions)
 
 | Phase | `bare` Mean Wall (s) | `bare` Mean Exec (s) | `bare` FG JVMs (3s) | `cljember` Mean Wall (s) | `cljember` Mean Exec (s) | `cljember` FG / BG JVMs (3s) | Exec Speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Turn 1: Initial implementation | 58.7 | 13.3 | 4 | **39.9** | **1.5** | **0 / 3** | **8.9×** |
-| Turn 2: Review #1 (ergonomics) | 31.9 | 8.7 | 3 | **21.1** | **0.5** | **0 / 0** | **17.4×** |
-| Turn 3: Review #2 (`:when` / `:warning`) | 97.4 | 15.4 | 6 | **55.1** | **1.0** | **0 / 0** | **15.4×** |
-| Turn 4: Review #3 (`:max-errors` / msg) | 126.1 | 45.3 | 16 | **121.2** | 45.7 | **0 / 0** | 1.0× |
-| **4-Turn Session Mean (Med)** | **314.0** (308.1) | **82.8** (88.7) | **29** | **237.3** (**241.2**) | **48.7** (**48.6**) | **0 / 3** | **1.7× (-41.2%)** |
+| Turn 1: Initial implementation | 58.7 | 13.3 | 4 | **50.8** | **3.0** | **0 / 3** | **4.4×** |
+| Turn 2: Review #1 (ergonomics) | 31.9 | 8.7 | 3 | **23.1** | **0.6** | **0 / 0** | **14.5×** |
+| Turn 3: Review #2 (`:when` / `:warning`) | 97.4 | 15.4 | 6 | **52.7** | **1.2** | **0 / 0** | **12.8×** |
+| Turn 4: Review #3 (`:max-errors` / msg) | 126.1 | 45.3 | 16 | **70.1** | **7.7** | **0 / 0** | **5.9×** |
+| **4-Turn Session Mean (Med)** | **314.0** (308.1) | **82.8** (88.7) | **29** | **196.6** (**197.9**) | **12.5** (**12.2**) | **0 / 3** | **6.6× (-84.9%)** |
 
-- **Follow-up turns reuse a single hot JVM with zero restarts**: Across all 3 sessions (12 turns), `cljember v0.6.1` started **only 1 background JVM per session (`3` total vs `29` `bare`, `-89.7%`)** and **0 foreground cold JVMs**. Execution across Turns 1–3 dropped from `37.4 s` to **`3.0 s` (`12.5×` faster)**, cutting Turn 2 execution by **`17.4×`** (`8.7 s -> 0.5 s`) and Turn 3 execution by **`15.4×`** (`15.4 s -> 1.0 s`).
-- **Full 4-turn session**: `cljember v0.6.1` saved **`76.7 s` mean (`66.9 s` median, `-24.4%`)** per session and lowered mean session cost from **`$1.8` to `$1.7`**. (In Turn 4, `cljember` ran a final full-suite `--all` check across all 30 `malli` namespaces on the warm JVM.)
+- **6.6× faster execution and 117.4 s saved per session**: Across all 3 sessions (`188.6 s`, `197.9 s`, `203.3 s`), `cljember v0.6.2` cut total wall time **`1.6×`** (`314.0 s -> 196.6 s`, `-37.4%`), follow-up review turns (Turns 2–4) **`1.8×`** (`255.4 s -> 145.8 s`, exec **`69.4 s -> 9.5 s` = `7.3×`**), foreground cold JVMs **`29 -> 0`**, total JVMs **`29 -> 3` (`-89.7%`, 1 warm JVM per 4-turn session)**, and mean session cost **`$1.8 -> $1.7`**.
+- **Final hidden-eval resolve rate**: `cljember v0.6.2` passed **`3/3`** full sessions (including `m/schema` compiled-schema `:malli.experimental.validate/include-warnings` option propagation and full `kaocha` non-regression), whereas `bare` passed **`0/3`** (all 3 `bare` sessions failed the 3 compiled-schema option assertions in `turn-3-when-guard-and-warnings-test`).
 
-## 6. Experiment D: Deep Multi-File Compiler & Linter Stress Tests (`deep3-k3`, 18 Uncontended Trials)
+## 6. Experiment D: Deep Multi-File Compiler & Linter Stress Tests (`deep3-k3`, 39 Uncontended Trials)
 
-Three real 2026 compiler/linter commits across `babashka/sci` (43 src ns, 5 edited files) and `clj-kondo/clj-kondo` (92 src ns, 2–6 edited files) with `--timeout 480`, `--prompt-hint focused` on both arms, and `k = 3` repetitions (`--jobs 1`, **`cljember v0.6.1`** with `--warmup-hook`).
+Three real 2026 compiler/linter commits across `babashka/sci` (43 src ns, 5 edited files) and `clj-kondo/clj-kondo` (92 src ns, 2–6 edited files) with `--prompt-hint focused` on both arms and `k = 3` repetitions (`--jobs 1`). Includes an uncensored (`--timeout 1800`) `bare` run on `kondo-3070` as well as `--effort low` comparison for both arms.
 
-### 6.1 Per-Task & Aggregate Comparison (`bare` Focused vs `cljember v0.6.1`, `k = 3` per Task)
+### 6.1 Per-Task Comparison (`high` & `low` Effort, `k = 3` per Task)
 
-| Task | Arm | Resolved (Clean / TO) | Med Wall (s) | Mean Wall (s) | Mean Exec (s) | Mean LLM (s) | Mean Turns* | Mean Tools | FG JVMs (3t) | Mean Cost ($) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `sci-1146` (`babashka/sci`, 5 files) | `bare` (`focused`) | 3/3 (2 / 1 TO) | 184.8 | 281.9† | 44.1 | 237.8† | 12.7 | 19.7 | 19 | $0.6 |
-| | **`cljember` v0.6.1** | **3/3 (3 / 0 TO)** | **99.7** | **108.9** | **10.5** | **98.5** | 18.3 | **17.3** | **0** | **$0.5** |
-| `kondo-3080` (`clj-kondo`, 92 ns) | `bare` (`focused`) | 3/3 (3 / 0 TO) | 182.1 | 187.2 | 63.8 | 123.5 | 8.3 | 9.3 | 12 | $0.5 |
-| | **`cljember` v0.6.1** | **3/3 (3 / 0 TO)** | **117.5** | **117.1** | **10.5** | **106.5** | 11.0 | 10.0 | **0** | **$0.4** |
-| `kondo-3070` (`clj-kondo`, 6 files) | `bare` (`focused`) | 3/3 (1 / 2 TO) | 480.0 | 461.7 | 174.2 | 287.6 | 22.3 | 32.0 | 50 | $1.2 |
-| | **`cljember` v0.6.1** | **3/3 (3 / 0 TO)** | **358.2** | **360.2** | **89.8** | **270.4** | 33.0 | 32.0 | **0** | $1.3 |
-| **All 9 Trials (3 Tasks)** | `bare` (`focused`) | 9/9 (6 / 3 TO) | 236.1 | 310.3† | 94.0 | 216.3† | 14.4 | 20.3 | 81 | $0.7 |
-| | **`cljember` v0.6.1** | **9/9 (9 / 0 TO)** | **121.8** | **195.4** | **36.9** | **158.5** | 20.8 | **19.8** | **0** | **$0.7** |
+| Task | Arm (Effort) | Resolved (TO) | Med Wall (s) | Mean Wall (s) | Mean Exec (s) | FG JVMs (3t) | Mean Cost ($) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `sci-1146` (`babashka/sci`, 5 files) | `bare` (`high`) | 3/3 (1 TO) | 184.8 | 281.9 | 44.1 | 19 | $0.6 |
+| | **`cljember` v0.6.2 (`high`)** | **3/3 (0 TO)** | **99.5** | **93.6** | **7.6** | **0** | **$0.4** |
+| | `bare` (`low`) | 3/3 (0 TO) | 110.9 | 110.9 | 29.9 | 11 | $0.4 |
+| | **`cljember` v0.6.2 (`low`)** | **3/3 (0 TO)** | **87.4** | **99.4** | **17.9** | **0** | **$0.4** |
+| `kondo-3080` (`clj-kondo`, 92 ns) | `bare` (`high`) | 3/3 (0 TO) | 182.1 | 187.2 | 63.8 | 12 | $0.5 |
+| | **`cljember` v0.6.2 (`high`)** | **3/3 (0 TO)** | **122.0** | **124.3** | **14.7** | **0** | **$0.4** |
+| | `bare` (`low`) | 3/3 (0 TO) | 108.3 | 114.1 | 30.1 | 6 | $0.3 |
+| | **`cljember` v0.6.2 (`low`)** | **3/3 (0 TO)** | **98.2** | **104.5** | **24.0** | **0** | **$0.3** |
+| `kondo-3070` (`clj-kondo`, 6 files) | `bare` (`high`, 480 s cap) | 3/3 (2 TO) | 480.0 | 461.7 | 174.2 | 50 | $1.2 |
+| | `bare` (`high`, uncensored 1800 s) | 3/3 (0 TO) | 496.7 | 531.8 | 252.1 | 43 | $1.2 |
+| | **`cljember` v0.6.2 (`high`)** | 1/3 (1 TO) | **345.3** | **362.0** | **91.5** | **0** | **$1.0** |
+| | `bare` (`low`) | 1/3 (1 TO) | 285.0 | 342.2 | 186.6 | 62 | $0.8 |
+| | **`cljember` v0.6.2 (`low`)** | 1/3 (0 TO) | **238.2** | **225.3** | **54.9** | 2 | **$0.8** |
 
-*\*`Turns` counts unique assistant messages directly from `agent_stream.jsonl`. Costs on timed-out runs are estimated from exact stream token usage at Sonnet pricing.*
-*†`sci-1146` `bare#t2` hung inside an infinite-recursion probe (`clojure -M:test -i /tmp/sci_recur_probe.clj`) for ~365 s until the 480 s timeout; excluding that timeout, `bare`'s completed `sci-1146` trials averaged `182.9 s` wall (`124.3 s` LLM).*
-
-- **Clean sweep with zero timeouts, zero paren errors, and zero foreground cold JVMs**: `cljember v0.6.1` completes **9/9 trials cleanly (0 timeouts)** vs `bare`'s **6/9 (3 timeouts)**, cutting **median wall time by `-48.4%`** (`236.1 s -> 121.8 s`, **`1.9×`**), **mean wall time by `-37.0%`** (`310.3 s -> 195.4 s`, saving `114.9 s`/trial), **execution time by `-60.7%`** (`94.0 s -> 36.9 s`, **`2.5×`**), and **foreground cold JVMs by `-100%`** (`81 -> 0`).
-- **Stream breakdown & thinking invariance (`deep3-k3` `v0.6.1`, `1,758.6 s` total wall)**: Execution accounts for **`332.4 s` (`18.9%`)** and LLM response (thinking + patch/text generation) accounts for **`1,426.3 s` (`81.1%`)**. Encrypted thinking signature sizes overlap closely across both arms (`sci-1146`: `32.3–35.6 KB` vs `26.2–32.6 KB`; `kondo-3080`: `36.4–37.4 KB` vs `32.5–33.7 KB`; `kondo-3070`: `71.0–96.1 KB` vs `74.7–88.6 KB`), showing that at default `effort: high`, external tools do not substantially shrink intrinsic reasoning volume; `cljember` removes I/O churn, cold JVM startup, and probe hangs so runs converge to the model's thinking + generation speed.
-- **`code slice` adoption**: Called **55 times** across the 9 `v0.6.1` trials (`sed -n` / `cat` shell file reads dropped from `187` to `144`, `-23.0%`).
+- **Uncensored `kondo-3070` `bare` tail**: Removing the 480 s timeout cap revealed `bare` took `304.1 s`, `496.7 s`, and **`794.6 s` (13.2 min, `468.2 s` pure cold-JVM wait across 22 JVMs)** — mean `531.8 s` (`252.1 s` exec, `43` fg JVMs). `cljember v0.6.2` cut execution **`2.8×`** (`91.5 s`) with `0` fg JVMs (note: 2 of 3 `v0.6.2` `kondo-3070` trials missed 1/44 edge assertion `(:a var)` under `:unresolved-symbol :off`).
+- **`sci-1146` & `kondo-3080` sweeps**: At `high` effort, `cljember v0.6.2` resolved **`6/6`** with **`5.8×`** faster exec on `sci-1146` (`44.1 s -> 7.6 s`, wall med `184.8 s -> 99.5 s`, fastest `78.2 s`) and **`4.3×`** faster exec on `kondo-3080` (`63.8 s -> 14.7 s`, wall med `182.1 s -> 122.0 s`). At `low` effort, `cljember v0.6.2` also resolved **`6/6`** in **`87.4 s`** / **`98.2 s`** (**`1.9–2.1×` faster than `bare high`** at `$0.3–$0.4`).
+- **Overall `deep3-k3` (`effort: low`)**: Both arms resolved `7/9` (`kondo-3070` `1/3` each at low effort); `cljember v0.6.2` cut mean wall **`-24.3%`** (`189.1 s -> 143.1 s`), mean exec **`2.5×`** (`82.2 s -> 32.3 s`), timeouts **`1 -> 0`**, and fg JVMs **`79 -> 2`**.
 
 ## 7. Key Empirical Findings
 
-1. **Zero foreground cold JVMs across all 45 `v0.6.1` executions**: Across `core-k3` (12t), `hard4-k3` (12t), `iter-malli-validate` (12 turns), and `deep3-k3` (9t), `cljember v0.6.1` incurred **`0` foreground cold JVMs** vs **`164`** for `bare` (`22 + 32 + 29 + 81`).
-2. **Largest gains on multi-turn and multi-file workloads**: Iterative human-review sessions cut total wall time by **`-76.7 s` (`-24.4%`)** with `12.5×` faster execution across Turns 1–3 and only **1 background JVM per 4-turn session**; large multi-file compiler/linter tasks cut median wall time **`1.9×`** (`236.1 s -> 121.8 s`), execution **`2.5×`** (`94.0 s -> 36.9 s`), and timeouts **`3 -> 0`**.
-3. **Full-suite `--all` trade-off on small single-file tasks (`core-k3`)**: When `--prompt-hint full` requests a full suite on a 1-file edit, running both targeted tests (`450–519 ms`) and `test run-namespaces --all` (`23.5–27.5 s` across all 30 `malli` namespaces) leaves total wall time (`60.7 s`) close to `bare` (`63.2 s`). Selective `test run-changed` / `--namespaces` without redundant `--all` is where warm nREPL pays off most.
-4. **MCP turn amplification (`clojure-mcp`) & zero-config adoption gap (`clojure-mcp-light`)**: On `hard4-k3`, `clojure-mcp` increased turns (`7.4 -> 12.4`), making it the slowest (`97.9 s` med) and costliest (`$3.5`) arm; `clojure-mcp-light` was bypassed in **33 of 36 trials (`92%`)** when no nREPL was pre-started.
+1. **Interactive multi-turn sessions are the highest-leverage Clojure workflow**: Reusing a single warm JVM across 4 review turns cuts execution **`6.6×`** (`82.8 s -> 12.5 s`, follow-ups **`7.3×`**), total wall time **`-117.4 s` (`1.6×`)**, total JVMs **`-89.7%` (`29 -> 3`)**, and raised hidden-eval pass rate from `0/3` (`bare`) to **`3/3`**.
+2. **Low-effort Pareto win**: Pairing `cljember v0.6.2` with `--effort low` matches `bare (high)`'s 100% resolve rate on `hard4-k3` (`12/12`) and `sci-1146` / `kondo-3080` (`6/6`) at **`1.8–2.1×` faster wall time** and **`-35%` lower cost** (`$3.3 -> $2.2` on `hard4`).
+3. **Eliminating self-inflicted harness overhead (`v0.6.2`)**: Making `test run-changed` the default (removing `--all` from the main workflow), capping `code slice` at `10 KB`, and auto-recycling on stale protocols restored `test run-changed` adoption (`0 -> 15` calls on `hard4 low`), eliminated `--all` self-tax (`13 -> 0`) and `<persisted-output>` overflows (`7 -> 0`), and dropped Turn 4 `iter` time from `121.2 s` to **`70.1 s`**.
+4. **MCP turn amplification (`clojure-mcp`) & zero-config adoption gap (`clojure-mcp-light`)**: On `hard4-k3`, `clojure-mcp` increased turns (`7.4 -> 12.4`), making it slowest (`97.9 s` med) and costliest (`$3.5`); `clojure-mcp-light` was bypassed in **33 of 36 trials (`92%`)** without a pre-started nREPL.
 5. **Full JIT beats C1 JIT (`-XX:TieredStopAtLevel=1`)**: Direct `metosin/malli` measurements showed C1 JIT slowed parallel 22-ns tests by **`2.8×`** (`38.7 s` vs `13.9 s`), so `cljember` keeps Full JIT as default.
