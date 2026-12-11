@@ -144,8 +144,14 @@ pub struct RunNamespacesOptions {
     pub namespaces: Vec<String>,
     /// Specific `deftest` vars (`ns/name`) to run instead of whole namespaces.
     pub vars: Vec<String>,
+    /// Run every JVM test namespace of the project.
+    pub all: bool,
+    /// Test namespaces skipped by `all`.
+    pub exclude_namespaces: Vec<String>,
     pub explicit_aliases: Vec<String>,
-    pub reload: bool,
+    /// Force `:reload` of the target namespaces even when unchanged (always done for unmanaged
+    /// sessions, whose loaded state cannot be tracked).
+    pub force_reload: bool,
     pub fresh_session: bool,
     pub port_override: Option<u16>,
     pub idle_ttl_sec: u64,
@@ -409,8 +415,7 @@ pub fn run_clj_kondo(project_dir: &Path, files: &[String]) -> Option<LintResult>
     })
 }
 
-/// A connected warm nREPL client whose JVM has been brought in line with the source tree
-/// (same workspace sync safety for `repl eval-code` and `repl trace`).
+/// A connected warm nREPL client whose JVM has been brought in line with the source tree.
 struct EvalSession {
     session: SessionSummary,
     state: Option<ManagedSessionState>,
@@ -445,20 +450,24 @@ fn open_eval_session(
     )?;
     let mut client = NreplClient::connect(session.port, Duration::from_millis(timeout_ms))?;
     await_preload(&mut client, timeout_ms, &mut warnings)?;
-    let (reloaded, sync_error) = match (&sync, &graph) {
+    let stale = match (&sync, &graph) {
         (Some(sync), Some(graph)) => reload_stale_tree(
             &mut client,
             state.as_ref(),
             graph,
             &sync.diff,
             &cfg.active_paths,
+            None,
             max_bytes,
         )?,
-        _ => (Vec::new(), None),
+        _ => StaleReload::default(),
     };
+    let (reloaded, sync_error) = (stale.reloaded, stale.error);
     if sync_error.is_none()
         && let (Some(sync), Some(graph), Some(st)) = (sync, &graph, state.as_mut())
     {
+        // Every loaded stale namespace (deferred tests included) was reloaded.
+        st.dirty_test_ns.clear();
         record_sync(st, graph, sync.curr_hashes, sync.curr_head);
         let _ = save_state(&state_path, st);
     }
@@ -547,318 +556,6 @@ pub fn execute_eval(opts: &EvalOptions) -> Result<EvalReport, String> {
         warnings,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })
-}
-
-#[derive(Debug, Clone)]
-pub struct TraceOptions {
-    pub project_dir: std::path::PathBuf,
-    /// Fully qualified `ns/fn` vars to trace.
-    pub vars: Vec<String>,
-    pub code: String,
-    pub ns: Option<String>,
-    pub explicit_aliases: Vec<String>,
-    pub fresh_session: bool,
-    pub port_override: Option<u16>,
-    pub idle_ttl_sec: u64,
-    pub timeout_ms: u64,
-    pub max_calls: usize,
-    pub max_length: u64,
-    pub max_depth: u64,
-    pub max_bytes: usize,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "PascalCase")]
-pub struct TraceCall {
-    pub seq: u64,
-    pub depth: u64,
-    pub var: String,
-    pub args: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ret: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exception: Option<String>,
-    pub duration_us: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct TraceReport {
-    pub status: String,
-    pub session: SessionSummary,
-    pub result: Option<String>,
-    pub total_calls: u64,
-    pub recorded_calls: usize,
-    pub truncated: bool,
-    pub calls: Vec<TraceCall>,
-    pub stdout: String,
-    pub stderr: String,
-    pub exception: Option<String>,
-    pub reloaded_namespaces: Vec<String>,
-    pub warnings: Vec<String>,
-    pub elapsed_ms: u64,
-}
-
-/// Validate a `--ns` value for splicing into Clojure code.
-pub fn validate_trace_ns(ns: &str) -> Result<(), String> {
-    if is_symbol_like(ns) && !ns.contains('/') {
-        Ok(())
-    } else {
-        Err(format!("invalid --ns: {ns:?}"))
-    }
-}
-
-/// Validate `--vars` entries (`ns/name`, symbol-like) for splicing into Clojure code.
-pub fn validate_trace_vars(vars: &[String]) -> Result<Vec<String>, String> {
-    let mut out: Vec<String> = Vec::new();
-    for v in vars.iter().map(|v| v.trim()).filter(|v| !v.is_empty()) {
-        let ok = v
-            .rsplit_once('/')
-            .is_some_and(|(ns, name)| is_symbol_like(ns) && is_symbol_like(name));
-        if !ok {
-            return Err(format!(
-                "--vars entry must be a qualified ns/fn symbol: {v}"
-            ));
-        }
-        if !out.iter().any(|x| x == v) {
-            out.push(v.to_string());
-        }
-    }
-    if out.is_empty() {
-        return Err("--vars must name at least one ns/fn var".to_string());
-    }
-    Ok(out)
-}
-
-const TRACE_FS: char = '\u{1f}';
-const TRACE_RS: char = '\u{1e}';
-
-/// Clojure program wrapping the target vars with `with-redefs-fn` while evaluating `code`.
-/// Print bindings are established only around trace serialization, never around user code.
-fn trace_expr(opts: &TraceOptions, vars: &[String]) -> Result<String, String> {
-    let code_lit = serde_json::to_string(&opts.code)
-        .map_err(|e| format!("failed to encode Clojure code string: {e}"))?;
-    let val_cap = (opts.max_bytes / 8).max(256);
-    let target_ns = match &opts.ns {
-        Some(n) => format!("'{n}"),
-        None => "nil".to_string(),
-    };
-    let template = r##"(let [fs (str (char 31))
-      rs (str (char 30))
-      clean (fn [s] (-> (str s) (.replace fs "?") (.replace rs "?")))
-      cap (fn [s] (let [s (str s)] (if (> (count s) __VAL_CAP__) (str (subs s 0 __VAL_CAP__) "...") s)))
-      ;; Realize the printed prefix of lazy values first, outside the print bindings, so user
-      ;; code inside lazy seqs never runs under `*print-length*` / `*print-level*`.
-      force-prefix (fn force-prefix [x lvl]
-                     (when (and (coll? x) (<= lvl __PLEVEL__))
-                       (doseq [e (take (inc __PLEN__) x)] (force-prefix e (inc lvl)))))
-      show (fn [x] (try (force-prefix x 0)
-                        (binding [*print-length* __PLEN__ *print-level* __PLEVEL__] (cap (pr-str x)))
-                        (catch Throwable t (str "#<print-error " (.getName (class t)) ">"))))
-      ex-str (fn [t] (cap (str (.getName (class t)) ": " (.getMessage ^Throwable t))))
-      targets '[__VARS__]
-      target-ns __NS__
-      calls (atom [])
-      total (atom 0)
-      depth (java.lang.ThreadLocal.)
-      result (atom nil)
-      err (atom nil)]
-  (try
-    (when target-ns (require target-ns))
-    (doseq [s targets] (require (symbol (namespace s))))
-    (let [missing (vec (remove resolve targets))]
-      (when (seq missing)
-        (throw (ex-info (str "No such var(s): " (apply str (interpose ", " missing))) {})))
-      (let [vars (mapv resolve targets)
-            wrap (fn [v orig]
-                   (let [vname (subs (str v) 2)]
-                     (fn [& args]
-                       (let [n (swap! total inc)
-                             d (or (.get depth) 0)
-                             rec? (<= n __MAX_CALLS__)
-                             a (when rec? (show (or args ())))
-                             t0 (System/nanoTime)]
-                         (.set depth (inc d))
-                         (try
-                           (let [r (apply orig args)]
-                             (when rec?
-                               (swap! calls conj [n d vname a true (show r) nil (quot (- (System/nanoTime) t0) 1000)]))
-                             r)
-                           (catch Throwable t
-                             (when rec?
-                               (swap! calls conj [n d vname a false nil (ex-str t) (quot (- (System/nanoTime) t0) 1000)]))
-                             (throw t))
-                           (finally (.set depth d)))))))]
-        (with-redefs-fn (zipmap vars (map (fn [v] (wrap v @v)) vars))
-          (fn []
-            (binding [*ns* (if target-ns (the-ns target-ns) *ns*)]
-              (let [rdr (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. __CODE__))
-                    eof (Object.)]
-                (loop [last-v nil]
-                  (let [form (read {:eof eof} rdr)]
-                    (if (identical? form eof)
-                      (reset! result (show last-v))
-                      (recur (eval form)))))))))))
-    (catch Throwable t (reset! err (ex-str t))))
-  (let [sb (StringBuilder. (str "CLJEMBER-TRACE" fs (if @err "error" "ok") fs @total fs
-                                (clean (or @result "")) fs (clean (or @err ""))))
-        trunc (atom (> @total __MAX_CALLS__))]
-    (doseq [[n d v a ok? r e us] (sort-by first @calls)]
-      (let [line (str rs n fs d fs v fs (clean a) fs (if ok? "1" "0") fs (clean (or r "")) fs (clean (or e "")) fs us)]
-        (if (<= (+ (.length sb) (count line)) __MAX_BYTES__)
-          (.append sb line)
-          (reset! trunc true))))
-    (str sb rs "END" fs (if @trunc "1" "0"))))"##;
-    Ok(template
-        .replace("__VAL_CAP__", &val_cap.to_string())
-        .replace("__PLEN__", &opts.max_length.to_string())
-        .replace("__PLEVEL__", &opts.max_depth.to_string())
-        .replace("__VARS__", &vars.join(" "))
-        .replace("__NS__", &target_ns)
-        .replace("__MAX_CALLS__", &opts.max_calls.to_string())
-        .replace("__MAX_BYTES__", &opts.max_bytes.to_string())
-        .replace("__CODE__", &code_lit))
-}
-
-/// Parsed `repl trace` envelope.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TraceEnvelope {
-    pub error: Option<String>,
-    pub total: u64,
-    pub result: Option<String>,
-    pub calls: Vec<TraceCall>,
-    pub truncated: bool,
-}
-
-pub fn parse_trace_envelope(raw: &str) -> Option<TraceEnvelope> {
-    let mut records = raw.split(TRACE_RS);
-    let head: Vec<&str> = records.next()?.split(TRACE_FS).collect();
-    if head.len() != 5 || head[0] != "CLJEMBER-TRACE" {
-        return None;
-    }
-    let failed = head[1] == "error";
-    let mut env = TraceEnvelope {
-        error: failed.then(|| head[4].to_string()),
-        total: head[2].parse().ok()?,
-        result: (!failed).then(|| head[3].to_string()),
-        ..Default::default()
-    };
-    let mut ended = false;
-    for rec in records {
-        let f: Vec<&str> = rec.split(TRACE_FS).collect();
-        if f.first() == Some(&"END") {
-            env.truncated = f.get(1) == Some(&"1");
-            ended = true;
-            continue;
-        }
-        if f.len() != 8 {
-            return None;
-        }
-        let ok = f[4] == "1";
-        env.calls.push(TraceCall {
-            seq: f[0].parse().ok()?,
-            depth: f[1].parse().ok()?,
-            var: f[2].to_string(),
-            args: f[3].to_string(),
-            ret: ok.then(|| f[5].to_string()),
-            exception: (!ok).then(|| f[6].to_string()),
-            duration_us: f[7].parse().ok()?,
-        });
-    }
-    ended.then_some(env)
-}
-
-/// Clip `s` to at most `max` bytes at a char boundary.
-fn clip_utf8(mut s: String, max: usize) -> (String, bool) {
-    if s.len() <= max {
-        return (s, false);
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.truncate(end);
-    s.push_str("\n... [truncated]");
-    (s, true)
-}
-
-/// Run `code` in the warm nREPL with `vars` wrapped by a call recorder (args, return values,
-/// exceptions, durations); the original var roots are restored even when `code` throws.
-pub fn execute_trace(opts: &TraceOptions) -> Result<TraceReport, String> {
-    let t0 = Instant::now();
-    let vars = validate_trace_vars(&opts.vars)?;
-    if let Some(n) = &opts.ns {
-        validate_trace_ns(n)?;
-    }
-    let expr = trace_expr(opts, &vars)?;
-    let EvalSession {
-        session,
-        state,
-        mut client,
-        reloaded,
-        sync_error,
-        warnings,
-    } = open_eval_session(
-        &opts.project_dir,
-        &opts.explicit_aliases,
-        opts.port_override,
-        opts.fresh_session,
-        opts.idle_ttl_sec,
-        opts.timeout_ms,
-        opts.max_bytes,
-    )?;
-    let mut report = TraceReport {
-        status: "OK".to_string(),
-        session,
-        result: None,
-        total_calls: 0,
-        recorded_calls: 0,
-        truncated: false,
-        calls: Vec::new(),
-        stdout: String::new(),
-        stderr: String::new(),
-        exception: None,
-        reloaded_namespaces: reloaded,
-        warnings,
-        elapsed_ms: 0,
-    };
-    if let Some(err) = sync_error {
-        report.status = "COMPILE_ERROR".to_string();
-        report.exception = Some(err);
-    } else {
-        let resp = client.eval(&expr, None, test_wire_budget(opts.max_bytes, 1))?;
-        match resp
-            .values
-            .last()
-            .and_then(|v| parse_trace_envelope(&unquote_clojure_string(v)))
-        {
-            Some(env) => {
-                if env.error.is_some() {
-                    report.status = "EVAL_ERROR".to_string();
-                }
-                report.exception = env.error;
-                report.result = env.result;
-                report.total_calls = env.total;
-                report.recorded_calls = env.calls.len();
-                report.truncated = env.truncated;
-                report.calls = env.calls;
-            }
-            None => {
-                report.status = "EVAL_ERROR".to_string();
-                report.exception = Some(fallback_error_output(&resp));
-            }
-        }
-        let (stdout, out_cut) = clip_utf8(resp.stdout, opts.max_bytes);
-        let (stderr, err_cut) = clip_utf8(resp.stderr, opts.max_bytes);
-        report.truncated |= resp.truncated || out_cut || err_cut;
-        report.stdout = stdout;
-        report.stderr = stderr;
-    }
-    if let Some(st) = &state {
-        touch_activity(&st.touch_path);
-    }
-    report.elapsed_ms = t0.elapsed().as_millis() as u64;
-    Ok(report)
 }
 
 pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport, String> {
@@ -992,6 +689,48 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
         .chain(indirect_tests.iter())
         .cloned()
         .collect();
+    // Lazy test reload: loaded test namespaces outside the forward closure of the tests run now
+    // are deferred (recorded dirty) instead of reloaded; deferred ones in the closure are flushed.
+    let closure = forward_closure(&graph, &runnable);
+    let dirty_in_scope: BTreeSet<String> = state_opt
+        .as_ref()
+        .map(|st| {
+            st.dirty_test_ns
+                .iter()
+                .filter(|ns| closure.contains(*ns) && graph.all_namespaces.contains(*ns))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut reload_input = changed_ns.clone();
+    if let Some(st) = &state_opt {
+        for ns in dirty_in_scope.difference(&changed_ns) {
+            if let Some(diff) = ns_ast_diff(st, &graph, ns) {
+                unmap_pairs.extend(diff.unmap_syms.into_iter().map(|sym| (ns.clone(), sym)));
+                remove_methods.extend(
+                    diff.remove_methods
+                        .into_iter()
+                        .map(|(sym, dispatch)| (ns.clone(), sym, dispatch)),
+                );
+            }
+        }
+    }
+    reload_input.extend(dirty_in_scope);
+    let full_order = if reload_input.len() > changed_ns.len() {
+        plan_reload(
+            &graph.all_namespaces,
+            &graph.deps,
+            &graph.test_namespaces,
+            &reload_input,
+        )
+        .map(|p| p.reload_order)
+        .unwrap_or_else(|_| plan.reload_order.clone())
+    } else {
+        plan.reload_order.clone()
+    };
+    let (reload_order, deferred) = split_deferred_tests(&graph, full_order, Some(&closure));
+    unmap_pairs.retain(|(ns, _)| !deferred.contains(ns));
+    remove_methods.retain(|(ns, _, _)| !deferred.contains(ns));
 
     let mut client = NreplClient::connect(session.port, Duration::from_millis(opts.timeout_ms))?;
     await_preload(&mut client, opts.timeout_ms, &mut warnings)?;
@@ -1001,7 +740,7 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
         &unmap_pairs,
         &remove_methods,
         &changed_ns,
-        &plan.reload_order,
+        &reload_order,
         &runnable,
         opts.max_bytes,
     )?;
@@ -1013,42 +752,19 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
         if indirect_tests.is_empty() {
             // Nothing else to run.
         } else if opts.fail_fast && direct_failed {
-            if !indirect_tests.is_empty() {
-                warnings.push(format!(
-                    "Fail-fast: skipped {} indirect test namespace(s) after a direct test failure; pass --no-fail-fast to run them.",
-                    indirect_tests.len()
-                ));
-            }
+            warnings.push(format!(
+                "Fail-fast: skipped {} indirect test namespace(s) after a direct test failure; pass --no-fail-fast to run them.",
+                indirect_tests.len()
+            ));
             skipped_tests.extend(indirect_tests);
         } else if indirect_tests.len() > 1 {
-            let mut parallel = run_tests_parallel(
+            test_results.extend(run_tests_parallel_with_retry(
                 &mut client,
                 &indirect_tests,
                 opts.max_bytes,
                 opts.timeout_ms,
-            )?;
-            // Tests sharing global JVM state (with-redefs, registries, instrumentation) can fail
-            // spuriously when interleaved; re-run parallel failures serially for the verdict.
-            let failed: Vec<String> = parallel
-                .iter()
-                .filter(|r| r.status != "ok")
-                .map(|r| r.namespace.clone())
-                .collect();
-            if !failed.is_empty() {
-                for rerun in run_tests_serial(&mut client, &failed, opts.max_bytes)? {
-                    if rerun.status == "ok" {
-                        warnings.push(format!(
-                            "Namespace `{}` failed under parallel execution but passed when re-run serially (shared global state between test namespaces).",
-                            rerun.namespace
-                        ));
-                    }
-                    if let Some(slot) = parallel.iter_mut().find(|r| r.namespace == rerun.namespace)
-                    {
-                        *slot = rerun;
-                    }
-                }
-            }
-            test_results.extend(parallel);
+                &mut warnings,
+            )?);
         } else {
             test_results.extend(run_tests_serial(
                 &mut client,
@@ -1064,6 +780,7 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
     // reload succeeded.
     if let Some(st) = state_opt.as_mut() {
         if reload_err.is_none() {
+            st.dirty_test_ns = next_dirty_tests(&st.dirty_test_ns, &deferred, &closure, &graph);
             match sync {
                 Some(sync) => {
                     let hashes = if opts.explicit_paths.is_empty() {
@@ -1118,7 +835,7 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
         session,
         changed_files,
         changed_namespaces: changed_ns.into_iter().collect(),
-        reloaded_namespaces: plan.reload_order,
+        reloaded_namespaces: reload_order,
         unmapped_symbols: unmap_pairs
             .into_iter()
             .map(|(ns, sym)| format!("{ns}/{sym}"))
@@ -1142,9 +859,49 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
 
 pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedReport, String> {
     let t0 = Instant::now();
-    let cfg = resolve_project_config(&opts.project_dir, &opts.explicit_aliases, &[])?;
-    let graph = scan_project_graph(&opts.project_dir, &cfg.active_paths, &cfg.exclude_test_ns).ok();
+    let cfg = resolve_project_config(
+        &opts.project_dir,
+        &opts.explicit_aliases,
+        &opts.exclude_namespaces,
+    )?;
+    let graph = scan_project_graph(&opts.project_dir, &cfg.active_paths, &cfg.exclude_test_ns);
+    if opts.all && graph.is_err() {
+        return Err(format!(
+            "--all needs the project namespace graph: {}",
+            graph.err().unwrap_or_default()
+        ));
+    }
+    let graph = graph.ok();
     let mut warnings = Vec::new();
+    let vars_by_ns = group_vars_by_ns(&opts.vars)?;
+    let excluded: BTreeSet<&str> = opts.exclude_namespaces.iter().map(String::as_str).collect();
+    let mut namespaces: Vec<String> = Vec::new();
+    if opts.all
+        && let Some(g) = &graph
+    {
+        namespaces.extend(
+            g.test_namespaces
+                .iter()
+                .filter(|ns| !excluded.contains(ns.as_str()))
+                .cloned(),
+        );
+    }
+    for ns in opts.namespaces.iter().chain(vars_by_ns.keys()) {
+        let ns = ns.trim();
+        if ns.is_empty() || namespaces.iter().any(|n| n == ns) {
+            continue;
+        }
+        let in_graph = graph
+            .as_ref()
+            .is_some_and(|g| g.all_namespaces.contains(ns));
+        if !in_graph && non_jvm_namespace(&opts.project_dir, &cfg.active_paths, ns) {
+            warnings.push(format!(
+                "Skipped `{ns}`: only a non-JVM (.cljs/.cljd) source exists for it."
+            ));
+            continue;
+        }
+        namespaces.push(ns.to_string());
+    }
     let (session, mut state_opt, state_path, sync) = ensure_synced_session(
         &opts.project_dir,
         &cfg,
@@ -1155,58 +912,58 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
         &mut warnings,
     )?;
     let _ = (opts.max_length, opts.max_depth);
-    let vars_by_ns = group_vars_by_ns(&opts.vars)?;
-    let mut namespaces = opts.namespaces.clone();
-    for ns in vars_by_ns.keys() {
-        if !namespaces.contains(ns) {
-            namespaces.push(ns.clone());
-        }
-    }
     let explicit_set: BTreeSet<String> = namespaces.iter().cloned().collect();
+    let closure = graph.as_ref().map(|g| forward_closure(g, &namespaces));
     let mut client = NreplClient::connect(session.port, Duration::from_millis(opts.timeout_ms))?;
     await_preload(&mut client, opts.timeout_ms, &mut warnings)?;
     let t_sync = Instant::now();
-    let (mut reload_list, sync_err) = match (&sync, &graph) {
+    // Only files whose content changed since the last sync (plus their loaded reverse
+    // dependents) reload; unchanged targets are never force-reloaded, and the runner requires
+    // targets the JVM has not loaded yet.
+    let stale = match (&sync, &graph) {
         (Some(sync), Some(graph)) => reload_stale_tree(
             &mut client,
             state_opt.as_ref(),
             graph,
             &sync.diff,
             &cfg.active_paths,
+            closure.as_ref(),
             opts.max_bytes,
         )?,
-        _ => (Vec::new(), None),
+        _ => StaleReload::default(),
     };
     let sync_ms = t_sync.elapsed().as_millis() as u64;
-    let (reload_ms, reload_err) = if sync_err.is_some() {
-        (0, sync_err)
-    } else {
-        let explicit_reload = if opts.reload {
-            namespaces.clone()
-        } else {
-            Vec::new()
-        };
+    let mut reload_list = stale.reloaded;
+    // Unmanaged (external/discovered) sessions keep no workspace hashes: force-reload targets.
+    let force = opts.force_reload || sync.is_none() || graph.is_none();
+    let (reload_ms, reload_err) = if stale.error.is_some() {
+        (0, stale.error)
+    } else if force {
         let res = reload_via_nrepl(
             &mut client,
             &[],
             &[],
             &[],
             &explicit_set,
-            &explicit_reload,
+            &namespaces,
             &namespaces,
             opts.max_bytes,
         )?;
-        for ns in explicit_reload {
-            if !reload_list.contains(&ns) {
-                reload_list.push(ns);
+        for ns in &namespaces {
+            if !reload_list.contains(ns) {
+                reload_list.push(ns.clone());
             }
         }
         res
+    } else {
+        (0, None)
     };
     let reload_ms = reload_ms + sync_ms;
     if reload_err.is_none()
-        && let (Some(sync), Some(graph), Some(st)) = (sync, &graph, state_opt.as_mut())
+        && let (Some(sync), Some(graph), Some(st), Some(closure)) =
+            (sync, &graph, state_opt.as_mut(), &closure)
     {
+        st.dirty_test_ns = next_dirty_tests(&st.dirty_test_ns, &stale.deferred, closure, graph);
         record_sync(st, graph, sync.curr_hashes, sync.curr_head);
         let _ = save_state(&state_path, st);
     }
@@ -1214,7 +971,17 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
     let mut test_results = if reload_err.is_some() {
         Vec::new()
     } else if vars_by_ns.is_empty() {
-        run_tests_serial(&mut client, &namespaces, opts.max_bytes)?
+        if namespaces.len() > 1 {
+            run_tests_parallel_with_retry(
+                &mut client,
+                &namespaces,
+                opts.max_bytes,
+                opts.timeout_ms,
+                &mut warnings,
+            )?
+        } else {
+            run_tests_serial(&mut client, &namespaces, opts.max_bytes)?
+        }
     } else {
         let mut out = Vec::new();
         for ns in &namespaces {
@@ -1265,6 +1032,70 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
         error_message: reload_err,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })
+}
+
+/// Whether `ns` has only a non-JVM (`.cljs` / `.cljd`) source file under the active paths.
+fn non_jvm_namespace(project_dir: &Path, active_paths: &[String], ns: &str) -> bool {
+    let stem = ns.replace('.', "/").replace('-', "_");
+    active_paths.iter().any(|p| {
+        ["cljs", "cljd"]
+            .iter()
+            .any(|ext| project_dir.join(p).join(format!("{stem}.{ext}")).is_file())
+    })
+}
+
+/// `roots` plus every project namespace they (transitively) require.
+pub fn forward_closure(graph: &ProjectNsGraph, roots: &[String]) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<&str> = roots.iter().map(String::as_str).collect();
+    while let Some(ns) = stack.pop() {
+        if !out.insert(ns.to_string()) {
+            continue;
+        }
+        if let Some(deps) = graph.deps.get(ns) {
+            stack.extend(deps.iter().map(String::as_str));
+        }
+    }
+    out
+}
+
+/// Split a reload order into the namespaces to reload now and the test namespaces deferred
+/// because they lie outside `closure` (the forward closure of the tests being run).
+/// `None` defers nothing.
+fn split_deferred_tests(
+    graph: &ProjectNsGraph,
+    order: Vec<String>,
+    closure: Option<&BTreeSet<String>>,
+) -> (Vec<String>, BTreeSet<String>) {
+    let Some(closure) = closure else {
+        return (order, BTreeSet::new());
+    };
+    let mut deferred = BTreeSet::new();
+    let now = order
+        .into_iter()
+        .filter(|ns| {
+            let defer = graph.test_namespaces.contains(ns) && !closure.contains(ns);
+            if defer {
+                deferred.insert(ns.clone());
+            }
+            !defer
+        })
+        .collect();
+    (now, deferred)
+}
+
+/// Dirty test namespaces after a successful sync: previously dirty plus newly deferred ones,
+/// minus those inside `closure` (reloaded now or loaded fresh by the runner) and deleted ones.
+fn next_dirty_tests(
+    prev: &BTreeSet<String>,
+    deferred: &BTreeSet<String>,
+    closure: &BTreeSet<String>,
+    graph: &ProjectNsGraph,
+) -> BTreeSet<String> {
+    prev.union(deferred)
+        .filter(|ns| !closure.contains(*ns) && graph.all_namespaces.contains(*ns))
+        .cloned()
+        .collect()
 }
 
 /// Inline the failing `deftest` sources (tree-sitter lookup, no JVM) into failed results.
@@ -1513,24 +1344,50 @@ fn ns_ast_diff(st: &ManagedSessionState, graph: &ProjectNsGraph, ns: &str) -> Op
     Some(diff_defs(&prev_defs, &curr_info.defs))
 }
 
+/// Result of [`reload_stale_tree`].
+#[derive(Debug, Default)]
+struct StaleReload {
+    /// Reload order actually sent (each reload guarded by `find-ns`).
+    reloaded: Vec<String>,
+    /// Compile/load error or dependency cycle.
+    error: Option<String>,
+    /// Stale test namespaces outside the run closure whose reload was deferred.
+    deferred: BTreeSet<String>,
+}
+
 /// Bring the warm JVM in line with files changed since the last sync: drop deleted namespaces
 /// and vars, then reload the reverse closure of the stale namespaces that are already loaded.
-/// Returns the reload order and `Some(error)` on a compile/load error or dependency cycle.
+/// With `closure` (the forward dependency closure of the tests about to run), stale test
+/// namespaces outside it are deferred and previously deferred ones inside it are flushed;
+/// `None` reloads (and flushes) everything.
 fn reload_stale_tree(
     client: &mut NreplClient,
     st: Option<&ManagedSessionState>,
     graph: &ProjectNsGraph,
     diff: &TreeSyncDiff,
     active_paths: &[String],
+    closure: Option<&BTreeSet<String>>,
     max_bytes: usize,
-) -> Result<(Vec<String>, Option<String>), String> {
-    if diff.changed_files.is_empty() && diff.deleted_files.is_empty() {
-        return Ok((Vec::new(), None));
+) -> Result<StaleReload, String> {
+    let dirty: BTreeSet<String> = st
+        .map(|st| {
+            st.dirty_test_ns
+                .iter()
+                .filter(|ns| {
+                    graph.all_namespaces.contains(*ns) && closure.is_none_or(|c| c.contains(*ns))
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if diff.changed_files.is_empty() && diff.deleted_files.is_empty() && dirty.is_empty() {
+        return Ok(StaleReload::default());
     }
     let mut stale_ns = namespaces_for_files(graph, &diff.changed_files);
     let (removed_ns, deleted_dependents) =
         collect_removed_and_dependents(st, graph, &diff.deleted_files, active_paths);
     stale_ns.extend(deleted_dependents);
+    stale_ns.extend(dirty);
     let mut unmap_pairs = Vec::new();
     let mut remove_methods = Vec::new();
     if let Some(st) = st {
@@ -1553,28 +1410,36 @@ fn reload_stale_tree(
     ) {
         Ok(p) => p,
         Err(PlanError::CycleDetected { namespaces }) => {
-            return Ok((
-                Vec::new(),
-                Some(format!(
+            return Ok(StaleReload {
+                error: Some(format!(
                     "Namespace dependency cycle detected among: {}",
                     namespaces.join(", ")
                 )),
-            ));
+                ..Default::default()
+            });
         }
     };
+    let (order, deferred) = split_deferred_tests(graph, plan.reload_order, closure);
+    // Deferred namespaces keep their vars until flushed; unmap only reloaded ones.
+    unmap_pairs.retain(|(ns, _)| !deferred.contains(ns));
+    remove_methods.retain(|(ns, _, _)| !deferred.contains(ns));
     // Empty `changed_ns` / test sets: every reload is guarded by `find-ns`, so namespaces the
     // JVM never loaded stay unloaded.
-    let (_, err) = reload_via_nrepl(
+    let (_, error) = reload_via_nrepl(
         client,
         &removed_ns,
         &unmap_pairs,
         &remove_methods,
         &BTreeSet::new(),
-        &plan.reload_order,
+        &order,
         &[],
         max_bytes,
     )?;
-    Ok((plan.reload_order, err))
+    Ok(StaleReload {
+        reloaded: order,
+        error,
+        deferred,
+    })
 }
 
 /// Last-synced hashes advanced only for the files that were actually reloaded or deleted.
@@ -1610,9 +1475,17 @@ fn record_sync(
     update_snapshots(st, graph);
 }
 
+/// Snapshot every namespace's definitions as loaded; dirty (deferred) test namespaces keep the
+/// snapshot of the version still loaded, so their later flush unmaps removed vars.
 fn update_snapshots(state: &mut ManagedSessionState, graph: &ProjectNsGraph) {
     let mut snaps = BTreeMap::new();
     for (ns, info) in &graph.files_by_ns {
+        if state.dirty_test_ns.contains(ns)
+            && let Some(prev) = state.ast_snapshots.get(ns)
+        {
+            snaps.insert(ns.clone(), prev.clone());
+            continue;
+        }
         let map: BTreeMap<String, StoredDef> = info
             .defs
             .iter()
@@ -1817,8 +1690,41 @@ fn run_tests_serial(
     Ok(results)
 }
 
+/// Run test namespaces in parallel, then re-run parallel failures serially for the verdict:
+/// tests sharing global JVM state (with-redefs, registries, instrumentation) can fail
+/// spuriously when interleaved.
+fn run_tests_parallel_with_retry(
+    client: &mut NreplClient,
+    test_namespaces: &[String],
+    max_bytes: usize,
+    timeout_ms: u64,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<TestNsResult>, String> {
+    let mut parallel = run_tests_parallel(client, test_namespaces, max_bytes, timeout_ms)?;
+    let failed: Vec<String> = parallel
+        .iter()
+        .filter(|r| r.status != "ok")
+        .map(|r| r.namespace.clone())
+        .collect();
+    if failed.is_empty() {
+        return Ok(parallel);
+    }
+    for rerun in run_tests_serial(client, &failed, max_bytes)? {
+        if rerun.status == "ok" {
+            warnings.push(format!(
+                "Namespace `{}` failed under parallel execution but passed when re-run serially (shared global state between test namespaces).",
+                rerun.namespace
+            ));
+        }
+        if let Some(slot) = parallel.iter_mut().find(|r| r.namespace == rerun.namespace) {
+            *slot = rerun;
+        }
+    }
+    Ok(parallel)
+}
+
 /// Run test namespaces concurrently in the warm JVM on a bounded fixed thread pool
-/// (`min(4, count)` threads). Namespaces are loaded serially first (concurrent `require` is not
+/// (`clamp(available cores, 2, 8)` threads, at most one per namespace). Namespaces are loaded serially first (concurrent `require` is not
 /// safe); each task binds its own `*test-out*` StringWriter. Results keep the input order.
 fn run_tests_parallel(
     client: &mut NreplClient,
@@ -1830,7 +1736,11 @@ fn run_tests_parallel(
         return Ok(Vec::new());
     }
     let run_one = run_one_test_fn_expr(max_bytes);
-    let threads = test_namespaces.len().min(4);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+        .min(test_namespaces.len());
     let ns_vec = test_namespaces
         .iter()
         .map(|t| format!("'{t}"))

@@ -1,6 +1,7 @@
 //! Pure-Rust `tree-sitter-clojure` code intelligence: rich definitions, `:require` alias tables,
-//! a compact project map, `code slice` (seed definitions + cross-file call graph + related
-//! tests in one call), and `code trace-key` (keyword write/read/dispatch dataflow). JVM `:clj`
+//! a compact project map, and `code slice` (seed definitions + cross-file call graph + `:kw`
+//! write/read/dispatch dataflow + line-numbered, windowed sources + related tests in one
+//! call). JVM `:clj`
 //! reader-conditional branches are selected (CLJS-only code is pruned) exactly like the
 //! namespace graph.
 
@@ -175,31 +176,9 @@ fn rel_path_of(project_dir: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-struct ParsedFile {
-    intel: FileIntel,
-    src: String,
-    tree: Tree,
-}
-
-/// Parse and analyze all project files on a few threads (one parser each), largest files
-/// first so the biggest file does not finish last. Output keeps the sorted path order.
-/// With `needles`, files containing none of them are skipped before parsing.
-fn parse_files(
-    project_dir: &Path,
-    cfg: &ProjectConfig,
-    needles: Option<&[String]>,
-) -> Result<Vec<ParsedFile>, String> {
-    let files = collect_files(project_dir, cfg)?;
-    parse_paths(project_dir, &files, needles, false)
-}
-
-/// With `ignore_case`, `needles` must already be lowercase.
-fn parse_paths(
-    project_dir: &Path,
-    files: &[PathBuf],
-    needles: Option<&[String]>,
-    ignore_case: bool,
-) -> Result<Vec<ParsedFile>, String> {
+/// Parse and analyze `files` on a few threads (one parser each), largest files first so the
+/// biggest file does not finish last. Output keeps the input path order.
+fn parse_paths(project_dir: &Path, files: &[PathBuf]) -> Result<Vec<FileIntel>, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut order: Vec<(u64, usize)> = files
         .iter()
@@ -213,10 +192,10 @@ fn parse_paths(
         .clamp(1, 8)
         .min(files.len().max(1));
     let next = AtomicUsize::new(0);
-    let results: Vec<Result<Vec<(usize, ParsedFile)>, String>> = std::thread::scope(|scope| {
+    let results: Vec<Result<Vec<(usize, FileIntel)>, String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|_| {
-                scope.spawn(|| -> Result<Vec<(usize, ParsedFile)>, String> {
+                scope.spawn(|| -> Result<Vec<(usize, FileIntel)>, String> {
                     let mut parser = new_parser()?;
                     let mut out = Vec::new();
                     loop {
@@ -228,22 +207,12 @@ fn parse_paths(
                         let Ok(src) = fs::read_to_string(path) else {
                             continue;
                         };
-                        if let Some(ns) = needles {
-                            let hay = if ignore_case {
-                                std::borrow::Cow::Owned(src.to_lowercase())
-                            } else {
-                                std::borrow::Cow::Borrowed(src.as_str())
-                            };
-                            if !ns.iter().any(|n| hay.contains(n.as_str())) {
-                                continue;
-                            }
-                        }
                         let Some(tree) = parser.parse(&src, None) else {
                             continue;
                         };
                         let rel = rel_path_of(project_dir, path);
                         if let Some(intel) = analyze_tree(&rel, &src, &tree) {
-                            out.push((*idx, ParsedFile { intel, src, tree }));
+                            out.push((*idx, intel));
                         }
                     }
                     Ok(out)
@@ -269,10 +238,7 @@ fn parse_paths(
 /// Scan every `.clj`/`.cljc` file with an `ns` form under the project's source/test paths.
 pub fn scan_project(project_dir: &Path, cfg: &ProjectConfig) -> Result<ProjectIntel, String> {
     Ok(ProjectIntel {
-        files: parse_files(project_dir, cfg, None)?
-            .into_iter()
-            .map(|p| p.intel)
-            .collect(),
+        files: parse_paths(project_dir, &collect_files(project_dir, cfg)?)?,
     })
 }
 
@@ -731,18 +697,26 @@ fn ns_summary_line(f: &FileIntel, test_ns: Option<&str>, with_top: bool) -> Stri
     line
 }
 
-/// The whole agent workflow, printed first so a long namespace list can never bury it.
-const CONTEXT_WORKFLOW: &str = "\
-cljember workflow (5 commands; use instead of rg/cat/sed over .clj files and cold `clojure -M:test`):
-1. Explore (1 call, no JVM): `cljember code slice --query \"<terms>\" --output text` (call graph + defs + tests; also accepts `--symbols <ns/a>,<ns/b>` or `--ns <ns>`)
-2. Keyword dataflow (no JVM): `cljember code trace-key --key :<kw> --output text` (writes vs reads by defn)
-3. Live runtime trace: `cljember repl trace --vars <ns/fn1>,<ns/fn2> --code '<expr>' --output table`
-4. Warm REPL eval: `cljember repl eval-code --code '<expr>' --output table`
-5. Verify (warm nREPL, never cold `clojure -M:test`): `cljember test run-changed --output table` | `test run-namespaces --namespaces <ns> [--vars <ns/test>]`
+/// The whole agent workflow (3 commands), shared by `agent init-config` and printed first in
+/// `warm-up --context` so a long namespace list can never bury it.
+pub const AGENT_WORKFLOW: &str = "\
+cljember workflow (3 commands; use instead of rg/cat/sed/grep -n over .clj files and cold `clojure`/`java` JVM runs):
+1. Explore (no JVM): `cljember code slice --query \"<terms>\" --output text` (call graph, `:kw` flow, line-numbered windowed defs & tests; `--symbols ns/fn` for a full body, `--ns <ns>` for a namespace)
+2. Eval (warm REPL): `cljember repl eval-code --code '<expr>' --output table`
+3. Verify (warm nREPL): `cljember test run-changed --output table` | `cljember test run-namespaces --namespaces <ns> [--all] [--vars <ns/test>] --output table`
+Edit `.clj`/`.cljc` files with native `Edit`/`Write` (delimiters are checked automatically after every edit).
 ";
 
-/// Hub namespaces (most dependents) that list their key public definitions on large repos.
-const CONTEXT_TOP_DEF_NS: usize = 8;
+const CONTEXT_WORKFLOW: &str = AGENT_WORKFLOW;
+
+/// Top-ranked primary `src/` namespaces that list their key public definitions.
+const CONTEXT_TOP_DEF_NS: usize = 15;
+
+/// Whether a project-relative path lies under the primary `src/` root (vendored/secondary roots
+/// such as `inlined/`, `parser/`, `extract/`, `vendor/`, `resources/` do not).
+fn is_primary_src(rel: &str) -> bool {
+    rel.split('/').next() == Some("src")
+}
 
 /// Compact Clojure project map for `SessionStart` context injection (at most `max_chars`).
 /// The rendered map is cached in the cljember runtime dir, keyed by every source file's path,
@@ -756,7 +730,7 @@ pub fn build_repo_context(
     let files = collect_files(project_dir, cfg)?;
     let mut hasher = Sha256::new();
     hasher.update(format!(
-        "v5|{max_chars}|{}|{}\n",
+        "v6|{max_chars}|{}|{}\n",
         cfg.aliases.join(","),
         intel_paths(project_dir, cfg).join(",")
     ));
@@ -790,10 +764,7 @@ pub fn build_repo_context(
         return Ok(body.to_string());
     }
     let intel = ProjectIntel {
-        files: parse_paths(project_dir, &files, None, false)?
-            .into_iter()
-            .map(|p| p.intel)
-            .collect(),
+        files: parse_paths(project_dir, &files)?,
     };
     let out = render_repo_context(project_dir, cfg, &intel, max_chars);
     if let Some(cp) = &cache_path {
@@ -846,7 +817,7 @@ pub fn render_repo_context(
     }
 
     let header = format!(
-        "cljember project map ({project_name} | aliases: {aliases} | paths: {})\n{} src ns ({} defs), {} test ns. Format: ns (file, lines) [test: ns] — protocols | multimethods | defs\n",
+        "cljember project map ({project_name} | aliases: {aliases} | paths: {})\n{} src ns ({} defs), {} test ns. Format (primary src/ hubs first): ns (file, lines) [test: ns] — protocols | multimethods | defs (top: key defs)\n",
         intel_paths(project_dir, cfg).join(","),
         src_files.len(),
         n_defs,
@@ -868,82 +839,88 @@ pub fn render_repo_context(
 
     let fixed = header.chars().count() + CONTEXT_WORKFLOW.chars().count();
     let budget = max_chars.saturating_sub(fixed);
-    let total: usize = lines.iter().map(|(l, _)| l.chars().count() + 1).sum();
 
-    let mut body = String::new();
-    if lines.len() <= MAX_CONTEXT_DETAILED_NS && total <= budget {
-        for (l, _) in &lines {
-            body.push_str(l);
-            body.push('\n');
+    // Primary `src/` roots first, then hub score: dependents dominate, size and
+    // protocols/multimethods break ties (a tiny protocol file never outranks a core hub).
+    let mut ranked: Vec<usize> = (0..lines.len()).collect();
+    let score = |f: &FileIntel| -> (bool, usize) {
+        let poly = f
+            .defs
+            .iter()
+            .filter(|d| matches!(d.kind.as_str(), "defprotocol" | "defmulti"))
+            .count();
+        let deps = dependents.get(f.ns_name.as_str()).copied().unwrap_or(0);
+        (
+            is_primary_src(&f.rel_path),
+            deps * 4 + f.line_count / 120 + poly * 2,
+        )
+    };
+    ranked.sort_by(|a, b| {
+        score(lines[*b].1)
+            .cmp(&score(lines[*a].1))
+            .then_with(|| lines[*a].1.ns_name.cmp(&lines[*b].1.ns_name))
+    });
+    let total: usize = lines.iter().map(|(l, _)| l.chars().count() + 1).sum();
+    let all_fit = lines.len() <= MAX_CONTEXT_DETAILED_NS && total <= budget;
+    let reserve = if all_fit { 0 } else { 240.min(budget / 3) };
+    let mut used = 0;
+    let mut top_extra = 0;
+    let mut chosen: Vec<(usize, String)> = Vec::new();
+    for (rank, idx) in ranked.iter().copied().enumerate() {
+        if chosen.len() >= MAX_CONTEXT_DETAILED_NS {
+            break;
         }
-    } else {
-        // Prioritize namespaces with protocols/multimethods and the most dependents.
-        let mut ranked: Vec<usize> = (0..lines.len()).collect();
-        let score = |f: &FileIntel| -> (usize, usize, usize) {
-            let poly = f
-                .defs
-                .iter()
-                .filter(|d| matches!(d.kind.as_str(), "defprotocol" | "defmulti"))
-                .count();
-            (
-                usize::from(poly > 0),
-                dependents.get(f.ns_name.as_str()).copied().unwrap_or(0),
-                f.defs.len(),
-            )
-        };
-        ranked.sort_by(|a, b| score(lines[*b].1).cmp(&score(lines[*a].1)));
-        let reserve = 240.min(budget / 3);
-        let mut used = 0;
-        let mut chosen: BTreeMap<usize, String> = BTreeMap::new();
-        for (rank, idx) in ranked.into_iter().enumerate() {
-            if chosen.len() >= MAX_CONTEXT_DETAILED_NS {
+        let f = lines[idx].1;
+        let mut line = lines[idx].0.clone();
+        if rank < CONTEXT_TOP_DEF_NS && is_primary_src(&f.rel_path) {
+            let with_top = ns_summary_line(f, test_ns_of(f).as_deref(), true);
+            let extra = with_top.chars().count() - line.chars().count();
+            // Never let `top:` lists push a namespace out of a map that fits without them.
+            let fits = if all_fit {
+                total + top_extra + extra <= budget
+            } else {
+                used + with_top.chars().count() + 1 + reserve <= budget
+            };
+            if fits {
+                top_extra += extra;
+                line = with_top;
+            }
+        }
+        let len = line.chars().count() + 1;
+        if used + len + reserve > budget {
+            continue;
+        }
+        used += len;
+        chosen.push((idx, line));
+    }
+    let mut body = String::new();
+    for (_, line) in &chosen {
+        body.push_str(line);
+        body.push('\n');
+    }
+    let chosen_idx: BTreeSet<usize> = chosen.iter().map(|(i, _)| *i).collect();
+    let rest: Vec<&str> = ranked
+        .iter()
+        .filter(|i| !chosen_idx.contains(i))
+        .map(|i| lines[*i].1.ns_name.as_str())
+        .collect();
+    if !rest.is_empty() {
+        let mut summary = format!("+{} more src ns: ", rest.len());
+        let limit = budget.saturating_sub(used).max(40);
+        for (i, ns) in rest.iter().enumerate() {
+            let piece = if i == 0 {
+                ns.to_string()
+            } else {
+                format!(", {ns}")
+            };
+            if summary.chars().count() + piece.chars().count() + 2 > limit {
+                summary.push_str(", …");
                 break;
             }
-            let f = lines[idx].1;
-            let is_hub = rank < CONTEXT_TOP_DEF_NS
-                && dependents.get(f.ns_name.as_str()).copied().unwrap_or(0) > 0;
-            let mut line = lines[idx].0.clone();
-            if is_hub {
-                let with_top = ns_summary_line(f, test_ns_of(f).as_deref(), true);
-                if used + with_top.chars().count() + 1 + reserve <= budget {
-                    line = with_top;
-                }
-            }
-            let len = line.chars().count() + 1;
-            if used + len + reserve > budget {
-                continue;
-            }
-            used += len;
-            chosen.insert(idx, line);
+            summary.push_str(&piece);
         }
-        for line in chosen.values() {
-            body.push_str(line);
-            body.push('\n');
-        }
-        let rest: Vec<&str> = lines
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !chosen.contains_key(i))
-            .map(|(_, (_, f))| f.ns_name.as_str())
-            .collect();
-        if !rest.is_empty() {
-            let mut summary = format!("+{} more src ns: ", rest.len());
-            let limit = budget.saturating_sub(used).max(40);
-            for (i, ns) in rest.iter().enumerate() {
-                let piece = if i == 0 {
-                    ns.to_string()
-                } else {
-                    format!(", {ns}")
-                };
-                if summary.chars().count() + piece.chars().count() + 2 > limit {
-                    summary.push_str(", …");
-                    break;
-                }
-                summary.push_str(&piece);
-            }
-            body.push_str(&summary);
-            body.push('\n');
-        }
+        body.push_str(&summary);
+        body.push('\n');
     }
     let mut out = format!("{CONTEXT_WORKFLOW}{header}{body}");
     if out.chars().count() > max_chars {
@@ -1187,25 +1164,6 @@ fn symbol_candidates(file: &FileIntel, sym: &str) -> Vec<(String, String)> {
     }
 }
 
-/// Cap `source` to `max` bytes at a line boundary, appending a truncation marker.
-fn cap_source_bytes(source: &str, max: usize, start: usize, end: usize) -> (String, bool) {
-    if source.len() <= max {
-        return (source.to_string(), false);
-    }
-    let marker = format!(";; ... [truncated, full L{start}-L{end}]");
-    let limit = max.saturating_sub(marker.len() + 1);
-    let mut out = String::new();
-    for line in source.lines() {
-        if out.len() + line.len() + 1 > limit {
-            break;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out.push_str(&marker);
-    (out, true)
-}
-
 // ---------------------------------------------------------------------------------------------
 // 2. Code slice: seed definitions + cross-file call graph + related tests in one call
 // ---------------------------------------------------------------------------------------------
@@ -1261,9 +1219,26 @@ pub struct DefSnippet {
     pub end_line: usize,
     /// `seed`, `callee` (1-hop, or 2-hop with `--depth 2`), or `test`.
     pub relation: String,
+    /// Cut at the byte budget.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// Large definition shown as its header plus windows around query/call-graph hits.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub windowed: bool,
+    /// Source lines prefixed with `L<line>: ` (omitted ranges as `;; ...` markers).
     pub source: String,
+}
+
+/// Keyword dataflow of one `:kw` query token (top write/dispatch/read hits).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct KeyFlow {
+    pub key: String,
+    pub write_count: usize,
+    pub read_count: usize,
+    pub dispatch_count: usize,
+    pub other_count: usize,
+    pub hits: Vec<KeyHit>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1279,11 +1254,16 @@ pub struct SliceReport {
     pub ns: Option<String>,
     pub total_matched: usize,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keyword_flow: Vec<KeyFlow>,
     pub graph: Vec<SliceNode>,
     pub defs: Vec<DefSnippet>,
     pub tests: Vec<DefSnippet>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_found: Vec<String>,
+    /// `--symbols` without an exact match, resolved by name/namespace similarity.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fuzzy: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1495,6 +1475,33 @@ impl<'a> Linker<'a> {
             .collect()
     }
 
+    /// `(line, role)` of every occurrence of `key` in `d` (absolute line numbers).
+    fn key_hits(&mut self, d: &'a RichDef, key: &KeySpec) -> Vec<(usize, KeyRole)> {
+        let Some(file) = self.file_by_path.get(d.rel_path.as_str()).copied() else {
+            return Vec::new();
+        };
+        let src = d.source.as_str();
+        let Some(tree) = self.parser.parse(src, None) else {
+            return Vec::new();
+        };
+        let mut walker = KeyWalker {
+            src,
+            intel: file,
+            key,
+            hits: Vec::new(),
+        };
+        for form in forms(tree.root_node(), src) {
+            walker.visit(form, Ctx::Normal, &mut Vec::new());
+        }
+        let mut seen = BTreeSet::new();
+        walker
+            .hits
+            .into_iter()
+            .filter(|h| seen.insert(*h))
+            .map(|(l, r)| (d.start_line + l - 1, r))
+            .collect()
+    }
+
     /// Project definitions called by `d` (1 hop), in source order.
     fn callees(&mut self, d: &'a RichDef) -> Vec<&'a RichDef> {
         let Some(file) = self.file_by_path.get(d.rel_path.as_str()).copied() else {
@@ -1575,8 +1582,153 @@ fn ns_seed_rank(d: &RichDef) -> i64 {
     substantive * 100 + i64::from(d.doc.is_some()) * 30 + lines
 }
 
-fn snippet(d: &RichDef, relation: &str, cap: usize) -> DefSnippet {
-    let (source, truncated) = cap_source_bytes(&d.source, cap, d.start_line, d.end_line);
+/// Lines of a data `def` shown in a multi-definition slice.
+const DATA_DEF_MAX_LINES: usize = 15;
+/// Function definitions longer than this are windowed in a multi-definition slice.
+const WINDOW_MIN_LINES: usize = 75;
+const WINDOW_HEADER_LINES: usize = 15;
+const WINDOW_RADIUS: usize = 10;
+/// Byte cap of one windowed definition.
+const WINDOWED_DEF_MAX_BYTES: usize = 3500;
+
+/// How a definition body is rendered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyMode {
+    /// Every line (up to the byte cap).
+    Full,
+    /// Data `def`s capped to 15 lines; functions over 75 lines reduced to their header plus
+    /// `±10`-line windows around lines matching a needle.
+    Windowed,
+}
+
+fn numbered(n: usize, line: &str) -> String {
+    format!("L{n}: {line}\n")
+}
+
+/// Render `d`'s source with `L<line>: ` prefixes; `(text, cut_at_budget, windowed)`.
+fn render_body(
+    d: &RichDef,
+    mode: BodyMode,
+    needles: &[Vec<String>],
+    cap: usize,
+) -> (String, bool, bool) {
+    let lines: Vec<&str> = d.source.lines().collect();
+    let n = lines.len();
+    let label = format!(
+        "{}/{}",
+        d.target_ns.as_deref().unwrap_or(&d.ns_name),
+        d.name
+    );
+    let full_hint = format!("pass --symbols {label} for full body");
+    let mut out = String::new();
+    let push_capped = |out: &mut String, text: String, reserve: usize, cap: usize| -> bool {
+        if out.len() + text.len() + reserve > cap {
+            return false;
+        }
+        out.push_str(&text);
+        true
+    };
+    if mode == BodyMode::Windowed
+        && matches!(d.kind.as_str(), "def" | "defonce")
+        && n > DATA_DEF_MAX_LINES
+    {
+        for (i, l) in lines.iter().take(DATA_DEF_MAX_LINES).enumerate() {
+            if !push_capped(&mut out, numbered(d.start_line + i, l), 96, cap) {
+                break;
+            }
+        }
+        out.push_str(&format!(
+            ";; ... [L{}-L{}, {n} lines total; {full_hint}]",
+            d.start_line, d.end_line
+        ));
+        return (out, false, true);
+    }
+    if mode == BodyMode::Windowed && n > WINDOW_MIN_LINES {
+        let cap = cap.min(WINDOWED_DEF_MAX_BYTES);
+        let lower: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
+        // Windows around the first needle tier with hits (query terms, then graph names).
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for tier in needles {
+            for (i, l) in lower.iter().enumerate().skip(WINDOW_HEADER_LINES) {
+                if !tier.iter().any(|nd| l.contains(nd.as_str())) {
+                    continue;
+                }
+                let (a, b) = (
+                    i.saturating_sub(WINDOW_RADIUS).max(WINDOW_HEADER_LINES),
+                    (i + WINDOW_RADIUS).min(n - 1),
+                );
+                match ranges.last_mut() {
+                    Some(last) if a <= last.1 + 2 => last.1 = last.1.max(b),
+                    _ => ranges.push((a, b)),
+                }
+            }
+            if !ranges.is_empty() {
+                break;
+            }
+        }
+        let mut shown_to = 0usize; // exclusive index of the last emitted line
+        let mut full = true;
+        for (i, l) in lines.iter().take(WINDOW_HEADER_LINES).enumerate() {
+            if !push_capped(&mut out, numbered(d.start_line + i, l), 128, cap) {
+                full = false;
+                break;
+            }
+            shown_to = i + 1;
+        }
+        'windows: for (a, b) in ranges {
+            if !full {
+                break;
+            }
+            // Never mark a single omitted line: show it instead.
+            let a = if a <= shown_to + 1 { shown_to } else { a };
+            if a > shown_to {
+                let marker = format!(
+                    ";; ... [L{}-L{} omitted]\n",
+                    d.start_line + shown_to,
+                    d.start_line + a - 1
+                );
+                if !push_capped(&mut out, marker, 128, cap) {
+                    break;
+                }
+            }
+            for (i, l) in lines.iter().enumerate().take(b + 1).skip(a.max(shown_to)) {
+                if !push_capped(&mut out, numbered(d.start_line + i, l), 128, cap) {
+                    break 'windows;
+                }
+                shown_to = i + 1;
+            }
+        }
+        if shown_to < n {
+            out.push_str(&format!(
+                ";; ... [L{}-L{} omitted; {n} lines total; {full_hint}]",
+                d.start_line + shown_to,
+                d.end_line
+            ));
+        }
+        return (out, false, true);
+    }
+    for (i, l) in lines.iter().enumerate() {
+        if !push_capped(&mut out, numbered(d.start_line + i, l), 96, cap) {
+            out.push_str(&format!(
+                ";; ... [truncated at L{}, full L{}-L{}; {full_hint}]",
+                d.start_line + i,
+                d.start_line,
+                d.end_line
+            ));
+            return (out, true, false);
+        }
+    }
+    (out, false, false)
+}
+
+fn snippet(
+    d: &RichDef,
+    relation: &str,
+    mode: BodyMode,
+    needles: &[Vec<String>],
+    cap: usize,
+) -> DefSnippet {
+    let (source, truncated, windowed) = render_body(d, mode, needles, cap);
     DefSnippet {
         namespace: d.target_ns.clone().unwrap_or_else(|| d.ns_name.clone()),
         name: d.name.clone(),
@@ -1587,8 +1739,178 @@ fn snippet(d: &RichDef, relation: &str, cap: usize) -> DefSnippet {
         end_line: d.end_line,
         relation: relation.to_string(),
         truncated,
+        windowed,
         source,
     }
+}
+
+/// Definitions resembling an unmatched `--symbols` entry: in its namespace, names (or
+/// docstrings) containing the name, else (for namespaces with at most 12 definitions) the
+/// namespace's top definitions; otherwise project-wide name substring matches.
+fn fuzzy_defs<'a>(intel: &'a ProjectIntel, raw: &str) -> Vec<&'a RichDef> {
+    const MAX_FUZZY: usize = 6;
+    let t = parse_def_target(raw);
+    let want = t.name.to_lowercase();
+    let name_hit =
+        |d: &RichDef| !is_test_kind(d) && !want.is_empty() && d.name.to_lowercase().contains(&want);
+    let rank = |a: &&RichDef, b: &&RichDef| {
+        ns_seed_rank(b)
+            .cmp(&ns_seed_rank(a))
+            .then_with(|| a.start_line.cmp(&b.start_line))
+    };
+    if let Some(ns) = &t.ns
+        && let Some(f) = intel.file_for_ns(ns)
+    {
+        let mut hits: Vec<&RichDef> = f
+            .defs
+            .iter()
+            .filter(|d| {
+                name_hit(d)
+                    || (!is_test_kind(d)
+                        && d.doc
+                            .as_deref()
+                            .is_some_and(|doc| doc.to_lowercase().contains(&want)))
+            })
+            .collect();
+        if hits.is_empty() && f.defs.len() <= 12 {
+            hits = f.defs.iter().filter(|d| !is_test_kind(d)).collect();
+        }
+        hits.sort_by(rank);
+        hits.truncate(MAX_FUZZY);
+        if !hits.is_empty() {
+            return hits;
+        }
+    }
+    if want.len() < 3 {
+        return Vec::new();
+    }
+    let mut hits: Vec<&RichDef> = intel
+        .files
+        .iter()
+        .filter(|f| !f.is_test)
+        .flat_map(|f| f.defs.iter())
+        .filter(|d| name_hit(d))
+        .collect();
+    hits.sort_by(|a, b| {
+        path_rank(&a.rel_path)
+            .cmp(&path_rank(&b.rel_path))
+            .then_with(|| a.name.len().cmp(&b.name.len()))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+            .then_with(|| a.start_line.cmp(&b.start_line))
+    });
+    hits.truncate(MAX_FUZZY);
+    hits
+}
+
+/// `:kw` tokens of a query as key specs (deduplicated by display form).
+fn query_keys(q: &str) -> Vec<(KeySpec, String)> {
+    let mut out: Vec<(KeySpec, String)> = Vec::new();
+    for raw in q.split(|c: char| c.is_whitespace() || c == ',') {
+        if raw.len() < 2 || !raw.starts_with(':') {
+            continue;
+        }
+        if let Ok((spec, display)) = normalize_key(raw)
+            && !out.iter().any(|(_, d)| *d == display)
+        {
+            out.push((spec, display));
+        }
+    }
+    out
+}
+
+/// Hits shown per `## Keyword Flow` section (all keys together).
+const KEY_FLOW_MAX_HITS: usize = 12;
+
+/// Keyword flow of every `:kw` query token over in-scope non-test definitions, plus the
+/// definitions that write or dispatch on any of the keys (score boost).
+fn keyword_flows<'a>(
+    intel: &'a ProjectIntel,
+    linker: &mut Linker<'a>,
+    keys: &[(KeySpec, String)],
+    in_scope: &dyn Fn(&str) -> bool,
+) -> (Vec<KeyFlow>, BTreeSet<(&'a str, usize)>) {
+    let mut boost = BTreeSet::new();
+    let mut flows = Vec::new();
+    if keys.is_empty() {
+        return (flows, boost);
+    }
+    let per_key = (KEY_FLOW_MAX_HITS / keys.len()).max(4);
+    for (key, display) in keys {
+        let mut all: Vec<(KeyRole, KeyHit)> = Vec::new();
+        for f in intel
+            .files
+            .iter()
+            .filter(|f| !f.is_test && in_scope(&f.ns_name))
+        {
+            for d in f.defs.iter().chain(f.impls.iter()) {
+                if is_test_kind(d) || !d.source.contains(key.name.as_str()) {
+                    continue;
+                }
+                let hits = linker.key_hits(d, key);
+                if hits
+                    .iter()
+                    .any(|(_, r)| matches!(r, KeyRole::Write | KeyRole::Dispatch))
+                {
+                    boost.insert(def_id(d));
+                }
+                let lines: Vec<&str> = d.source.lines().collect();
+                let def_name = match &d.dispatch {
+                    Some(disp) => format!("{} {disp}", d.name),
+                    None if d.kind.starts_with("extend") => format!("({} {})", d.kind, d.name),
+                    None => d.name.clone(),
+                };
+                for (line, role) in hits {
+                    let text = lines
+                        .get(line - d.start_line)
+                        .map(|l| l.trim())
+                        .unwrap_or("");
+                    all.push((
+                        role,
+                        KeyHit {
+                            namespace: d.target_ns.clone().unwrap_or_else(|| d.ns_name.clone()),
+                            def_name: def_name.clone(),
+                            file: d.rel_path.clone(),
+                            line,
+                            role: role.as_str().to_string(),
+                            snippet: truncate_chars(text, 120),
+                            def_start_line: d.start_line,
+                            def_end_line: d.end_line,
+                        },
+                    ));
+                }
+            }
+        }
+        let count = |r: KeyRole| all.iter().filter(|(x, _)| *x == r).count();
+        let mut flow = KeyFlow {
+            key: display.clone(),
+            write_count: count(KeyRole::Write),
+            read_count: count(KeyRole::Read),
+            dispatch_count: count(KeyRole::Dispatch),
+            other_count: count(KeyRole::Other),
+            hits: Vec::new(),
+        };
+        let prio = |r: KeyRole| match r {
+            KeyRole::Write => 0,
+            KeyRole::Dispatch => 1,
+            KeyRole::Read => 2,
+            KeyRole::Other => 3,
+        };
+        all.sort_by(|(ra, a), (rb, b)| {
+            prio(*ra)
+                .cmp(&prio(*rb))
+                .then_with(|| path_rank(&a.file).cmp(&path_rank(&b.file)))
+                .then_with(|| a.file.cmp(&b.file))
+                .then_with(|| a.line.cmp(&b.line))
+        });
+        flow.hits = all
+            .into_iter()
+            .filter(|(r, _)| *r != KeyRole::Other)
+            .take(per_key)
+            .map(|(_, h)| h)
+            .collect();
+        flows.push(flow);
+    }
+    (flows, boost)
 }
 
 fn snippet_header(s: &DefSnippet) -> String {
@@ -1636,8 +1958,12 @@ fn graph_line(n: &SliceNode) -> String {
     )
 }
 
+/// Score bonus of definitions that write or dispatch on a `:kw` query key.
+const KEY_WRITE_BOOST: i64 = 25;
+
 pub fn slice_in(intel: &ProjectIntel, opts: &SliceOptions) -> Result<SliceReport, String> {
     let terms = opts.query.as_deref().map(query_terms).unwrap_or_default();
+    let keys = opts.query.as_deref().map(query_keys).unwrap_or_default();
     let symbols: Vec<String> = opts
         .symbols
         .iter()
@@ -1655,19 +1981,43 @@ pub fn slice_in(intel: &ProjectIntel, opts: &SliceOptions) -> Result<SliceReport
     let max_defs = opts.max_defs.max(1);
     let depth = opts.depth.min(MAX_SLICE_DEPTH);
     let in_scope = |ns: &str| ns_prefix.is_none_or(|p| ns.starts_with(p));
+    let mut linker = Linker::new(intel)?;
+    let (keyword_flow, key_boost) = keyword_flows(intel, &mut linker, &keys, &in_scope);
     let mut seen: BTreeSet<(&str, usize)> = BTreeSet::new();
     let mut seeds: Vec<(&RichDef, i64)> = Vec::new();
     let mut not_found = Vec::new();
+    let mut fuzzy = Vec::new();
     let mut total_matched = 0;
     // Bodies are emitted in this order (graph order differs only for `--ns` alone).
     let body_seeds: Vec<&RichDef>;
 
     if !symbols.is_empty() {
         let (matched, nf) = match_primary_defs(intel, &symbols);
-        not_found = nf;
         for (_, d) in matched {
             if in_scope(d.target_ns.as_deref().unwrap_or(&d.ns_name)) && seen.insert(def_id(d)) {
                 seeds.push((d, 0));
+            }
+        }
+        for raw in nf {
+            let hits: Vec<&RichDef> = fuzzy_defs(intel, &raw)
+                .into_iter()
+                .filter(|d| in_scope(d.target_ns.as_deref().unwrap_or(&d.ns_name)))
+                .collect();
+            if hits.is_empty() {
+                not_found.push(raw);
+                continue;
+            }
+            fuzzy.push(format!(
+                "{raw} -> {}",
+                hits.iter()
+                    .map(|d| def_label(d))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            for d in hits {
+                if seen.insert(def_id(d)) {
+                    seeds.push((d, 0));
+                }
             }
         }
         total_matched += seeds.len();
@@ -1679,7 +2029,16 @@ pub fn slice_in(intel: &ProjectIntel, opts: &SliceOptions) -> Result<SliceReport
             .filter(|f| !f.is_test && in_scope(&f.ns_name))
             .flat_map(|f| f.defs.iter())
             .filter(|d| !is_test_kind(d) && !seen.contains(&def_id(d)))
-            .filter_map(|d| score_def(d, &terms).map(|s| (d, s)))
+            .filter_map(|d| {
+                score_def(d, &terms).map(|s| {
+                    let boost = if key_boost.contains(&def_id(d)) {
+                        KEY_WRITE_BOOST
+                    } else {
+                        0
+                    };
+                    (d, s + boost)
+                })
+            })
             .collect();
         scored.sort_by(|a, b| {
             b.1.cmp(&a.1)
@@ -1726,7 +2085,6 @@ pub fn slice_in(intel: &ProjectIntel, opts: &SliceOptions) -> Result<SliceReport
         body_seeds = seeds.iter().map(|(d, _)| *d).take(max_defs).collect();
     }
 
-    let mut linker = Linker::new(intel)?;
     let nodes: Vec<&RichDef> = seeds.iter().map(|(d, _)| *d).collect();
     let callers = slice_callers(intel, &nodes, &mut linker);
     let mut graph = Vec::new();
@@ -1767,49 +2125,20 @@ pub fn slice_in(intel: &ProjectIntel, opts: &SliceOptions) -> Result<SliceReport
         graph.remove(i);
         truncated = true;
     }
-    // Byte budget: call graph first, a reserve for related tests, definitions in between.
-    let mut remaining = opts.max_bytes.saturating_sub(graph_bytes + 64);
-    let test_reserve = if opts.with_tests {
-        (MAX_RELATED_TESTS * RELATED_TEST_MAX_BYTES).min(remaining / 4)
-    } else {
-        0
-    };
-    remaining = remaining.saturating_sub(test_reserve);
-    let per_def_cap = (opts.max_bytes / 3).max(2048);
-
-    let mut bodies: Vec<(&RichDef, &str)> = body_seeds.iter().map(|d| (*d, "seed")).collect();
-    let mut body_seen: BTreeSet<(&str, usize)> = body_seeds.iter().map(|d| def_id(d)).collect();
-    let mut frontier = body_seeds.clone();
-    for hop in 0..depth {
-        let mut next = Vec::new();
-        for d in &frontier {
-            for c in linker.callees(d) {
-                if next.len() >= max_defs {
-                    break;
-                }
-                if body_seen.insert(def_id(c)) {
-                    next.push(c);
-                }
-            }
-        }
-        let relation = if hop == 0 { "callee" } else { "callee-2" };
-        bodies.extend(next.iter().map(|d| (*d, relation)));
-        frontier = next;
-    }
-    let mut defs = Vec::new();
-    for (d, relation) in bodies {
-        let overhead = node_label(d).len() + d.rel_path.len() + 48;
-        if remaining < overhead + 160 {
-            truncated = true;
-            continue;
-        }
-        let s = snippet(d, relation, per_def_cap.min(remaining - overhead));
-        truncated |= s.truncated;
-        remaining = remaining.saturating_sub(overhead + s.source.len());
-        defs.push(s);
-    }
-
-    let mut tests = Vec::new();
+    let flow_bytes: usize = keyword_flow
+        .iter()
+        .map(|f| {
+            64 + f
+                .hits
+                .iter()
+                .map(|h| key_flow_line(h).len() + 1)
+                .sum::<usize>()
+        })
+        .sum();
+    // Byte budget: call graph and keyword flow first, a reserve for related tests, definitions
+    // in between.
+    let mut remaining = opts.max_bytes.saturating_sub(graph_bytes + flow_bytes + 64);
+    let mut test_candidates: Vec<&RichDef> = Vec::new();
     if opts.with_tests && !graph.is_empty() {
         let seed_keys: BTreeSet<(String, String)> =
             nodes.iter().flat_map(|d| target_keys(d)).collect();
@@ -1843,8 +2172,109 @@ pub fn slice_in(intel: &ProjectIntel, opts: &SliceOptions) -> Result<SliceReport
                 b.2.start_line,
             ))
         });
+        test_candidates = candidates
+            .into_iter()
+            .take(MAX_RELATED_TESTS)
+            .map(|(_, _, d)| d)
+            .collect();
+    }
+    // Reserve what the related tests actually need (at most a quarter of the budget).
+    let test_reserve = test_candidates
+        .iter()
+        .map(|d| {
+            node_label(d).len()
+                + d.rel_path.len()
+                + 48
+                + render_body(d, BodyMode::Windowed, &[], RELATED_TEST_MAX_BYTES)
+                    .0
+                    .len()
+        })
+        .sum::<usize>()
+        .min(remaining / 4);
+    remaining = remaining.saturating_sub(test_reserve);
+    let per_def_cap = (opts.max_bytes / 3).max(2048);
+    // 1-2 explicit definitions without a query print in full; larger slices are windowed so
+    // one monolith never starves the other matches.
+    let seed_mode = if terms.is_empty() && body_seeds.len() <= 2 {
+        BodyMode::Full
+    } else {
+        BodyMode::Windowed
+    };
+    let needles: Vec<Vec<String>> = vec![
+        terms
+            .iter()
+            .filter(|(t, _)| t.len() >= 2)
+            .map(|(t, _)| t.clone())
+            .collect(),
+        nodes
+            .iter()
+            .map(|d| d.name.to_lowercase())
+            .filter(|n| n.len() >= 3)
+            .collect(),
+    ];
+
+    let mut bodies: Vec<(&RichDef, &str)> = body_seeds.iter().map(|d| (*d, "seed")).collect();
+    let mut body_seen: BTreeSet<(&str, usize)> = body_seeds.iter().map(|d| def_id(d)).collect();
+    let mut frontier = body_seeds.clone();
+    for hop in 0..depth {
+        let mut next = Vec::new();
+        for d in &frontier {
+            for c in linker.callees(d) {
+                if next.len() >= max_defs {
+                    break;
+                }
+                if body_seen.insert(def_id(c)) {
+                    next.push(c);
+                }
+            }
+        }
+        let relation = if hop == 0 { "callee" } else { "callee-2" };
+        bodies.extend(next.iter().map(|d| (*d, relation)));
+        frontier = next;
+    }
+    let overhead_of = |d: &RichDef| node_label(d).len() + d.rel_path.len() + 48;
+    // Windowed seeds share the budget fairly (water-filling): small definitions take what they
+    // need and large ones split the rest, so every seed fits instead of the first few.
+    let seed_level = if seed_mode == BodyMode::Windowed {
+        let demands: Vec<usize> = body_seeds
+            .iter()
+            .map(|d| {
+                render_body(d, BodyMode::Windowed, &needles, per_def_cap)
+                    .0
+                    .len()
+            })
+            .collect();
+        let overheads: usize = body_seeds.iter().map(|d| overhead_of(d)).sum();
+        water_level(&demands, remaining.saturating_sub(overheads))
+    } else {
+        usize::MAX
+    };
+    let mut defs = Vec::new();
+    for (d, relation) in bodies {
+        let overhead = overhead_of(d);
+        if remaining < overhead + 160 {
+            truncated = true;
+            continue;
+        }
+        let avail = remaining - overhead;
+        let (mode, cap) = match (relation, seed_mode) {
+            ("seed", BodyMode::Full) => (BodyMode::Full, avail),
+            ("seed", BodyMode::Windowed) => (
+                BodyMode::Windowed,
+                seed_level.max(256).min(per_def_cap).min(avail),
+            ),
+            _ => (BodyMode::Windowed, per_def_cap.min(avail)),
+        };
+        let s = snippet(d, relation, mode, &needles, cap);
+        truncated |= s.truncated;
+        remaining = remaining.saturating_sub(overhead + s.source.len());
+        defs.push(s);
+    }
+
+    let mut tests = Vec::new();
+    if !test_candidates.is_empty() {
         let mut test_budget = test_reserve + remaining;
-        for (_, _, d) in candidates.into_iter().take(MAX_RELATED_TESTS) {
+        for d in test_candidates {
             let overhead = node_label(d).len() + d.rel_path.len() + 48;
             if test_budget < overhead + 160 {
                 truncated = true;
@@ -1853,6 +2283,8 @@ pub fn slice_in(intel: &ProjectIntel, opts: &SliceOptions) -> Result<SliceReport
             let s = snippet(
                 d,
                 "test",
+                BodyMode::Windowed,
+                &needles,
                 RELATED_TEST_MAX_BYTES.min(test_budget - overhead),
             );
             truncated |= s.truncated;
@@ -1869,11 +2301,35 @@ pub fn slice_in(intel: &ProjectIntel, opts: &SliceOptions) -> Result<SliceReport
         ns: ns_prefix.map(str::to_string),
         total_matched,
         truncated,
+        keyword_flow,
         graph,
         defs,
         tests,
         not_found,
+        fuzzy,
     })
+}
+
+/// Largest per-item cap `c` with `sum(min(demand, c)) <= budget` (fair share of a budget).
+fn water_level(demands: &[usize], budget: usize) -> usize {
+    let mut sorted = demands.to_vec();
+    sorted.sort_unstable();
+    let mut left = budget;
+    for (i, d) in sorted.iter().enumerate() {
+        let n = sorted.len() - i;
+        if d * n > left {
+            return left / n;
+        }
+        left -= d;
+    }
+    usize::MAX
+}
+
+fn key_flow_line(h: &KeyHit) -> String {
+    format!(
+        "  {:<8} {}/{} ({}:L{}) {}",
+        h.role, h.namespace, h.def_name, h.file, h.line, h.snippet
+    )
 }
 
 pub fn render_slice_text(r: &SliceReport) -> String {
@@ -1896,6 +2352,22 @@ pub fn render_slice_text(r: &SliceReport) -> String {
         r.tests.len(),
         if r.truncated { " | truncated" } else { "" }
     );
+    for f in &r.fuzzy {
+        out.push_str(&format!(";; no exact match, fuzzy: {f}\n"));
+    }
+    if !r.keyword_flow.is_empty() {
+        out.push_str("\n## Keyword Flow\n");
+        for f in &r.keyword_flow {
+            out.push_str(&format!(
+                "{} (write {}, read {}, dispatch {}, other {})\n",
+                f.key, f.write_count, f.read_count, f.dispatch_count, f.other_count
+            ));
+            for h in &f.hits {
+                out.push_str(&key_flow_line(h));
+                out.push('\n');
+            }
+        }
+    }
     if r.graph.is_empty() {
         out.push_str("no matching definitions\n");
     } else {
@@ -1932,11 +2404,8 @@ pub fn render_slice_text(r: &SliceReport) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 3. Keyword dataflow (`code trace-key`)
+// 3. Keyword dataflow (`:kw` query tokens of `code slice`)
 // ---------------------------------------------------------------------------------------------
-
-pub const DEFAULT_TRACE_KEY_LIMIT: usize = 60;
-pub const DEFAULT_TRACE_KEY_MAX_BYTES: usize = 24576;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum KeyRole {
@@ -1947,13 +2416,6 @@ pub enum KeyRole {
 }
 
 impl KeyRole {
-    pub const ALL: [KeyRole; 4] = [
-        KeyRole::Write,
-        KeyRole::Read,
-        KeyRole::Dispatch,
-        KeyRole::Other,
-    ];
-
     pub fn as_str(self) -> &'static str {
         match self {
             KeyRole::Write => "write",
@@ -1962,17 +2424,6 @@ impl KeyRole {
             KeyRole::Other => "other",
         }
     }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct TraceKeyOptions {
-    pub key: String,
-    pub ns_prefix: Option<String>,
-    /// `None` = every role.
-    pub role: Option<KeyRole>,
-    pub include_tests: bool,
-    pub limit: usize,
-    pub max_bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -1990,25 +2441,12 @@ pub struct KeyHit {
     pub def_end_line: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct TraceKeyReport {
-    pub key: String,
-    pub total_hits: usize,
-    pub write_count: usize,
-    pub read_count: usize,
-    pub dispatch_count: usize,
-    pub other_count: usize,
-    pub truncated: bool,
-    pub hits: Vec<KeyHit>,
-}
-
 struct KeySpec {
     ns: Option<String>,
     name: String,
 }
 
-/// `:callstack`, `callstack`, `:foo/bar`, `foo/bar` -> key spec and its `:`-prefixed display.
+/// `:callstack`, `:foo/bar` (also without `:`) -> key spec and its `:`-prefixed display.
 fn normalize_key(raw: &str) -> Result<(KeySpec, String), String> {
     let body = raw.trim().trim_start_matches(':');
     let (ns, name) = split_sym(body);
@@ -2019,7 +2457,7 @@ fn normalize_key(raw: &str) -> Result<(KeySpec, String), String> {
             })
     };
     if !valid(name) || ns.is_some_and(|n| !valid(n)) {
-        return Err(format!("invalid --key: {raw}"));
+        return Err(format!("invalid keyword: {raw}"));
     }
     Ok((
         KeySpec {
@@ -2333,186 +2771,6 @@ impl<'a> KeyWalker<'a, '_> {
     }
 }
 
-/// `name` (`name dispatch` for `defmethod`) of a top-level form, else `head second-arg`.
-fn enclosing_name(form: Node<'_>, src: &str, intel: &FileIntel) -> String {
-    if let Some(d) = extract_def(form, src, intel) {
-        return match &d.dispatch {
-            Some(disp) => format!("{} {disp}", d.name),
-            None => d.name,
-        };
-    }
-    if !matches!(form.kind(), "list_lit") {
-        return format!("<{}>", form.kind());
-    }
-    let items = forms(form, src);
-    let head = items
-        .first()
-        .map(|n| normalize_ws(node_text(*n, src)))
-        .unwrap_or_default();
-    match items.get(1) {
-        Some(n) => format!(
-            "({head} {})",
-            truncate_chars(&normalize_ws(node_text(*n, src)), 40)
-        ),
-        None => format!("({head})"),
-    }
-}
-
-/// Validate a `--key` value; returns its `:`-prefixed display form.
-pub fn validate_key(raw: &str) -> Result<String, String> {
-    normalize_key(raw).map(|(_, display)| display)
-}
-
-/// Every occurrence of a keyword, classified as `write` / `read` / `dispatch` / `other` and
-/// grouped by its enclosing top-level form. Files without the key's name are never parsed.
-pub fn trace_key(
-    project_dir: &Path,
-    cfg: &ProjectConfig,
-    opts: &TraceKeyOptions,
-) -> Result<TraceKeyReport, String> {
-    let (key, display) = normalize_key(&opts.key)?;
-    let mut files = collect_files(project_dir, cfg)?;
-    if !opts.include_tests {
-        // Same rule as `FileIntel::is_test` for test directories: skip them before parsing.
-        files.retain(|p| {
-            !rel_path_of(project_dir, p)
-                .split('/')
-                .next()
-                .is_some_and(|dir| dir.contains("test"))
-        });
-    }
-    let parsed = parse_paths(
-        project_dir,
-        &files,
-        Some(std::slice::from_ref(&key.name)),
-        false,
-    )?;
-    let mut hits: Vec<KeyHit> = Vec::new();
-    let mut seen: BTreeSet<(usize, usize, KeyRole)> = BTreeSet::new();
-    let mut roles: Vec<KeyRole> = Vec::new();
-    for (file_idx, pf) in parsed.iter().enumerate() {
-        let intel = &pf.intel;
-        if (intel.is_test && !opts.include_tests)
-            || opts
-                .ns_prefix
-                .as_deref()
-                .is_some_and(|p| !intel.ns_name.starts_with(p))
-        {
-            continue;
-        }
-        let src = pf.src.as_str();
-        let lines: Vec<&str> = src.lines().collect();
-        for form in forms(pf.tree.root_node(), src) {
-            if !node_text(form, src).contains(key.name.as_str()) {
-                continue;
-            }
-            if form.kind() == "list_lit" && head_short(&forms(form, src), src) == Some("ns") {
-                continue;
-            }
-            let mut walker = KeyWalker {
-                src,
-                intel,
-                key: &key,
-                hits: Vec::new(),
-            };
-            walker.visit(form, Ctx::Normal, &mut Vec::new());
-            if walker.hits.is_empty() {
-                continue;
-            }
-            let def_name = enclosing_name(form, src, intel);
-            for (line, role) in walker.hits {
-                if !seen.insert((file_idx, line, role)) {
-                    continue;
-                }
-                let text = lines.get(line - 1).map(|l| l.trim()).unwrap_or("");
-                roles.push(role);
-                hits.push(KeyHit {
-                    namespace: intel.ns_name.clone(),
-                    def_name: def_name.clone(),
-                    file: intel.rel_path.clone(),
-                    line,
-                    role: role.as_str().to_string(),
-                    snippet: truncate_chars(text, 160),
-                    def_start_line: line_of(form),
-                    def_end_line: end_line_of(form),
-                });
-            }
-        }
-    }
-    let count = |r: KeyRole| roles.iter().filter(|x| **x == r).count();
-    let mut report = TraceKeyReport {
-        key: display,
-        total_hits: hits.len(),
-        write_count: count(KeyRole::Write),
-        read_count: count(KeyRole::Read),
-        dispatch_count: count(KeyRole::Dispatch),
-        other_count: count(KeyRole::Other),
-        truncated: false,
-        hits: Vec::new(),
-    };
-    let mut ordered: Vec<(KeyRole, KeyHit)> = roles
-        .into_iter()
-        .zip(hits)
-        .filter(|(r, _)| opts.role.is_none_or(|want| want == *r))
-        .collect();
-    ordered.sort_by_key(|(r, _)| *r);
-    let limit = opts.limit.max(1);
-    let mut used = 0usize;
-    for (_, h) in ordered.iter() {
-        let cost = h.snippet.len() + h.file.len() + h.def_name.len() + h.namespace.len() + 24;
-        if report.hits.len() >= limit || used + cost > opts.max_bytes {
-            report.truncated = true;
-            break;
-        }
-        used += cost;
-        report.hits.push(h.clone());
-    }
-    Ok(report)
-}
-
-pub fn render_trace_key_text(r: &TraceKeyReport) -> String {
-    let mut out = format!(
-        "# trace-key {} | {} hits (write {}, read {}, dispatch {}, other {}){}\n",
-        r.key,
-        r.total_hits,
-        r.write_count,
-        r.read_count,
-        r.dispatch_count,
-        r.other_count,
-        if r.truncated {
-            format!(" | showing {}", r.hits.len())
-        } else {
-            String::new()
-        }
-    );
-    for role in KeyRole::ALL {
-        let hits: Vec<&KeyHit> = r.hits.iter().filter(|h| h.role == role.as_str()).collect();
-        if hits.is_empty() {
-            continue;
-        }
-        let total = match role {
-            KeyRole::Write => r.write_count,
-            KeyRole::Read => r.read_count,
-            KeyRole::Dispatch => r.dispatch_count,
-            KeyRole::Other => r.other_count,
-        };
-        out.push_str(&format!("\n## {} ({total})\n", role.as_str()));
-        let mut current: Option<(&str, &str, usize)> = None;
-        for h in hits {
-            let group = (h.file.as_str(), h.def_name.as_str(), h.def_start_line);
-            if current != Some(group) {
-                out.push_str(&format!(
-                    "{}/{} ({}:L{}-L{})\n",
-                    h.namespace, h.def_name, h.file, h.def_start_line, h.def_end_line
-                ));
-                current = Some(group);
-            }
-            out.push_str(&format!("  L{}: {}\n", h.line, h.snippet));
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------------------------
 // 4. Failing deftest snippets
 // ---------------------------------------------------------------------------------------------
@@ -2694,6 +2952,59 @@ pub fn syntax_diagnostics(src: &str) -> Result<Option<String>, String> {
         p.0, p.1, b.0, b.1, br.0, br.1
     ));
     Ok(Some(parts.join("; ")))
+}
+
+/// A syntax error located at one `line:col` (1-based) with a numbered 5-line snippet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntaxErrorReport {
+    pub line: usize,
+    pub col: usize,
+    /// One-line diagnostic (see [`syntax_diagnostics`]).
+    pub message: String,
+    /// `L<n>: <text>` lines around `line` (the error line marked with `>>`).
+    pub snippet: String,
+}
+
+/// `None` when `src` parses cleanly; otherwise the most likely error position: the first
+/// unmatched closer, else the innermost unclosed opener, else the first tree-sitter error.
+pub fn syntax_error_report(src: &str) -> Result<Option<SyntaxErrorReport>, String> {
+    let Some(message) = syntax_diagnostics(src)? else {
+        return Ok(None);
+    };
+    let bal = delimiter_balance(src);
+    let pos = bal
+        .unexpected
+        .first()
+        .or(bal.unclosed.last())
+        .map(|(_, l, c)| (*l, *c))
+        .or_else(|| {
+            let mut parser = new_parser().ok()?;
+            let tree = parser.parse(src, None)?;
+            let mut errs = Vec::new();
+            collect_error_nodes(tree.root_node(), &mut errs);
+            let first = errs.first()?;
+            let mut it = first.split([':', ' ']);
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
+        .unwrap_or((1, 1));
+    let lines: Vec<&str> = src.lines().collect();
+    let (line, col) = pos;
+    let lo = line.saturating_sub(2).max(1);
+    let hi = (line + 2).min(lines.len().max(1));
+    let snippet = (lo..=hi)
+        .filter_map(|n| {
+            let text = lines.get(n - 1)?;
+            let mark = if n == line { ">>" } else { "  " };
+            Some(format!("{mark}L{n}: {}", truncate_chars(text, 160)))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(Some(SyntaxErrorReport {
+        line,
+        col,
+        message,
+        snippet,
+    }))
 }
 
 fn collect_error_nodes(node: Node<'_>, out: &mut Vec<String>) {

@@ -40,8 +40,16 @@ cljember test run-changed --output table
 
 `cljember` attacks both sides of a Clojure agent loop: **LLM exploration** and **JVM verification**.
 
-- **Zero-JVM Tree-sitter code intelligence (`6–89 ms`)**: `repl warm-up --context` builds a cached project map in parallel with spawning the warm nREPL (which preloads hub namespaces like `malli.core` in the background during Turn 1); `code slice` (seed definitions by `--query`/`--symbols`/`--ns` with a cross-file call graph, exact sources, and related `deftest`s in one call) and `code trace-key` (map-keyword write/read/dispatch dataflow by `defn`) replace blind `rg`/`cat`/`sed` over multi-thousand-line `.cljc` files, and `repl trace` records live call args, return values, and exceptions without manual `with-redefs` probes.
-- **Zero-config warm nREPL & verified reload**: attaches to an existing `.nrepl-port` or automatically manages a background nREPL (injecting `nrepl/nrepl` via a trailing `-Sdeps` alias override so project `:main-opts` aliases never hijack startup), tracks `.clj`/`.cljc` content hashes across `git restore` / `git commit` / `git checkout`, reloads changed namespaces and reverse dependents in Lean 4–verified topological order, runs smart direct tests (falling back to affected reverse dependents when no direct test exists, or explicit `--scope affected` / `--vars`) with failing `deftest` source inlined, and reports bounded `clj-kondo` diagnostics with zero MCP schema tokens.
+- **Zero-JVM Tree-sitter code intelligence (`6–89 ms`)**: `repl warm-up --context` builds a cached project map in parallel with spawning the warm nREPL (which preloads hub namespaces like `malli.core` in the background during Turn 1); `code slice` (seed definitions by `--query`/`--symbols`/`--ns` with a cross-file call graph, an automatic `:kw` write/read/dispatch keyword flow, `L<line>:`-numbered sources windowed around query hits so monolith `defn`s never starve other matches, and related `deftest`s in one call) replaces blind `rg`/`cat`/`sed`/`grep -n` over multi-thousand-line `.cljc` files.
+
+Agents need exactly **3 commands**:
+
+1. Explore: `cljember code slice --query "<terms>" [--symbols <ns/fn,...>] [--ns <ns>] --output text`
+2. Eval: `cljember repl eval-code --code '<expr>' --output table`
+3. Verify: `cljember test run-changed --output table` / `cljember test run-namespaces --namespaces <ns> [--all] [--vars <ns/test>] --output table`
+
+`.clj`/`.cljc` files are edited with native `Edit`/`Write`; the `PostToolUse(Write|Edit|Bash)` hook reports delimiter errors with `file:line:col` and a snippet before any JVM compile.
+- **Zero-config warm nREPL & verified reload**: attaches to an existing `.nrepl-port` or automatically manages a background nREPL (injecting `nrepl/nrepl` via a trailing `-Sdeps` alias override so project `:main-opts` aliases never hijack startup), tracks `.clj`/`.cljc` content hashes across `git restore` / `git commit` / `git checkout`, reloads changed namespaces and reverse dependents in Lean 4–verified topological order, runs smart direct tests (falling back to affected reverse dependents when no direct test exists, or explicit `--scope affected` / `--vars`) with failing `deftest` source inlined, runs multi-namespace and `--all` suites in parallel, reloads only content-changed files (deferring loaded-but-unrun test namespaces until they run), and reports bounded `clj-kondo` diagnostics with zero MCP schema tokens.
 
 ## Before / After
 
@@ -148,17 +156,15 @@ All commands follow AWS-CLI grammar (`cljember [global-opts] <command> <subcomma
 | Command | Subcommand | Description |
 |---|---|---|
 | `test` | `run-changed` | Ensure warm nREPL, reload changed namespaces & reverse dependents, run smart direct tests (`--scope smart\|direct\|affected`, falling back to affected when no direct test exists, with failing `deftest` source inlined) + `clj-kondo` |
-| `test` | `run-namespaces` | Reload and run explicit test namespace(s) or single `deftest` `--vars` in the warm nREPL |
-| `code` | `slice` | Zero-JVM exploration in one call: seed definitions by `--query` (cross-file diverse ranking), `--symbols`, and/or `--ns`, a compact call graph (1-hop callers + callees, alias/`:refer`/`defmethod`/protocol-impl aware), exact S-expression sources, and related `deftest`s |
-| `code` | `trace-key` | Zero-JVM keyword dataflow: every `:key` occurrence classified as `write` / `read` / `dispatch` / `other` (incl. `{:keys [..]}` destructuring and `->` threading), grouped by enclosing `ns/defn` |
+| `test` | `run-namespaces` | Run explicit test namespace(s), every JVM test namespace (`--all`, in parallel), or single `deftest` `--vars` in the warm nREPL; only content-changed files reload (`--force-reload` to override) |
+| `code` | `slice` | Zero-JVM exploration in one call: seed definitions by `--query` (cross-file diverse ranking), `--symbols` (fuzzy fallback on misses), and/or `--ns`, a `## Keyword Flow` for `:kw` query tokens (write / read / dispatch, incl. `{:keys [..]}` destructuring and `->` threading), a compact call graph (1-hop callers + callees, alias/`:refer`/`defmethod`/protocol-impl aware), `L<line>:`-numbered sources (large defs windowed around hits; 1–2 `--symbols` print in full), and related `deftest`s |
 | `repl` | `warm-up` | Non-blocking background nREPL pre-warm + hub-namespace preload (`--context` emits cached project map in parallel for Claude Code `SessionStart`) |
 | `repl` | `eval-code` | Evaluate Clojure expression(s) in the warm nREPL with bounded output |
-| `repl` | `trace` | Live call tracer: wraps `--vars` while evaluating `--code` and records args, return values, exceptions, call depth, and durations |
 | `repl` | `list-sessions` | List managed background nREPL sessions |
 | `repl` | `stop-session` | Stop a managed background nREPL session |
 | `agent` | `init-config` | Emit a minimal 0-MCP-token instruction snippet plus Claude Code `SessionStart` / `PreToolUse` / `PostToolUse` hooks |
-| `agent` | `hook-pre-bash` | Claude Code `PreToolUse(Bash)` guardrail redirecting cold `clojure -M:test` runners to warm `cljember` |
-| `agent` | `hook-post-edit` | Zero-token-when-clean Claude Code `PostToolUse(Write\|Edit)` Tree-sitter syntax/paren checker |
+| `agent` | `hook-pre-bash` | Claude Code `PreToolUse(Bash)` guardrail redirecting cold `clojure`/`clj`/`java … clojure.main` test runners and `-i` probes (also inside `timeout`/`env`/`eval`/`bash -c` wrappers) to warm `cljember` |
+| `agent` | `hook-post-edit` | Zero-token-when-clean Claude Code `PostToolUse(Write\|Edit\|Bash)` Tree-sitter syntax/paren checker (`Bash` checks every modified/untracked Clojure file) with `file:line:col` and a 5-line snippet |
 
 ## Verified planner
 

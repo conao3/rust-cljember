@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -66,6 +66,10 @@ pub struct ManagedSessionState {
     /// workspace sync. Empty until the first command syncs a freshly spawned daemon.
     #[serde(default)]
     pub file_hashes: BTreeMap<String, String>,
+    /// Loaded test namespaces whose source changed while other tests ran: their reload (and AST
+    /// snapshot advance) is deferred until a command runs them or a namespace requiring them.
+    #[serde(default)]
+    pub dirty_test_ns: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -663,6 +667,7 @@ fn spawn_daemon(
         ast_snapshots: BTreeMap::new(),
         git_head: None,
         file_hashes: BTreeMap::new(),
+        dirty_test_ns: BTreeSet::new(),
     };
     if let Err(e) = save_state(state_path, &state) {
         kill_pid(pid);

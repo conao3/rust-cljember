@@ -7,16 +7,14 @@ use serde::Serialize;
 
 use crate::code_intel::{
     DEFAULT_CONTEXT_MAX_CHARS, DEFAULT_SLICE_DEPTH, DEFAULT_SLICE_MAX_BYTES,
-    DEFAULT_SLICE_MAX_DEFS, DEFAULT_TRACE_KEY_LIMIT, DEFAULT_TRACE_KEY_MAX_BYTES, KeyRole,
-    SliceOptions, TraceKeyOptions, build_repo_context, code_slice, render_slice_text,
-    render_trace_key_text, syntax_diagnostics, trace_key, validate_key,
+    DEFAULT_SLICE_MAX_DEFS, SliceOptions, build_repo_context, code_slice, render_slice_text,
+    syntax_error_report,
 };
 use crate::daemon::{list_sessions, stop_session, warm_up};
 use crate::deps_edn::{ProjectConfig, resolve_project_config};
 use crate::runner::{
     EvalOptions, EvalReport, RunChangedOptions, RunChangedReport, RunNamespacesOptions, TestScope,
-    TraceOptions, TraceReport, execute_eval, execute_run_changed, execute_run_namespaces,
-    execute_trace, validate_trace_ns, validate_trace_vars,
+    execute_eval, execute_run_changed, execute_run_namespaces,
 };
 
 pub const EXIT_OK: i32 = 0;
@@ -46,14 +44,6 @@ pub enum ScopeArg {
     Affected,
     /// Only test namespaces matching the changed namespaces (`<ns>` / `<ns>-test(s)`)
     Direct,
-}
-
-#[derive(Copy, Clone, Debug, ValueEnum, PartialEq, Eq)]
-pub enum RoleArg {
-    All,
-    Write,
-    Read,
-    Dispatch,
 }
 
 #[derive(Debug, Parser)]
@@ -95,7 +85,7 @@ pub enum TopCommand {
         #[command(subcommand)]
         subcommand: ReplSubcommand,
     },
-    /// Tree-sitter code exploration (no JVM): call-graph slices and keyword dataflow
+    /// Tree-sitter code exploration (no JVM): call-graph slices with keyword dataflow
     Code {
         #[command(subcommand)]
         subcommand: CodeSubcommand,
@@ -109,15 +99,13 @@ pub enum TopCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum CodeSubcommand {
-    /// Seed defs by --query/--symbols/--ns + cross-file call graph + exact sources + related deftests
+    /// Seed defs by --query/--symbols/--ns + call graph + `:kw` flow + line-numbered sources + tests
     Slice(SliceArgs),
-    /// Keyword dataflow: where a map key is written, read, or dispatched on, grouped by defn
-    TraceKey(TraceKeyArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct SliceArgs {
-    /// Search terms (whitespace/comma separated; `:kw` favors keyword uses)
+    /// Search terms (whitespace/comma separated; `:kw` tokens add a keyword write/read/dispatch flow)
     #[arg(long)]
     pub query: Option<String>,
 
@@ -142,36 +130,6 @@ pub struct SliceArgs {
     /// Omit related deftests
     #[arg(long, default_value_t = false)]
     pub no_tests: bool,
-
-    #[arg(long, default_value = ".")]
-    pub project_dir: PathBuf,
-
-    #[arg(long, num_args = 1..)]
-    pub aliases: Vec<String>,
-}
-
-#[derive(Debug, Args)]
-pub struct TraceKeyArgs {
-    /// Keyword: `:k`, `k`, `:ns/k`, or `ns/k`
-    #[arg(long, required = true)]
-    pub key: String,
-
-    /// Only namespaces starting with this prefix
-    #[arg(long)]
-    pub ns: Option<String>,
-
-    #[arg(long, value_enum, default_value_t = RoleArg::All)]
-    pub role: RoleArg,
-
-    /// Also scan test namespaces
-    #[arg(long, default_value_t = false)]
-    pub include_tests: bool,
-
-    #[arg(long, default_value_t = DEFAULT_TRACE_KEY_LIMIT)]
-    pub limit: usize,
-
-    #[arg(long, default_value_t = DEFAULT_TRACE_KEY_MAX_BYTES)]
-    pub max_bytes: usize,
 
     #[arg(long, default_value = ".")]
     pub project_dir: PathBuf,
@@ -243,8 +201,21 @@ pub struct RunChangedArgs {
 
 #[derive(Debug, Args)]
 pub struct RunNamespacesArgs {
-    #[arg(long, required_unless_present = "vars", num_args = 1.., value_delimiter = ',')]
+    #[arg(
+        long,
+        required_unless_present_any = ["vars", "all"],
+        num_args = 1..,
+        value_delimiter = ','
+    )]
     pub namespaces: Vec<String>,
+
+    /// Run every JVM test namespace of the project (in parallel)
+    #[arg(long, default_value_t = false)]
+    pub all: bool,
+
+    /// Test namespaces to skip with --all
+    #[arg(long, num_args = 1.., value_delimiter = ',')]
+    pub exclude_namespaces: Vec<String>,
 
     /// Run only these `deftest` vars (`ns/test-name`, comma-separated)
     #[arg(long, num_args = 1.., value_delimiter = ',')]
@@ -256,11 +227,9 @@ pub struct RunNamespacesArgs {
     #[arg(long, num_args = 1..)]
     pub aliases: Vec<String>,
 
-    #[arg(long, default_value_t = true, overrides_with = "no_reload")]
-    pub reload: bool,
-
+    /// Force `:reload` of the target namespaces even when their files are unchanged
     #[arg(long, default_value_t = false)]
-    pub no_reload: bool,
+    pub force_reload: bool,
 
     #[arg(long, default_value_t = false, overrides_with = "no_fresh_session")]
     pub fresh_session: bool,
@@ -291,8 +260,6 @@ pub struct RunNamespacesArgs {
 pub enum ReplSubcommand {
     /// Evaluate Clojure code in the warm project nREPL with bounded output
     EvalCode(EvalCodeArgs),
-    /// Trace calls (args, return values, exceptions, durations) of vars while evaluating code
-    Trace(TraceArgs),
     /// List active managed nREPL sessions
     ListSessions,
     /// Stop the managed background nREPL daemon for a project
@@ -375,48 +342,6 @@ pub struct EvalCodeArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct TraceArgs {
-    /// Vars to trace: `ns/fn` (comma-separated and/or repeated)
-    #[arg(long, required = true, num_args = 1.., value_delimiter = ',')]
-    pub vars: Vec<String>,
-
-    /// Clojure expression(s) to run, or file://<path> (use file:///dev/stdin for stdin)
-    #[arg(long, required = true)]
-    pub code: String,
-
-    /// Namespace to require and evaluate the code in
-    #[arg(long)]
-    pub ns: Option<String>,
-
-    #[arg(long, default_value_t = 20)]
-    pub max_calls: usize,
-
-    #[arg(long, default_value_t = 20)]
-    pub max_length: u64,
-
-    #[arg(long, default_value_t = 4)]
-    pub max_depth: u64,
-
-    #[arg(long, default_value_t = 16384)]
-    pub max_bytes: usize,
-
-    #[arg(long)]
-    pub port: Option<u16>,
-
-    #[arg(long, num_args = 1..)]
-    pub aliases: Vec<String>,
-
-    #[arg(long, default_value_t = 1800)]
-    pub idle_ttl_sec: u64,
-
-    #[arg(long, default_value_t = 30000)]
-    pub timeout_ms: u64,
-
-    #[arg(long, default_value = ".")]
-    pub project_dir: PathBuf,
-}
-
-#[derive(Debug, Args)]
 pub struct StopSessionArgs {
     #[arg(long, default_value = ".")]
     pub project_dir: PathBuf,
@@ -428,7 +353,7 @@ pub enum AgentSubcommand {
     InitConfig(InitConfigArgs),
     /// Claude Code PreToolUse(Bash) hook: redirect cold `clojure -M:test` runners to warm cljember
     HookPreBash,
-    /// Claude Code PostToolUse(Write|Edit) hook: report paren/syntax errors in edited Clojure files
+    /// Claude Code PostToolUse(Write|Edit|Bash) hook: report paren/syntax errors in edited Clojure files
     HookPostEdit,
 }
 
@@ -540,8 +465,10 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                     project_dir: args.project_dir,
                     namespaces: args.namespaces,
                     vars: args.vars,
+                    all: args.all,
+                    exclude_namespaces: args.exclude_namespaces,
                     explicit_aliases: args.aliases,
-                    reload: args.reload && !args.no_reload,
+                    force_reload: args.force_reload,
                     fresh_session: args.fresh_session && !args.no_fresh_session,
                     port_override: args.port,
                     idle_ttl_sec: args.idle_ttl_sec,
@@ -577,35 +504,6 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                 })
                 .map_err(|e| (EXIT_HOST_ERROR, e))?;
                 print_eval(&report, output);
-                Ok(if report.status == "OK" {
-                    EXIT_OK
-                } else {
-                    EXIT_TARGET_ERROR
-                })
-            }
-            ReplSubcommand::Trace(args) => {
-                let code = resolve_file_param(&args.code).map_err(|e| (EXIT_SYNTAX, e))?;
-                let vars = validate_trace_vars(&args.vars).map_err(|e| (EXIT_SYNTAX, e))?;
-                if let Some(ns) = &args.ns {
-                    validate_trace_ns(ns).map_err(|e| (EXIT_SYNTAX, e))?;
-                }
-                let report = execute_trace(&TraceOptions {
-                    project_dir: args.project_dir,
-                    vars,
-                    code,
-                    ns: args.ns,
-                    explicit_aliases: args.aliases,
-                    fresh_session: false,
-                    port_override: args.port,
-                    idle_ttl_sec: args.idle_ttl_sec,
-                    timeout_ms: args.timeout_ms,
-                    max_calls: args.max_calls,
-                    max_length: args.max_length,
-                    max_depth: args.max_depth,
-                    max_bytes: args.max_bytes,
-                })
-                .map_err(|e| (EXIT_HOST_ERROR, e))?;
-                print_trace(&report, output);
                 Ok(if report.status == "OK" {
                     EXIT_OK
                 } else {
@@ -765,37 +663,6 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                     EXIT_TARGET_ERROR
                 })
             }
-            CodeSubcommand::TraceKey(args) => {
-                validate_key(&args.key).map_err(|e| (EXIT_SYNTAX, e))?;
-                let cfg = code_config(&args.project_dir, &args.aliases)?;
-                let report = trace_key(
-                    &args.project_dir,
-                    &cfg,
-                    &TraceKeyOptions {
-                        key: args.key,
-                        ns_prefix: args.ns,
-                        role: match args.role {
-                            RoleArg::All => None,
-                            RoleArg::Write => Some(KeyRole::Write),
-                            RoleArg::Read => Some(KeyRole::Read),
-                            RoleArg::Dispatch => Some(KeyRole::Dispatch),
-                        },
-                        include_tests: args.include_tests,
-                        limit: args.limit,
-                        max_bytes: args.max_bytes,
-                    },
-                )
-                .map_err(|e| (EXIT_HOST_ERROR, e))?;
-                match output {
-                    OutputFormat::Json => {
-                        println!("{}", serde_json::to_string_pretty(&report).unwrap())
-                    }
-                    OutputFormat::Table | OutputFormat::Text => {
-                        print!("{}", render_trace_key_text(&report))
-                    }
-                }
-                Ok(EXIT_OK)
-            }
         },
         TopCommand::Agent { subcommand } => match subcommand {
             AgentSubcommand::InitConfig(args) => {
@@ -804,18 +671,10 @@ fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
                     AgentTarget::Codex => ("codex", "AGENTS.md"),
                     AgentTarget::Gemini => ("gemini", "GEMINI.md"),
                 };
-                let instructions = "\
-# Clojure Workflow (`cljember`)
-
-Use these 5 commands instead of rg/cat/sed over .clj/.cljc files and instead of cold `clojure -M:test`:
-
-1. Explore (1 call, no JVM): `cljember code slice --query \"<terms>\" --output text` (call graph + defs + tests; also accepts `--symbols <ns/a>,<ns/b>` or `--ns <ns>`)
-2. Keyword dataflow (no JVM): `cljember code trace-key --key :<kw> --output text` (writes vs reads by defn)
-3. Live runtime trace: `cljember repl trace --vars <ns/fn1>,<ns/fn2> --code '<expr>' --output table`
-4. Warm REPL eval: `cljember repl eval-code --code '<expr>' --output table`
-5. Verify (warm nREPL, never cold `clojure -M:test`): `cljember test run-changed --output table` | `cljember test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table`
-"
-                .to_string();
+                let instructions = format!(
+                    "# Clojure Workflow (`cljember`)\n\n{}",
+                    crate::code_intel::AGENT_WORKFLOW
+                );
                 let session_start_hook = (args.target == AgentTarget::Claude).then(|| {
                     serde_json::json!({
                         "hooks": {
@@ -833,7 +692,7 @@ Use these 5 commands instead of rg/cat/sed over .clj/.cljc files and instead of 
                                 }]
                             }],
                             "PostToolUse": [{
-                                "matcher": "Write|Edit",
+                                "matcher": "Write|Edit|Bash",
                                 "hooks": [{
                                     "type": "command",
                                     "command": "cljember agent hook-post-edit"
@@ -942,8 +801,16 @@ fn print_run_changed(report: &RunChangedReport, output: OutputFormat) {
                 "warm, 0 cold starts".to_string()
             };
             println!("STATUS: {}", report.status);
+            let skipped_desc = if report.skipped_test_namespaces.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (+{} indirect skipped; pass --scope affected, or `test run-namespaces --all` for the full suite)",
+                    report.skipped_test_namespaces.len()
+                )
+            };
             println!(
-                "Session: {} nREPL :{} (aliases: {}, {}) | Changed: {} ns | Reloaded: {} ns | Tests: {} ns ({} tests, {} pass, {} fail, {} error) | {} ms",
+                "Session: {} nREPL :{} (aliases: {}, {}) | Changed: {} ns | Reloaded: {} ns | Tests: {} ns{} ({} tests, {} pass, {} fail, {} error) | {} ms",
                 report.session.kind,
                 report.session.port,
                 alias_desc,
@@ -951,6 +818,7 @@ fn print_run_changed(report: &RunChangedReport, output: OutputFormat) {
                 report.changed_namespaces.len(),
                 report.reloaded_namespaces.len(),
                 report.test_results.len(),
+                skipped_desc,
                 report.total_tests,
                 report.total_pass,
                 report.total_fail,
@@ -967,11 +835,7 @@ fn print_run_changed(report: &RunChangedReport, output: OutputFormat) {
                 "reload\t{}\t{}\t{}",
                 reload_status,
                 report.reload_duration_ms,
-                if report.reloaded_namespaces.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    report.reloaded_namespaces.join(", ")
-                }
+                compact_ns_list(&report.reloaded_namespaces, 5)
             );
             let test_status = if report.total_fail > 0
                 || report.total_error > 0
@@ -1036,58 +900,16 @@ fn print_run_changed(report: &RunChangedReport, output: OutputFormat) {
     }
 }
 
-fn print_trace(report: &TraceReport, output: OutputFormat) {
-    match output {
-        OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(report).unwrap());
-        }
-        OutputFormat::Table | OutputFormat::Text => {
-            println!("STATUS: {}", report.status);
-            println!(
-                "Session: {} nREPL :{} | Calls: {} recorded / {} total{} | Reloaded: {} ns | {} ms",
-                report.session.kind,
-                report.session.port,
-                report.recorded_calls,
-                report.total_calls,
-                if report.truncated { " (truncated)" } else { "" },
-                report.reloaded_namespaces.len(),
-                report.elapsed_ms
-            );
-            for c in &report.calls {
-                let outcome = match (&c.ret, &c.exception) {
-                    (Some(r), _) => format!("=> {r}"),
-                    (None, Some(e)) => format!("!! {e}"),
-                    (None, None) => String::new(),
-                };
-                println!(
-                    "{}#{} [d={}, {}us] {} {} {outcome}",
-                    "  ".repeat(c.depth.min(16) as usize),
-                    c.seq,
-                    c.depth,
-                    c.duration_us,
-                    c.var,
-                    c.args
-                );
-            }
-            if !report.stdout.is_empty() {
-                print!("{}", report.stdout);
-                if !report.stdout.ends_with('\n') {
-                    println!();
-                }
-            }
-            if let Some(r) = &report.result {
-                println!("Result: {r}");
-            }
-            if !report.stderr.is_empty() {
-                eprint!("{}", report.stderr);
-            }
-            if let Some(ex) = &report.exception {
-                println!("Exception: {ex}");
-            }
-            for w in &report.warnings {
-                println!("WARNING: {w}");
-            }
-        }
+/// `a, b, c, d, e (+152 more)`, or `(none)`.
+pub fn compact_ns_list(names: &[String], max: usize) -> String {
+    if names.is_empty() {
+        return "(none)".to_string();
+    }
+    let shown = names[..names.len().min(max)].join(", ");
+    if names.len() > max {
+        format!("{shown} (+{} more)", names.len() - max)
+    } else {
+        shown
     }
 }
 
@@ -1139,8 +961,8 @@ pub fn evaluate_pre_bash_hook(stdin_json: &str) -> Option<String> {
         .and_then(|c| c.as_str())?;
     let replacement = detect_cold_clojure_test_replacement(command)?;
     let reason = format!(
-        "Cold `clojure` test runner blocked: cljember already manages a warm nREPL for this repo. \
-Run {replacement} instead (fast warm nREPL; set CLJEMBER_ALLOW_COLD_TEST=1 to bypass)."
+        "Cold Clojure JVM run blocked: cljember already manages a warm nREPL for this repo. \
+Run {replacement} instead (warm nREPL, no JVM startup)."
     );
     Some(
         serde_json::json!({
@@ -1154,31 +976,66 @@ Run {replacement} instead (fast warm nREPL; set CLJEMBER_ALLOW_COLD_TEST=1 to by
     )
 }
 
-/// Evaluate a Claude Code `PostToolUse` JSON payload for `Write`/`Edit`.
-/// Returns `PostToolUse` feedback JSON only when the edited `.clj`/`.cljc`/`.edn` file has
-/// syntax (typically unbalanced delimiter) errors; `None` (no output, 0 tokens) otherwise.
+/// Evaluate a Claude Code `PostToolUse` JSON payload for `Write`/`Edit`/`Bash`.
+/// `Write`/`Edit` check `tool_input.file_path`; `Bash` checks every modified or untracked
+/// `.clj`/`.cljc`/`.edn` file of the working tree. Returns `PostToolUse` feedback JSON (exact
+/// `file:line:col`, delimiter diagnostics, and a 5-line snippet) only when a file has syntax
+/// errors; `None` (no output, 0 tokens) otherwise.
 pub fn evaluate_post_edit_hook(stdin_json: &str) -> Option<String> {
     let payload: serde_json::Value = serde_json::from_str(stdin_json).ok()?;
-    let raw = payload
-        .get("tool_input")
-        .and_then(|ti| ti.get("file_path"))
-        .and_then(|p| p.as_str())?;
-    if ![".clj", ".cljc", ".edn"]
-        .iter()
-        .any(|ext| raw.ends_with(ext))
-    {
+    let cwd = payload
+        .get("cwd")
+        .and_then(|c| c.as_str())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
+    let tool = payload
+        .get("tool_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let files: Vec<(String, PathBuf)> = if tool == "Bash" {
+        dirty_clojure_files(cwd.as_deref()?)
+    } else {
+        let raw = payload
+            .get("tool_input")
+            .and_then(|ti| ti.get("file_path"))
+            .and_then(|p| p.as_str())?;
+        let mut path = PathBuf::from(raw);
+        if path.is_relative()
+            && let Some(cwd) = &cwd
+        {
+            path = cwd.join(path);
+        }
+        vec![(raw.to_string(), path)]
+    };
+    let mut reports = Vec::new();
+    for (display, path) in files {
+        if !is_clojure_syntax_file(&display) {
+            continue;
+        }
+        if fs::metadata(&path).is_ok_and(|m| m.len() > 4 * 1024 * 1024) {
+            continue;
+        }
+        let Ok(src) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(Some(r)) = syntax_error_report(&src) else {
+            continue;
+        };
+        reports.push(format!(
+            "Syntax/paren error in {display}:{}:{}: {}.\n{}",
+            r.line, r.col, r.message, r.snippet
+        ));
+        if reports.len() >= 3 {
+            break;
+        }
+    }
+    if reports.is_empty() {
         return None;
     }
-    let mut path = PathBuf::from(raw);
-    if path.is_relative()
-        && let Some(cwd) = payload.get("cwd").and_then(|c| c.as_str())
-    {
-        path = PathBuf::from(cwd).join(path);
-    }
-    let src = fs::read_to_string(&path).ok()?;
-    let diag = syntax_diagnostics(&src).ok()??;
-    let context =
-        format!("Syntax/paren error in {raw}: {diag}. Fix parentheses before running tests.");
+    let context = format!(
+        "{}\nFix parentheses before running tests.",
+        reports.join("\n")
+    );
     Some(
         serde_json::json!({
             "hookSpecificOutput": {
@@ -1190,8 +1047,97 @@ pub fn evaluate_post_edit_hook(stdin_json: &str) -> Option<String> {
     )
 }
 
+fn is_clojure_syntax_file(path: &str) -> bool {
+    [".clj", ".cljc", ".edn"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+}
+
+/// Modified and untracked Clojure files of the git working tree containing `cwd` (display path
+/// relative to `cwd` when possible). Outside git, files under `cwd` modified in the last 5 min.
+fn dirty_clojure_files(cwd: &std::path::Path) -> Vec<(String, PathBuf)> {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    let display = |p: &std::path::Path| {
+        p.strip_prefix(cwd)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .into_owned()
+    };
+    if let Some(top) = git(&["rev-parse", "--show-toplevel"])
+        && let Some(status) = git(&["status", "--porcelain=v1", "-z", "-uall"])
+    {
+        let top = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim_end());
+        let mut out = Vec::new();
+        let entries: Vec<&[u8]> = status.stdout.split(|&b| b == 0).collect();
+        let mut i = 0;
+        while i < entries.len() {
+            let rec = entries[i];
+            i += 1;
+            if rec.len() < 4 {
+                continue;
+            }
+            let code = &rec[0..2];
+            if code[0] == b'R' || code[0] == b'C' {
+                i += 1;
+            }
+            if code.contains(&b'D') {
+                continue;
+            }
+            let rel = String::from_utf8_lossy(&rec[3..]).into_owned();
+            if is_clojure_syntax_file(&rel) {
+                let abs = top.join(&rel);
+                out.push((display(&abs), abs));
+            }
+        }
+        return out;
+    }
+    let mut out = Vec::new();
+    let since = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+    let mut stack = vec![(cwd.to_path_buf(), 0usize)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            visited += 1;
+            if visited > 20_000 {
+                return out;
+            }
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules") {
+                continue;
+            }
+            if p.is_dir() {
+                if depth < 8 {
+                    stack.push((p, depth + 1));
+                }
+            } else if is_clojure_syntax_file(&name)
+                && e.metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t >= since)
+            {
+                out.push((display(&p), p));
+            }
+        }
+    }
+    out
+}
+
 fn detect_cold_clojure_test_replacement(command: &str) -> Option<String> {
-    if command.contains("CLJEMBER_ALLOW_COLD_TEST=1") {
+    detect_in_script(command, 0)
+}
+
+fn detect_in_script(command: &str, depth: usize) -> Option<String> {
+    if depth > 4 || command.contains("CLJEMBER_ALLOW_COLD_TEST=1") {
         return None;
     }
     let mut heredoc_end: Option<String> = None;
@@ -1214,81 +1160,192 @@ fn detect_cold_clojure_test_replacement(command: &str) -> Option<String> {
         }
     }
     let script = active_lines.join("\n");
-    for seg in split_shell_segments(&script) {
-        let tokens: Vec<String> = shell_words(&seg);
-        let mut idx = 0;
-        while idx < tokens.len()
-            && tokens[idx].contains('=')
-            && !tokens[idx].starts_with('-')
-            && !tokens[idx].starts_with('/')
-        {
+    split_shell_segments(&script)
+        .iter()
+        .find_map(|seg| detect_in_tokens(&shell_words(seg), depth))
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    tok.split_once('=').is_some_and(|(k, _)| {
+        !k.is_empty()
+            && !k.starts_with(|c: char| c.is_ascii_digit())
+            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Detect a cold runner in one simple command, unwrapping `timeout`, `env`, `time`, `nice`,
+/// `nohup`, subshell parentheses, `eval "..."`, and `bash|sh -c "..."`.
+fn detect_in_tokens(tokens: &[String], depth: usize) -> Option<String> {
+    let tokens: Vec<String> = tokens
+        .iter()
+        .map(|t| {
+            t.trim_start_matches(['(', '{'])
+                .trim_end_matches([')', '}'])
+        })
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    let base = |t: &str| t.rsplit('/').next().unwrap_or(t).to_string();
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if is_env_assignment(tok) {
             idx += 1;
-        }
-        if idx >= tokens.len() {
             continue;
         }
-        let exe = tokens[idx]
-            .rsplit('/')
-            .next()
-            .unwrap_or(tokens[idx].as_str());
-        if exe != "clojure" && exe != "clj" {
-            continue;
-        }
-        let args = &tokens[idx + 1..];
-        if args.iter().any(|a| {
-            a.contains("nrepl.cmdline")
-                || a == "-Spath"
-                || a == "-Stree"
-                || a == "-Sdescribe"
-                || a == "-e"
-                || a == "--eval"
-        }) {
-            continue;
-        }
-        let is_test_runner = args.iter().any(|a| {
-            a.contains("kaocha.runner")
-                || a.contains("cognitect.test-runner")
-                || a.contains("clj-test-runner")
-                || a.starts_with("-X:test")
-                || a.starts_with("-T:test")
-                || (a.starts_with("-M:") && a.contains("test"))
-        });
-        if !is_test_runner {
-            continue;
-        }
-        let mut focus_ns = Vec::new();
-        let mut i = 0;
-        while i < args.len() {
-            if matches!(args[i].as_str(), "--focus" | "-n" | "--namespace") && i + 1 < args.len() {
-                let candidate = args[i + 1]
-                    .trim_matches(|c| c == '\'' || c == '"')
-                    .trim_start_matches(':');
-                if !candidate.is_empty()
-                    && !candidate.starts_with('-')
-                    && candidate
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-                    && (candidate.contains('.') || candidate.ends_with("-test"))
-                {
-                    focus_ns.push(candidate.to_string());
+        match base(tok).as_str() {
+            "timeout" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let opt = tokens[idx].as_str();
+                    idx += if matches!(opt, "-s" | "-k" | "--signal" | "--kill-after") {
+                        2
+                    } else {
+                        1
+                    };
                 }
-                i += 2;
-                continue;
+                idx += 1; // duration
             }
-            i += 1;
+            "env" => {
+                idx += 1;
+                while idx < tokens.len()
+                    && (tokens[idx].starts_with('-') || is_env_assignment(&tokens[idx]))
+                {
+                    idx += if matches!(tokens[idx].as_str(), "-u" | "-C" | "--unset" | "--chdir") {
+                        2
+                    } else {
+                        1
+                    };
+                }
+            }
+            "nice" => {
+                idx += 1;
+                if tokens.get(idx).is_some_and(|t| t == "-n") {
+                    idx += 2;
+                } else if tokens.get(idx).is_some_and(|t| t.starts_with('-')) {
+                    idx += 1;
+                }
+            }
+            "time" | "nohup" | "command" | "exec" | "builtin" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    idx += 1;
+                }
+            }
+            "eval" => return detect_in_script(&tokens[idx + 1..].join(" "), depth + 1),
+            "bash" | "sh" | "zsh" | "dash" => {
+                let c = tokens[idx + 1..]
+                    .iter()
+                    .position(|t| t.starts_with('-') && !t.starts_with("--") && t.contains('c'))?;
+                let script = tokens.get(idx + 1 + c + 1)?;
+                return detect_in_script(script, depth + 1);
+            }
+            _ => break,
         }
-        if !focus_ns.is_empty() {
-            return Some(format!(
-                "`cljember test run-namespaces --namespaces {} --output table`",
-                focus_ns.join(" ")
-            ));
+    }
+    let exe = base(tokens.get(idx)?);
+    let args = &tokens[idx + 1..];
+    match exe.as_str() {
+        "clojure" | "clj" => detect_clojure_cli(args),
+        "java" => detect_java_clojure_main(args),
+        _ => None,
+    }
+}
+
+fn eval_file_replacement(file: &str) -> String {
+    format!("`cljember repl eval-code --code file://{file} --output table`")
+}
+
+/// `-i`/`--init` script argument.
+fn init_file_arg(args: &[String]) -> Option<&str> {
+    args.iter()
+        .position(|a| a == "-i" || a == "--init")
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
+fn is_test_runner_arg(a: &str) -> bool {
+    a.contains("kaocha.runner")
+        || a.contains("cognitect.test-runner")
+        || a.contains("clj-test-runner")
+        || a.contains("test-runner")
+}
+
+fn detect_clojure_cli(args: &[String]) -> Option<String> {
+    if args.iter().any(|a| {
+        a.contains("nrepl.cmdline")
+            || a == "-Spath"
+            || a == "-Stree"
+            || a == "-Sdescribe"
+            || a == "-Sverbose"
+    }) {
+        return None;
+    }
+    if let Some(file) = init_file_arg(args) {
+        return Some(eval_file_replacement(file));
+    }
+    if args.iter().any(|a| a == "-e" || a == "--eval") {
+        return None;
+    }
+    let is_test_runner = args.iter().any(|a| {
+        is_test_runner_arg(a)
+            || a.starts_with("-X:test")
+            || a.starts_with("-T:test")
+            || (a.starts_with("-M:") && a.contains("test"))
+    });
+    is_test_runner.then(|| test_runner_replacement(args))
+}
+
+fn detect_java_clojure_main(args: &[String]) -> Option<String> {
+    if !args.iter().any(|a| a == "clojure.main") || args.iter().any(|a| a.contains("nrepl")) {
+        return None;
+    }
+    if args.iter().any(|a| is_test_runner_arg(a)) {
+        return Some(test_runner_replacement(args));
+    }
+    if let Some(file) = init_file_arg(args) {
+        return Some(eval_file_replacement(file));
+    }
+    if args.iter().any(|a| a == "-e" || a == "--eval") {
+        return Some("`cljember repl eval-code --code '<expr>' --output table`".to_string());
+    }
+    let main_at = args.iter().position(|a| a == "clojure.main")?;
+    args[main_at + 1..]
+        .iter()
+        .find(|a| a.ends_with(".clj") || a.ends_with(".cljc"))
+        .map(|f| eval_file_replacement(f))
+}
+
+fn test_runner_replacement(args: &[String]) -> String {
+    let mut focus_ns = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if matches!(args[i].as_str(), "--focus" | "-n" | "--namespace") && i + 1 < args.len() {
+            let candidate = args[i + 1]
+                .trim_matches(|c| c == '\'' || c == '"')
+                .trim_start_matches(':');
+            if !candidate.is_empty()
+                && !candidate.starts_with('-')
+                && candidate
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                && (candidate.contains('.') || candidate.ends_with("-test"))
+            {
+                focus_ns.push(candidate.to_string());
+            }
+            i += 2;
+            continue;
         }
-        return Some(
-            "`cljember test run-changed --output table` (direct tests; or `cljember test run-changed --scope affected --output table` for all reverse dependents)"
-                .to_string(),
+        i += 1;
+    }
+    if !focus_ns.is_empty() {
+        return format!(
+            "`cljember test run-namespaces --namespaces {} --output table`",
+            focus_ns.join(",")
         );
     }
-    None
+    "`cljember test run-changed --output table` (direct tests), `cljember test run-namespaces --all --output table` (full suite in parallel)"
+        .to_string()
 }
 
 fn split_shell_segments(s: &str) -> Vec<String> {
@@ -1318,14 +1375,10 @@ fn split_shell_segments(s: &str) -> Vec<String> {
                     out.push(std::mem::take(&mut cur));
                 }
             }
-            '&' if !in_single && !in_double && chars.peek() == Some(&'&') => {
-                chars.next();
-                if !cur.trim().is_empty() {
-                    out.push(std::mem::take(&mut cur));
+            '&' | '|' if !in_single && !in_double => {
+                if chars.peek() == Some(&c) {
+                    chars.next();
                 }
-            }
-            '|' if !in_single && !in_double && chars.peek() == Some(&'|') => {
-                chars.next();
                 if !cur.trim().is_empty() {
                     out.push(std::mem::take(&mut cur));
                 }

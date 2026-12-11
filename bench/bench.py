@@ -383,12 +383,11 @@ def build_agent_prompt(task: dict[str, Any], arm: str, harness_name: str, prompt
     elif arm == "harness":
         base += (
             f"\n## Available Tooling (`{harness_name}`)\n"
-            f"`{harness_name}` is installed on PATH and manages a warm project nREPL (already preloading in the background). Use these 5 commands instead of rg/cat/sed over .clj files and cold `clojure -M:test`:\n"
-            f"1. Explore (1 call, no JVM): `{harness_name} code slice --query \"<terms>\" --output text` (call graph + defs + tests; also accepts `--symbols <ns/a>,<ns/b>` or `--ns <ns>`)\n"
-            f"2. Keyword dataflow (no JVM): `{harness_name} code trace-key --key :<kw> --output text` (writes vs reads by defn)\n"
-            f"3. Live runtime trace: `{harness_name} repl trace --vars <ns/fn1>,<ns/fn2> --code '<expr>' --output table`\n"
-            f"4. Warm REPL eval: `{harness_name} repl eval-code --code '<expr>' --output table`\n"
-            f"5. Verify (warm nREPL, never cold `clojure -M:test`): `{harness_name} test run-changed --output table` | `{harness_name} test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table`\n"
+            f"`{harness_name}` is installed on PATH and manages a warm project nREPL (already preloading in the background). Use these 3 commands instead of rg/cat/sed/grep -n over .clj files and cold `clojure`/`java` JVM runs:\n"
+            f"1. Explore (no JVM): `{harness_name} code slice --query \"<terms>\" --output text` (call graph, `:kw` flow, line-numbered windowed defs & tests; `--symbols ns/fn` for a full body, `--ns <ns>` for a namespace)\n"
+            f"2. Eval (warm REPL): `{harness_name} repl eval-code --code '<expr>' --output table`\n"
+            f"3. Verify (warm nREPL): `{harness_name} test run-changed --output table` | `{harness_name} test run-namespaces --namespaces <ns> [--all] [--vars <ns/test>] --output table`\n"
+            f"Edit `.clj`/`.cljc` files with native `Edit`/`Write` (delimiters are checked automatically after every edit).\n"
             f"Once `{harness_name} test run-changed` or `{harness_name} test run-namespaces` reports `STATUS: OK`, finish immediately without running redundant cold `clojure` commands.\n"
         )
     return base
@@ -819,7 +818,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                                 ],
                                 "PostToolUse": [
                                     {
-                                        "matcher": "Write|Edit",
+                                        "matcher": "Write|Edit|Bash",
                                         "hooks": [
                                             {
                                                 "type": "command",
