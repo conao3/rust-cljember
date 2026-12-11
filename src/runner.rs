@@ -10,7 +10,7 @@ use crate::code_intel::{FailingTestSnippet, failing_test_snippets, scan_project}
 use crate::daemon::{
     ManagedSessionState, SessionSummary, StoredDef, TreeSyncDiff, compute_workspace_file_hashes,
     current_git_head, diff_workspace_hashes, ensure_session, save_state,
-    should_recycle_on_tree_change, touch_activity,
+    should_recycle_on_tree_change, stop_session, touch_activity,
 };
 use crate::deps_edn::{ProjectConfig, resolve_project_config};
 use crate::ns_graph::{AstDiff, DefInfo, ProjectNsGraph, diff_defs, scan_project_graph};
@@ -481,7 +481,133 @@ fn open_eval_session(
     })
 }
 
+/// Warning added when `eval-code` input carries a manual `:reload` / `:reload-all`.
+pub const MANUAL_RELOAD_WARNING: &str = "Note: cljember already auto-reloads changed namespaces in topological order before eval-code; omit :reload / :reload-all to avoid breaking defprotocol/defrecord instances.";
+
+/// Warning added after a stale-protocol failure recycled the managed warm JVM.
+pub const AUTO_RECYCLE_WARNING: &str =
+    "Auto-recycled warm JVM after stale protocol error and retried.";
+
+/// Whether `code` asks for a manual namespace reload (`:reload` / `:reload-all` keyword).
+pub fn code_requests_manual_reload(code: &str) -> bool {
+    code.match_indices(":reload").any(|(i, m)| {
+        let rest = &code[i + m.len()..];
+        let rest = rest.strip_prefix("-all").unwrap_or(rest);
+        rest.chars()
+            .next()
+            .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '?' | '!' | '*')))
+    })
+}
+
+/// Whether `text` reports a Clojure stale-protocol / reloaded-record failure: a protocol method
+/// with no implementation for a class, or a `ClassCastException` between two same-named classes
+/// (one from before and one from after a `defrecord`/`deftype`/`defprotocol` reload).
+pub fn is_stale_protocol_error(text: &str) -> bool {
+    if text.lines().any(|l| {
+        l.find("No implementation of method:").is_some_and(|i| {
+            let rest = &l[i..];
+            rest.find(" of protocol: ")
+                .is_some_and(|j| rest[j..].contains(" found for class:"))
+        })
+    }) {
+        return true;
+    }
+    const CAST: &str = " cannot be cast to ";
+    let token = |s: &str| {
+        s.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | ':' | '"' | '\'' | '[' | ']'))
+            .to_string()
+    };
+    text.match_indices(CAST).any(|(i, _)| {
+        let left = text[..i].split_whitespace().next_back().map(token);
+        let right_str = &text[i + CAST.len()..];
+        let right_str = right_str.strip_prefix("class ").unwrap_or(right_str);
+        let right = right_str.split_whitespace().next().map(token);
+        matches!((left, right), (Some(l), Some(r)) if !l.is_empty() && l == r)
+    })
+}
+
+/// Whether a failing test-namespace output reports a compile/load failure (syntax error,
+/// missing file or namespace) rather than an ordinary assertion failure.
+pub fn is_load_error_text(text: &str) -> bool {
+    [
+        "Syntax error",
+        "CompilerException",
+        "Could not locate",
+        "No namespace:",
+    ]
+    .iter()
+    .any(|p| text.contains(p))
+}
+
+fn has_load_error(results: &[TestNsResult]) -> bool {
+    results
+        .iter()
+        .any(|r| r.status != "ok" && is_load_error_text(&r.output))
+}
+
+/// Managed warm JVMs (never external or `.nrepl-port` sessions, never one just cold-started)
+/// may be recycled once after a stale-protocol failure.
+fn recyclable_session(session: &SessionSummary) -> bool {
+    session.kind == "managed" && !session.cold_started
+}
+
+fn run_report_failure_text(report: &RunChangedReport) -> String {
+    let mut text = report.error_message.clone().unwrap_or_default();
+    for r in report.test_results.iter().filter(|r| r.status != "ok") {
+        text.push('\n');
+        text.push_str(&r.output);
+    }
+    text
+}
+
+/// Run `once`; if it failed with a stale-protocol error on a recyclable managed warm JVM, stop
+/// that JVM and retry exactly once on a freshly spawned one.
+fn with_stale_protocol_recycle<O: Clone, R>(
+    opts: &O,
+    project_dir: &Path,
+    once: impl Fn(&O) -> Result<R, String>,
+    failure: impl Fn(&R) -> Option<(SessionSummary, String)>,
+    set_fresh: impl Fn(&mut O),
+    warnings: impl Fn(&mut R) -> &mut Vec<String>,
+) -> Result<R, String> {
+    let report = once(opts)?;
+    let Some((session, text)) = failure(&report) else {
+        return Ok(report);
+    };
+    if !recyclable_session(&session) || !is_stale_protocol_error(&text) {
+        return Ok(report);
+    }
+    let _ = stop_session(project_dir);
+    let mut retry_opts = opts.clone();
+    set_fresh(&mut retry_opts);
+    let mut retried = once(&retry_opts)?;
+    warnings(&mut retried).push(AUTO_RECYCLE_WARNING.to_string());
+    Ok(retried)
+}
+
 pub fn execute_eval(opts: &EvalOptions) -> Result<EvalReport, String> {
+    let mut report = with_stale_protocol_recycle(
+        opts,
+        &opts.project_dir,
+        execute_eval_once,
+        |r: &EvalReport| {
+            (r.status != "OK").then(|| {
+                let mut text = r.exception.clone().unwrap_or_default();
+                text.push('\n');
+                text.push_str(&r.stderr);
+                (r.session.clone(), text)
+            })
+        },
+        |o| o.fresh_session = true,
+        |r| &mut r.warnings,
+    )?;
+    if code_requests_manual_reload(&opts.code) {
+        report.warnings.push(MANUAL_RELOAD_WARNING.to_string());
+    }
+    Ok(report)
+}
+
+fn execute_eval_once(opts: &EvalOptions) -> Result<EvalReport, String> {
     let t0 = Instant::now();
     let EvalSession {
         session,
@@ -559,6 +685,19 @@ pub fn execute_eval(opts: &EvalOptions) -> Result<EvalReport, String> {
 }
 
 pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport, String> {
+    with_stale_protocol_recycle(
+        opts,
+        &opts.project_dir,
+        execute_run_changed_once,
+        |r: &RunChangedReport| {
+            (r.status != "OK").then(|| (r.session.clone(), run_report_failure_text(r)))
+        },
+        |o| o.fresh_session = true,
+        |r| &mut r.warnings,
+    )
+}
+
+fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport, String> {
     let t0 = Instant::now();
     let cfg = resolve_project_config(
         &opts.project_dir,
@@ -778,8 +917,11 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
 
     // Update AST snapshots (and, for managed sessions, the synced file hashes) only when the
     // reload succeeded.
+    // A test namespace that failed to compile/load leaves the tree unsynced, so the next run
+    // re-attempts the reload once the error is fixed.
+    let load_failed = has_load_error(&test_results);
     if let Some(st) = state_opt.as_mut() {
-        if reload_err.is_none() {
+        if reload_err.is_none() && !load_failed {
             st.dirty_test_ns = next_dirty_tests(&st.dirty_test_ns, &deferred, &closure, &graph);
             match sync {
                 Some(sync) => {
@@ -858,6 +1000,19 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
 }
 
 pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedReport, String> {
+    with_stale_protocol_recycle(
+        opts,
+        &opts.project_dir,
+        execute_run_namespaces_once,
+        |r: &RunChangedReport| {
+            (r.status != "OK").then(|| (r.session.clone(), run_report_failure_text(r)))
+        },
+        |o| o.fresh_session = true,
+        |r| &mut r.warnings,
+    )
+}
+
+fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChangedReport, String> {
     let t0 = Instant::now();
     let cfg = resolve_project_config(
         &opts.project_dir,
@@ -959,14 +1114,6 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
         (0, None)
     };
     let reload_ms = reload_ms + sync_ms;
-    if reload_err.is_none()
-        && let (Some(sync), Some(graph), Some(st), Some(closure)) =
-            (sync, &graph, state_opt.as_mut(), &closure)
-    {
-        st.dirty_test_ns = next_dirty_tests(&st.dirty_test_ns, &stale.deferred, closure, graph);
-        record_sync(st, graph, sync.curr_hashes, sync.curr_head);
-        let _ = save_state(&state_path, st);
-    }
     let t_test = Instant::now();
     let mut test_results = if reload_err.is_some() {
         Vec::new()
@@ -993,6 +1140,17 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
         out
     };
     let test_ms = t_test.elapsed().as_millis() as u64;
+    // A test namespace that failed to compile/load leaves the tree unsynced, so the next run
+    // re-attempts the reload once the error is fixed.
+    if reload_err.is_none()
+        && !has_load_error(&test_results)
+        && let (Some(sync), Some(graph), Some(st), Some(closure)) =
+            (sync, &graph, state_opt.as_mut(), &closure)
+    {
+        st.dirty_test_ns = next_dirty_tests(&st.dirty_test_ns, &stale.deferred, closure, graph);
+        record_sync(st, graph, sync.curr_hashes, sync.curr_head);
+        let _ = save_state(&state_path, st);
+    }
     attach_failing_test_sources(&opts.project_dir, &cfg, &mut test_results);
     if let Some(st) = &state_opt {
         touch_activity(&st.touch_path);
@@ -1570,11 +1728,12 @@ fn reload_via_nrepl(
 /// (tests calling `pr-str` would otherwise be corrupted); captured report output is bounded to
 /// `max_bytes` instead.
 fn run_one_test_fn_expr(max_bytes: usize) -> String {
+    let require_fresh = require_fresh_expr("tns");
     format!(
         "(fn [tns] \
            (let [sw (java.io.StringWriter.) \
                  res (try \
-                       (when-not (find-ns tns) (require tns)) \
+                       {require_fresh} \
                        (binding [clojure.test/*test-out* sw] \
                          (let [r (clojure.test/run-tests tns)] \
                            (assoc r :status (if (and (zero? (:fail r 0)) (zero? (:error r 0))) \"ok\" \"failed\")))) \
@@ -1589,6 +1748,21 @@ fn run_one_test_fn_expr(max_bytes: usize) -> String {
                            (str (subs out-str 0 {max_bytes}) \"\\n... [truncated]\") \
                            out-str)] \
              (str (:status res) \"\\t\" (:test res 0) \"\\t\" (:pass res 0) \"\\t\" (:fail res 0) \"\\t\" (:error res 0) \"\\n\" out-str)))"
+    )
+}
+
+/// Clojure form requiring the namespace bound to `sym` unless it already exists.
+///
+/// A failed `require` removes the half-created namespace but leaves the lib in
+/// `clojure.core/*loaded-libs*` (the `ns` form registers it before the error), so a later plain
+/// `require` of it, or of a namespace depending on it, would silently skip loading. Such phantom
+/// libs (no namespace) are purged first, so the next attempt loads the fixed source again.
+fn require_fresh_expr(sym: &str) -> String {
+    format!(
+        "(when-not (find-ns {sym}) \
+           (dosync (alter @#'clojure.core/*loaded-libs* \
+                          (fn [libs] (into (sorted-set) (filter find-ns) libs)))) \
+           (require {sym}))"
     )
 }
 
@@ -1736,6 +1910,7 @@ fn run_tests_parallel(
         return Ok(Vec::new());
     }
     let run_one = run_one_test_fn_expr(max_bytes);
+    let require_fresh = require_fresh_expr("tns");
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
@@ -1756,7 +1931,7 @@ fn run_tests_parallel(
                  load-errs (into {{}} \
                              (keep (fn [tns] \
                                      (when-not (find-ns tns) \
-                                       (try (require tns) nil \
+                                       (try {require_fresh} nil \
                                          (catch Throwable t \
                                            [tns (str \"exception\\t0\\t0\\t0\\t1\\n\" (.getName (class t)) \": \" (.getMessage t))])))) \
                              nss))] \
@@ -1936,12 +2111,13 @@ fn run_test_vars(
         .map(|v| format!("'{v}"))
         .collect::<Vec<_>>()
         .join(" ");
+    let require_fresh = require_fresh_expr(&format!("'{tns}"));
     let expr = format!(
         "(do (require 'clojure.test) \
            (let [sw (java.io.StringWriter.) \
                  res (try \
                        (require 'clojure.string) \
-                       (when-not (find-ns '{tns}) (require '{tns})) \
+                       {require_fresh} \
                        (let [syms [{var_syms}] \
                              missing (remove resolve syms)] \
                          (when (seq missing) \

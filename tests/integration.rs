@@ -1911,7 +1911,7 @@ fn repl_warm_up_context_emits_compact_repo_map_quickly() {
     for cmd in [
         "1. Explore (no JVM): `cljember code slice --query",
         "2. Eval (warm REPL): `cljember repl eval-code --code",
-        "3. Verify (warm nREPL): `cljember test run-changed --output table` | `cljember test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table` | `cljember test run-namespaces --all --output table` (full suite)",
+        "3. Verify (warm nREPL): `cljember test run-changed --output table` (default after every edit",
         "Edit `.clj`/`.cljc` files with native `Edit`/`Write`",
     ] {
         let at = text
@@ -1919,6 +1919,11 @@ fn repl_warm_up_context_emits_compact_repo_map_quickly() {
             .unwrap_or_else(|| panic!("missing {cmd}: {text}"));
         assert!(at < map_at, "workflow must precede the namespace list");
     }
+    let workflow = &text[..map_at];
+    assert!(
+        !workflow.contains("--all"),
+        "workflow must not advertise --all: {workflow}"
+    );
     assert!(text.contains("aliases: :test | paths: src,test)"));
     assert!(
         text.contains(
@@ -2140,6 +2145,10 @@ fn pre_bash_hook_redirects_cold_test_runners_only() {
     .to_string();
     let res = evaluate_pre_bash_hook(&cognitect).expect("should deny cold cognitect");
     assert!(res.contains("cljember test run-changed --output table"));
+    assert!(
+        !res.contains("--all"),
+        "unfocused runner must not suggest --all: {res}"
+    );
 
     // Bypass via CLJEMBER_ALLOW_COLD_TEST=1
     let bypass = serde_json::json!({
@@ -3434,7 +3443,7 @@ fn code_slice_windows_monoliths_numbers_lines_fuzzes_symbols_and_shows_kw_flow()
     assert!(out.status.success());
     let t = String::from_utf8_lossy(&out.stdout);
     assert!(t.contains("## Keyword Flow\n:callstack (write 1, "), "{t}");
-    assert!(t.len() <= 24576 + 1024, "{}", t.len());
+    assert!(t.len() <= 10240 + 1024, "{}", t.len());
 }
 
 #[test]
@@ -4004,4 +4013,339 @@ fn cli_allows_leading_hyphen_query_and_rejects_namespaces_with_all() {
         "combining --namespaces and --all must exit 252, stderr={}",
         String::from_utf8_lossy(&bad.stderr)
     );
+}
+
+#[test]
+fn stale_protocol_and_manual_reload_detection() {
+    use cljember::runner::{
+        code_requests_manual_reload, is_load_error_text, is_stale_protocol_error,
+    };
+
+    assert!(is_stale_protocol_error(
+        "java.lang.IllegalArgumentException: No implementation of method: :area of protocol: #'demo.shape/Shape found for class: demo.shape.Circle"
+    ));
+    assert!(is_stale_protocol_error(
+        "Execution error (ClassCastException) at demo.core/f (core.clj:3).\nclass demo.shape.Circle cannot be cast to class demo.shape.Circle (demo.shape.Circle is in unnamed module of loader clojure.lang.DynamicClassLoader @1a2b; demo.shape.Circle is in unnamed module of loader clojure.lang.DynamicClassLoader @3c4d)"
+    ));
+    assert!(is_stale_protocol_error(
+        "java.lang.ClassCastException: demo.shape.Circle cannot be cast to demo.shape.Circle"
+    ));
+    for unrelated in [
+        "class java.lang.Long cannot be cast to class clojure.lang.IFn (java.lang.Long is in module java.base)",
+        "No implementation of method: :area",
+        "Syntax error compiling at (demo/core.clj:3:1).",
+        "expected: (= 1 2)\n  actual: (not (= 1 2))",
+        "",
+    ] {
+        assert!(!is_stale_protocol_error(unrelated), "{unrelated}");
+    }
+
+    assert!(code_requests_manual_reload("(require 'demo.core :reload)"));
+    assert!(code_requests_manual_reload(
+        "(require '[demo.core] :reload-all)"
+    ));
+    assert!(!code_requests_manual_reload("(demo.core/f 1)"));
+    assert!(!code_requests_manual_reload("{:reloaded? true}"));
+
+    assert!(is_load_error_text(
+        "clojure.lang.Compiler$CompilerException: Syntax error reading source at (demo/b_test.clj:3:1)."
+    ));
+    assert!(is_load_error_text(
+        "java.io.FileNotFoundException: Could not locate demo/x__init.class"
+    ));
+    assert!(!is_load_error_text("FAIL in (b-test)\nexpected: (= 1 2)"));
+}
+
+#[test]
+fn default_slice_max_bytes_stays_below_tool_output_truncation() {
+    const { assert!(cljember::code_intel::DEFAULT_SLICE_MAX_BYTES <= 10240) };
+}
+
+#[test]
+fn default_project_dir_walks_up_to_nearest_deps_edn() {
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    write_intel_fixture(root);
+    // Invoked from a subdirectory with the default `--project-dir .`.
+    let out = Command::new(bin)
+        .current_dir(root.join("src/demo"))
+        .args(["code", "slice", "--query", "inc-val", "--output", "text"])
+        .output()
+        .unwrap();
+    let t = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{t}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(t.contains("demo.core"), "{t}");
+    assert!(t.contains("src/demo/core.clj"), "{t}");
+
+    // An explicit non-`.` `--project-dir` is used as given (no walking up).
+    let out = Command::new(bin)
+        .current_dir(root.join("src/demo"))
+        .args(["code", "slice", "--query", "inc-val", "--output", "text"])
+        .arg("--project-dir")
+        .arg(root.join("test"))
+        .output()
+        .unwrap();
+    let t = String::from_utf8_lossy(&out.stdout);
+    assert!(!t.contains("src/demo/core.clj"), "{t}");
+}
+
+#[test]
+fn end_to_end_live_load_error_never_marks_file_synced_and_eval_warns_on_reload() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let _guard = StopGuard {
+        bin,
+        runtime: runtime.path(),
+        pdir,
+    };
+    let run = |args: &[&str]| {
+        let out = Command::new(bin)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .args(args)
+            .arg("--project-dir")
+            .arg(pdir)
+            .output()
+            .unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "bad json ({e}) for {args:?}:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code(), j)
+    };
+
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("src/demo/a.clj"), "(ns demo.a)\n(defn v [] 1)\n").unwrap();
+    fs::write(
+        root.join("test/demo/a_test.clj"),
+        "(ns demo.a-test (:require [clojure.test :refer [deftest is]] [demo.a :as a]))\n(deftest a-test (is (= 1 (a/v))))\n",
+    )
+    .unwrap();
+    init_git_repo(root);
+
+    // 1. Baseline sync.
+    let (code, j) = run(&[
+        "test",
+        "run-namespaces",
+        "--namespaces",
+        "demo.a-test",
+        "--timeout-ms",
+        "120000",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+
+    // 2. eval-code warns on a manual `:reload`, and not otherwise.
+    let (code, j) = run(&[
+        "repl",
+        "eval-code",
+        "--code",
+        "(do (require 'demo.a :reload) (demo.a/v))",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Values"][0], "1", "{j}");
+    let warnings = j["Warnings"].to_string();
+    assert!(warnings.contains("omit :reload / :reload-all"), "{j}");
+    let (_, j) = run(&["repl", "eval-code", "--code", "(demo.a/v)"]);
+    assert!(!j["Warnings"].to_string().contains(":reload"), "{j}");
+
+    // 3. A never-loaded test namespace with a syntax error: the failed `require` leaves a
+    //    partially created namespace behind.
+    let broken = "(ns demo.b-test (:require [clojure.test :refer [deftest is]] [demo.a :as a]))\n(deftest b-test (is (= 1 (a/v)))\n";
+    fs::write(root.join("test/demo/b_test.clj"), broken).unwrap();
+    let (code, j) = run(&["test", "run-namespaces", "--namespaces", "demo.b-test"]);
+    assert_ne!(code, Some(0), "{j}");
+    assert_ne!(j["Status"], "OK", "{j}");
+    assert!(
+        j["TestResults"][0]["Output"]
+            .as_str()
+            .unwrap()
+            .contains("Syntax error"),
+        "{j}"
+    );
+    let synced_hashes = || -> serde_json::Value {
+        let dir = runtime.path().join("cljember");
+        let state = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|x| x == "json"))
+            .expect("managed session state");
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+        v["file_hashes"].clone()
+    };
+    let hashes = synced_hashes();
+    assert!(
+        hashes.get("src/demo/a.clj").is_some(),
+        "baseline sync recorded: {hashes}"
+    );
+    assert!(
+        hashes.get("test/demo/b_test.clj").is_none(),
+        "broken file must not be marked synced: {hashes}"
+    );
+
+    // 4. Re-running without a fix must not report a false OK from the partial namespace: the
+    //    broken file was never marked synced, so it is reloaded (and fails) again.
+    let (code, j) = run(&["test", "run-namespaces", "--namespaces", "demo.b-test"]);
+    assert_ne!(code, Some(0), "{j}");
+    assert_ne!(j["Status"], "OK", "{j}");
+
+    assert!(synced_hashes().get("test/demo/b_test.clj").is_none());
+
+    // 5. Fixing the syntax error reloads the namespace and passes.
+    fs::write(
+        root.join("test/demo/b_test.clj"),
+        "(ns demo.b-test (:require [clojure.test :refer [deftest is]] [demo.a :as a]))\n(deftest b-test (is (= 1 (a/v))))\n",
+    )
+    .unwrap();
+    let (code, j) = run(&["test", "run-namespaces", "--namespaces", "demo.b-test"]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["Status"], "OK", "{j}");
+    assert_eq!(j["TotalTests"], 1, "{j}");
+    assert_eq!(j["TotalPass"], 1, "{j}");
+    assert!(synced_hashes().get("test/demo/b_test.clj").is_some());
+
+    // 6. The same holds for `--vars`: a failed load is retried once the file is fixed.
+    fs::write(
+        root.join("test/demo/c_test.clj"),
+        "(ns demo.c-test (:require [clojure.test :refer [deftest is]]))\n(deftest c-test (is true)\n",
+    )
+    .unwrap();
+    let (code, j) = run(&["test", "run-namespaces", "--vars", "demo.c-test/c-test"]);
+    assert_ne!(code, Some(0), "{j}");
+    fs::write(
+        root.join("test/demo/c_test.clj"),
+        "(ns demo.c-test (:require [clojure.test :refer [deftest is]]))\n(deftest c-test (is true))\n",
+    )
+    .unwrap();
+    let (code, j) = run(&["test", "run-namespaces", "--vars", "demo.c-test/c-test"]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["TotalPass"], 1, "{j}");
+}
+
+#[test]
+fn end_to_end_live_stale_protocol_failure_recycles_managed_jvm_once() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let _guard = StopGuard {
+        bin,
+        runtime: runtime.path(),
+        pdir,
+    };
+    let run = |args: &[&str]| {
+        let out = Command::new(bin)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .args(args)
+            .arg("--project-dir")
+            .arg(pdir)
+            .output()
+            .unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "bad json ({e}) for {args:?}:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code(), j)
+    };
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/p.clj"),
+        "(ns demo.p)\n(defprotocol P (area [x]))\n(defrecord R [] P (area [_] 1))\n",
+    )
+    .unwrap();
+    // `defonce` keeps a record instance from before any reload of `demo.p`.
+    fs::write(
+        root.join("test/demo/p_test.clj"),
+        "(ns demo.p-test (:require [clojure.test :refer [deftest is]] [demo.p :as p]))\n(defonce inst (p/->R))\n(deftest t (is (= 1 (p/area inst))))\n",
+    )
+    .unwrap();
+    init_git_repo(root);
+
+    let (code, j) = run(&[
+        "test",
+        "run-namespaces",
+        "--namespaces",
+        "demo.p-test",
+        "--timeout-ms",
+        "120000",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    let pid = j["Session"]["Pid"].as_u64().unwrap();
+
+    // A manual `:reload` after changing the protocol redefines it; the `defonce` instance
+    // from before is now stale.
+    fs::write(
+        root.join("src/demo/p.clj"),
+        "(ns demo.p)\n(defprotocol P (area [x]) (perimeter [x]))\n(defrecord R [] P (area [_] 1) (perimeter [_] 4))\n",
+    )
+    .unwrap();
+    let (code, j) = run(&[
+        "repl",
+        "eval-code",
+        "--code",
+        "(do (require 'demo.p :reload) :ok)",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    assert!(j["Warnings"].to_string().contains("omit :reload"), "{j}");
+    assert!(!j["Warnings"].to_string().contains("Auto-recycled"), "{j}");
+
+    // The stale-protocol failure recycles the managed JVM once and the retry passes.
+    let (code, j) = run(&[
+        "test",
+        "run-namespaces",
+        "--namespaces",
+        "demo.p-test",
+        "--timeout-ms",
+        "120000",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["TotalPass"], 1, "{j}");
+    assert!(
+        j["Warnings"]
+            .to_string()
+            .contains("Auto-recycled warm JVM after stale protocol error and retried."),
+        "{j}"
+    );
+    assert_ne!(j["Session"]["Pid"].as_u64().unwrap(), pid, "{j}");
 }

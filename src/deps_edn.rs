@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Edn {
@@ -571,4 +571,29 @@ pub fn build_nrepl_spawn_args(aliases: &[String]) -> Vec<String> {
     let mut args = jvm_boot_flags();
     args.extend(["-Sdeps".to_string(), sdeps.to_string(), alias_flag]);
     args
+}
+
+/// Nearest ancestor of `start` (itself included) holding a `deps.edn`, else the nearest one
+/// holding `.git`; `None` when neither exists up to the filesystem root.
+pub fn discover_project_root(start: &Path) -> Option<PathBuf> {
+    let start = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let find = |marker: &str| {
+        start
+            .ancestors()
+            .find(|dir| dir.join(marker).exists())
+            .map(Path::to_path_buf)
+    };
+    find("deps.edn").or_else(|| find(".git"))
+}
+
+/// `--project-dir` to use: an explicit (non-`.`) value as given; for the default `.` without a
+/// `./deps.edn`, the nearest ancestor project root (see [`discover_project_root`]), else `.`.
+pub fn resolve_default_project_dir(project_dir: &Path) -> PathBuf {
+    if project_dir != Path::new(".") || project_dir.join("deps.edn").is_file() {
+        return project_dir.to_path_buf();
+    }
+    match discover_project_root(project_dir) {
+        Some(root) if fs::canonicalize(".").ok().as_deref() != Some(root.as_path()) => root,
+        _ => project_dir.to_path_buf(),
+    }
 }

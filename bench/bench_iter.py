@@ -36,18 +36,18 @@ def build_turn1_prompt(scenario: dict[str, Any], arm: str, harness_name: str) ->
         f"Verify your implementation thoroughly before finishing. "
         f"Do not modify git history. Leave your solution applied in the working tree.\n"
     )
-    if arm == "bare":
-        base += (
-            "Once the focused test namespace passes and you have verified all edge cases, "
-            "you do not need to run the slow full-suite command.\n"
-        )
-    elif arm == "harness":
+    # Applied symmetrically to every arm so no arm is nudged toward the slow full suite.
+    base += (
+        "Once the focused/changed tests pass and you have verified all edge cases, "
+        "do not run the slow full suite.\n"
+    )
+    if arm == "harness":
         base += (
             f"\n## Available Tooling (`{harness_name}`)\n"
             f"`{harness_name}` is installed on PATH and manages a warm project nREPL (already preloading in the background). Use these 3 commands instead of rg/cat/sed/grep -n over .clj files and cold `clojure`/`java` JVM runs:\n"
-            f"1. Explore (no JVM): `{harness_name} code slice --query \"<terms>\" --output text` (call graph, `:kw` flow, line-numbered windowed defs & tests; `--symbols ns/fn` for a full body, `--ns <ns>` for a namespace)\n"
-            f"2. Eval (warm REPL): `{harness_name} repl eval-code --code '<expr>' --output table`\n"
-            f"3. Verify (warm nREPL): `{harness_name} test run-changed --output table` | `{harness_name} test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table` | `{harness_name} test run-namespaces --all --output table` (full suite)\n"
+            f"1. Explore (no JVM): `{harness_name} code slice --query \"<terms>\" --output text` (call graph, `:kw` flow, line-numbered windowed defs & tests; for large files (>300 lines) or cross-file search; `--symbols 'ns/fn'` (single quotes) for a full body, `--ns <ns>` for a namespace; native `Read` is fine for small files)\n"
+            f"2. Eval (warm REPL): `{harness_name} repl eval-code --code '<expr>' --output table` (auto-reloads changed namespaces in topological order first; do NOT write `:reload` / `:reload-all`)\n"
+            f"3. Verify (warm nREPL): `{harness_name} test run-changed --output table` (default after every edit: topological reload + affected tests + clj-kondo) | `{harness_name} test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table` (specific tests)\n"
             f"Edit `.clj`/`.cljc` files with native `Edit`/`Write` (delimiters are checked automatically after every edit).\n"
             f"Once `{harness_name} test run-changed` or `{harness_name} test run-namespaces` reports `STATUS: OK`, finish immediately without running redundant cold `clojure` commands.\n"
         )

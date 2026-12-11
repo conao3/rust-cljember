@@ -701,9 +701,9 @@ fn ns_summary_line(f: &FileIntel, test_ns: Option<&str>, with_top: bool) -> Stri
 /// `warm-up --context` so a long namespace list can never bury it.
 pub const AGENT_WORKFLOW: &str = "\
 cljember workflow (3 commands; use instead of rg/cat/sed/grep -n over .clj files and cold `clojure`/`java` JVM runs):
-1. Explore (no JVM): `cljember code slice --query \"<terms>\" --output text` (call graph, `:kw` flow, line-numbered windowed defs & tests; `--symbols ns/fn` for a full body, `--ns <ns>` for a namespace)
-2. Eval (warm REPL): `cljember repl eval-code --code '<expr>' --output table`
-3. Verify (warm nREPL): `cljember test run-changed --output table` | `cljember test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table` | `cljember test run-namespaces --all --output table` (full suite)
+1. Explore (no JVM): `cljember code slice --query \"<terms>\" --output text` (call graph, `:kw` flow, line-numbered windowed defs & tests; for large files (>300 lines) or cross-file search; `--symbols 'ns/fn'` (single quotes) for a full body, `--ns <ns>` for a namespace; native `Read` is fine for small files)
+2. Eval (warm REPL): `cljember repl eval-code --code '<expr>' --output table` (auto-reloads changed namespaces in topological order first; do NOT write `:reload` / `:reload-all`)
+3. Verify (warm nREPL): `cljember test run-changed --output table` (default after every edit: topological reload + affected tests + clj-kondo) | `cljember test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table` (specific tests)
 Edit `.clj`/`.cljc` files with native `Edit`/`Write` (delimiters are checked automatically after every edit).
 ";
 
@@ -730,7 +730,7 @@ pub fn build_repo_context(
     let files = collect_files(project_dir, cfg)?;
     let mut hasher = Sha256::new();
     hasher.update(format!(
-        "v7|{max_chars}|{}|{}\n",
+        "v8|{max_chars}|{}|{}\n",
         cfg.aliases.join(","),
         intel_paths(project_dir, cfg).join(",")
     ));
@@ -1170,7 +1170,7 @@ fn symbol_candidates(file: &FileIntel, sym: &str) -> Vec<(String, String)> {
 
 pub const DEFAULT_SLICE_DEPTH: usize = 1;
 pub const DEFAULT_SLICE_MAX_DEFS: usize = 10;
-pub const DEFAULT_SLICE_MAX_BYTES: usize = 24576;
+pub const DEFAULT_SLICE_MAX_BYTES: usize = 10 * 1024;
 const MAX_SLICE_DEPTH: usize = 2;
 /// Call-graph nodes listed for a namespace-only (`--ns`) slice.
 const SLICE_NS_GRAPH_LIMIT: usize = 40;

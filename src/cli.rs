@@ -11,7 +11,7 @@ use crate::code_intel::{
     syntax_error_report,
 };
 use crate::daemon::{list_sessions, stop_session, warm_up};
-use crate::deps_edn::{ProjectConfig, resolve_project_config};
+use crate::deps_edn::{ProjectConfig, resolve_default_project_dir, resolve_project_config};
 use crate::runner::{
     EvalOptions, EvalReport, RunChangedOptions, RunChangedReport, RunNamespacesOptions, TestScope,
     execute_eval, execute_run_changed, execute_run_namespaces,
@@ -427,7 +427,32 @@ pub fn run(cli: Cli) -> i32 {
     }
 }
 
-fn dispatch(cli: Cli) -> Result<i32, (i32, String)> {
+/// Resolve a default `--project-dir .` to the nearest ancestor project root (in place).
+fn resolve_project_dirs(command: &mut TopCommand) {
+    let dir = match command {
+        TopCommand::Test { subcommand } => match subcommand {
+            TestSubcommand::RunChanged(a) => &mut a.project_dir,
+            TestSubcommand::RunNamespaces(a) => &mut a.project_dir,
+        },
+        TopCommand::Repl { subcommand } => match subcommand {
+            ReplSubcommand::EvalCode(a) => &mut a.project_dir,
+            ReplSubcommand::StopSession(a) => &mut a.project_dir,
+            ReplSubcommand::WarmUp(a) => &mut a.project_dir,
+            ReplSubcommand::ListSessions => return,
+        },
+        TopCommand::Code { subcommand } => match subcommand {
+            CodeSubcommand::Slice(a) => &mut a.project_dir,
+        },
+        TopCommand::Agent { subcommand } => match subcommand {
+            AgentSubcommand::InitConfig(a) => &mut a.project_dir,
+            _ => return,
+        },
+    };
+    *dir = resolve_default_project_dir(dir);
+}
+
+fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
+    resolve_project_dirs(&mut cli.command);
     let output = cli.output;
     match cli.command {
         TopCommand::Test { subcommand } => match subcommand {
@@ -805,7 +830,7 @@ fn print_run_changed(report: &RunChangedReport, output: OutputFormat) {
                 String::new()
             } else {
                 format!(
-                    " (+{} indirect skipped; pass --scope affected, or `test run-namespaces --all` for the full suite)",
+                    " (+{} indirect skipped; pass --scope affected to run them)",
                     report.skipped_test_namespaces.len()
                 )
             };
@@ -1344,7 +1369,7 @@ fn test_runner_replacement(args: &[String]) -> String {
             focus_ns.join(",")
         );
     }
-    "`cljember test run-changed --output table` (direct tests), `cljember test run-namespaces --all --output table` (full suite in parallel)"
+    "`cljember test run-changed --output table` (default: topological reload + affected tests + clj-kondo; use it after every edit) or `cljember test run-namespaces --namespaces <ns> --output table` (specific test namespaces)"
         .to_string()
 }
 
