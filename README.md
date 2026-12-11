@@ -110,12 +110,12 @@ On a **4-turn human-review iterative session** (`iter-malli-validate`, `k = 3` s
 
 On **3 deep multi-file compiler/linter stress tests** (`babashka/sci` 43 ns, `clj-kondo` 92 ns; 2–6 edited files each, `k = 3`, **18 trials**, `--timeout 480`, `--prompt-hint focused` on both arms):
 
-| Task | `bare` (`focused`) Med / Mean | `cljember` Med / Mean | Delta (Wall / LLM / FG JVMs) |
+| Task | `bare` (`focused`) Med / Mean | `cljember` Med / Mean | Delta (Wall / Exec / FG JVMs) |
 |---|---:|---:|---|
-| `sci-1146` (`babashka/sci`, 5 files) | 184.8 s / 281.9 s (1 TO) | **165.0 s / 158.1 s (0 TO)** | **-43.9% mean (1.78×)**, **0 TO**, 19 -> **5** JVMs |
-| `kondo-3080` (`clj-kondo`, 92 ns) | 182.1 s / 187.2 s (0 TO) | **125.5 s / 123.7 s (0 TO)** | **-31.1% med / -33.9% mean (1.51×)**, **-76.5% exec**, 12 -> **1** JVM |
-| `kondo-3070` (`clj-kondo`, 6 files) | 480.0 s / 461.7 s (2 TO) | **370.2 s / 367.8 s (0 TO)** | **-22.9% med / -20.3% mean**, **-13.4% tools**, 50 -> **0** JVMs, **-14.2% cost** |
-| **All 3 Deep Tasks (9 trials / arm)** | **236.1 s / 310.3 s** (3 TO) | **165.0 s / 216.5 s** (**0 TO**) | **-30.2% mean (1.43×)**, **-27.0% LLM**, **81 -> 6** fg JVMs, **-7.5% cost** |
+| `sci-1146` (`babashka/sci`, 5 files) | 184.8 s / 281.9 s (1 TO) | **113.7 s / 111.4 s (0 TO)** | **-38.5% med / -60.5% mean (2.53×)**, **4.64× exec**, 19 -> **0** JVMs |
+| `kondo-3080` (`clj-kondo`, 92 ns) | 182.1 s / 187.2 s (0 TO) | **117.0 s / 116.2 s (0 TO)** | **-35.7% med / -37.9% mean (1.61×)**, **5.65× exec**, 12 -> **0** JVMs |
+| `kondo-3070` (`clj-kondo`, 6 files) | 480.0 s / 461.7 s (2 TO) | **335.6 s / 337.3 s (0 TO)** | **-30.1% med / -26.9% mean**, **2.38× exec**, 50 -> **0** JVMs |
+| **All 3 Deep Tasks (9 trials / arm)** | **236.1 s / 310.3 s** (3 TO) | **117.0 s / 188.3 s** (**0 TO**) | **-50.4% med (2.02×)**, **-66.7% exec (3.00×)**, **81 -> 0** fg JVMs |
 
 ## Name
 
