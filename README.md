@@ -2,7 +2,7 @@
   <img src="docs/assets/banner.png" alt="cljember: Zero-config warm nREPL and changed-namespace test verification for Clojure AI coding agents" width="880">
 </p>
 
-<p align="center"><strong>Zero-config warm nREPL and changed-namespace test verification for Clojure AI coding agents</strong></p>
+<p align="center"><strong>Zero-config warm nREPL, zero-JVM Tree-sitter code search, and Lean 4 verified test reloading for Clojure AI coding agents</strong></p>
 
 <p align="center">
   <a href="https://github.com/conao3/rust-cljember/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-cljember/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
@@ -14,165 +14,266 @@
 </p>
 
 <p align="center">
-  <a href="#problem">Problem</a> |
-  <a href="#solution">Solution</a> |
-  <a href="#before--after">Before / After</a> |
-  <a href="#install">Install</a> |
+  <a href="#quick-start">Quick Start</a> |
+  <a href="#architecture">Architecture</a> |
+  <a href="#claude-code-setup">Claude Code Setup</a> |
+  <a href="#benchmarks">Benchmarks</a> |
+  <a href="#how-it-works">How It Works</a> |
   <a href="#commands">Commands</a> |
-  <a href="#verified-planner">Verified planner</a> |
-  <a href="#benchmark">Benchmark</a> |
-  <a href="#development">Development</a>
+  <a href="#verified-planner">Verified Planner</a> |
+  <a href="#limits-and-roadmap">Limits &amp; Roadmap</a>
+</p>
+
+<p align="center">
+  Read the write-up: <a href="https://s.conao3.com/blog/2026/f5300d">English</a> | <a href="https://s.conao3.com/blog/2026/002908">Japanese</a>
 </p>
 
 # cljember
 
-## Problem
+**cljember** (Clojure + ember) is a single-binary Rust CLI that keeps a project nREPL glowing warm between edits and handles cross-file Clojure code exploration without touching the JVM.
 
-When a CLI coding agent (Claude Code, Codex, Gemini CLI) edits a Clojure `deps.edn` repository, every verification run pays a cold JVM startup and often re-runs the full test suite. On [`metosin/malli`](https://github.com/metosin/malli), a cold full suite takes **29.7–30.7 s** and even a single focused namespace takes **8.1 s** cold. Existing REPL bridges either run an MCP server (consuming tool-schema tokens every session) or require manually adding `:nrepl` aliases, starting servers, and writing ad-hoc reload/test forms.
+CLI coding agents (Claude Code, Codex, Gemini CLI) hit two wait sources on Clojure `deps.edn` repositories:
 
-## Solution
+1. **Cold JVM startup on each test run**: On [`metosin/malli`](https://github.com/metosin/malli), a cold `kaocha.runner` full suite takes **29.7 s**, and a single focused namespace still takes **8.1 s**.
+2. **Multi-thousand-line file exploration and delimiter errors**: Core files like `malli.core` (3,154 lines) and `honey.sql` (2,997 lines) burn turns and output tokens under `cat`/`grep`/`sed`, and 100-200 line edits frequently introduce mismatched parentheses.
 
-Run one zero-config command from any Clojure `deps.edn` repository:
+Existing REPL bridges either boot a separate MCP server JVM (adding round-trip turns and tool-schema tokens) or expect manual nREPL startup and port wiring (which agents skip and fall back to cold `clojure` runs). `cljember` bundles code search, background nREPL lifecycle, incremental topological reloading, parallel testing, and `clj-kondo` diagnostics into one zero-config CLI with **0 MCP schema tokens**.
 
-```sh
-cljember test run-changed --output table
-```
+## Quick Start
 
-`cljember` attacks both sides of a Clojure agent loop: **LLM exploration** and **JVM verification**.
+### Install
 
-- **Zero-JVM Tree-sitter code intelligence (`6–89 ms`)**: `repl warm-up --context` builds a cached project map in parallel with spawning the warm nREPL (which preloads hub namespaces like `malli.core` in the background during Turn 1); `code slice` (seed definitions by `--query`/`--symbols`/`--ns` with a cross-file call graph, an automatic `:kw` write/read/dispatch keyword flow, `L<line>:`-numbered sources windowed around query hits so monolith `defn`s never starve other matches, and related `deftest`s in one call) replaces blind `rg`/`cat`/`sed`/`grep -n` over multi-thousand-line `.cljc` files.
+`cljember` ships as one native binary. Runtime requires only your project's existing `clojure` CLI and JVM (plus optional `clj-kondo` on `PATH`). No Rust or Lean 4 toolchain is required.
 
-Agents need exactly **3 commands**:
+**GitHub Releases (Linux and macOS):**
 
-1. Explore: `cljember code slice --query "<terms>" [--symbols <ns/fn,...>] [--ns <ns>] --output text`
-2. Eval: `cljember repl eval-code --code '<expr>' --output table`
-3. Verify: `cljember test run-changed --output table` / `cljember test run-namespaces --namespaces <ns> [--all] [--vars <ns/test>] --output table`
-
-`.clj`/`.cljc` files are edited with native `Edit`/`Write`; the `PostToolUse(Write|Edit|Bash)` hook reports delimiter errors with `file:line:col` and a snippet before any JVM compile.
-- **Zero-config warm nREPL & verified reload**: attaches to an existing `.nrepl-port` or automatically manages a background nREPL (injecting `nrepl/nrepl` via a trailing `-Sdeps` alias override so project `:main-opts` aliases never hijack startup), tracks `.clj`/`.cljc` content hashes across `git restore` / `git commit` / `git checkout`, reloads changed namespaces and reverse dependents in Lean 4–verified topological order, runs smart direct tests (falling back to affected reverse dependents when no direct test exists, or explicit `--scope affected` / `--vars`) with failing `deftest` source inlined, runs multi-namespace and `--all` suites in parallel, reloads only content-changed files (deferring loaded-but-unrun test namespaces until they run), and reports bounded `clj-kondo` diagnostics with zero MCP schema tokens.
-
-## Before / After
-
-Measured directly on [`metosin/malli`](https://github.com/metosin/malli) (`src/malli/experimental/describe.cljc` edited, JDK 21, Clojure 1.12.7):
-
-| Workflow | Elapsed | Cold JVMs | Scope |
-|---|---:|---:|---|
-| `clojure -M:test -m kaocha.runner` (full suite) | **29,650 ms** (29.7 s) | 1 per run | Full test suite |
-| `clojure -M:test -m kaocha.runner --focus malli.experimental.describe-test` | **8,110 ms** (8.1 s) | 1 per run | 1 focused namespace |
-| `cljember test run-changed --output table` (1st call, auto-spawns nREPL) | **14,596 ms** (14.6 s) | 1 once | Daemon boot + reload + affected tests + `clj-kondo` |
-| `cljember test run-changed --output table` (2nd edit, warm) | **1,241 ms** (1.2 s) | 0 | Reload (499 ms) + test (101 ms) + `clj-kondo` (276 ms) |
-| `cljember test run-changed --output table` (3rd edit, warm JIT) | **575 ms** (0.6 s) | 0 | Reload (184 ms) + test (59 ms) + `clj-kondo` (103 ms) |
-
-Actual warm output from `cljember test run-changed --output table` on `metosin/malli`:
-
-```text
-STATUS: OK
-Session: managed nREPL :42825 (aliases: :test, warm, 0 cold starts) | Changed: 1 ns | Reloaded: 2 ns | Tests: 1 ns (1 tests, 25 pass, 0 fail, 0 error) | 571 ms
-Check	Status	DurationMs	Summary
-reload	ok	184	malli.experimental.describe, malli.experimental.describe-test
-test	ok	59	1 tests, 25 pass, 0 fail, 0 error
-clj-kondo	ok	103	0 errors, 0 warnings
-```
-
-In uncontended 4-arm Claude Code (`sonnet`, `--setting-sources ""`, zero host hooks) trials across 4 large/multi-ns `metosin/malli` tasks (`malli-1325`, `malli-1328`, `malli-1333`, `malli-1344`, `k = 3`, **48 total trials**; full details in [`bench/RESULTS.md`](bench/RESULTS.md)):
-
-| Arm | Resolved | Med Wall (s) | IQR (s) | Med FG JVM (s) | Med CLI Wait (s) | Med Tokens | 1st-Turn In | JVM Starts | Paren Err | Total Cost |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `bare` | 12/12 (100%) | 63.2 | 10.0 | 45.8 | 0.0 | 97,033 | 22,294 | 22 | 0 | $1.010 |
-| `clojure-mcp` | 12/12 (100%) | 49.4 | 30.5 | 13.8 | 0.0 | 128,261 | 22,701 | 21 | 0 | $1.168 |
-| `clojure-mcp-light` | 12/12 (100%) | 29.9 | 21.9 | 14.7 | 0.0 | 111,648 | 22,567 | 17 | 1 | $0.832 |
-| **`cljember`** | **12/12 (100%)** | **23.4** | **26.7** | **0.0** | **8.7** | **112,852** | **22,532** | **15** | **0** | **$0.866** |
-
-- **2.70× faster** median wall time than `bare`, **2.11× faster** than `clojure-mcp`, and **1.28× faster** than `clojure-mcp-light` (which was bypassed on 33/36 trials across all suites when no nREPL was pre-started).
-- **25.9% lower total API cost** and **12.0% fewer median tokens** than `clojure-mcp`, with **0.0 s** median foreground JVM wait and **0** paren errors.
-
-On 4 harder multi-iteration tasks (`malli-validate`, `malli-transform-infer`, `honeysql-618`, `edamame-151`, `k = 3`, **48 trials**) even when **`bare` is given focused `--focus` test commands** (`--prompt-hint focused` on all 4 arms):
-
-| Arm | Resolved | Med Wall (s) | Mean Wall (s) | Mean Exec (s) | Mean LLM (s) | Mean Turns | FG / Total JVMs | 12-Trial Cost |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `bare` (`focused`) | 12/12 (100%) | 87.1 | 83.6 | 16.7 | 66.9 | 7.4 | 32 / 32 | $3.349 |
-| `clojure-mcp` | 12/12 (100%) | 97.9 | 99.0 | 14.9 | 84.0 | 12.4 | 15 / 27 | $3.535 |
-| `clojure-mcp-light` | 12/12 (100%) | 89.5 | 85.8 | 23.7 | 62.1 | 8.0 | 28 / 31 | $3.121 |
-| **`cljember`** | **12/12 (100%)** | **67.9** | **65.6** | **8.6** | **57.0** | **7.1** | **0 / 12** | **$3.067** |
-
-- **-21.6% mean wall time per trial** (`65.6 s` vs `83.6 s` `bare`, **-33.7%** vs `clojure-mcp` `99.0 s`), **-48.4% mean execution time** (`8.6 s` vs `16.7 s`; `malli-validate` drops from `18.7 s` to **`0.9 s`/trial** = **-95.4% / 21.6× faster execution**), **-14.8% mean LLM time** (`57.0 s` vs `66.9 s`), **0 foreground cold JVMs** (`0` vs `32`), and **wins all 4/4 hard tasks** on both median and mean wall time (`malli-validate`: **1.68×**, `malli-transform-infer`: **1.20×**, `honeysql-618`: **1.20×**, `edamame-151`: **1.18×**).
-- **Breakdown (`LLM` vs `Exec`)**: Sonnet decodes at `131–147 output tokens/s`, so LLM generation accounts for ~80–87% of per-trial wall time; `cljember` trims both the execution slice (`-48.4%`) and the LLM exploration/generation slice (`-14.8%`).
-
-On a **4-turn human-review iterative session** (`iter-malli-validate`, `k = 3` sessions × 4 consecutive requirement revisions via `claude -p --resume`, `bare` with `--focus` vs `cljember`):
-
-| Phase (per session mean, `k = 3`) | `bare` (`focused`) | `cljember` | Exec Speedup / Delta |
-|---|---:|---:|---|
-| Turn 1: Initial implementation | 58.7 s (exec 13.3 s) | **45.7 s (exec 1.1 s)** | **12.1× faster exec** |
-| Turn 2: Review #1 (return ergonomics & defaults) | 31.9 s (exec 8.7 s) | **22.1 s (exec 0.5 s)** | **17.4× faster exec / 1.44× wall** |
-| Turn 3: Review #2 (`:when` guard & `:severity :warning`) | 97.4 s (exec 15.4 s) | **79.3 s (exec 6.0 s)** | **1.44× median wall** (`65.9 s` vs `95.0 s`) |
-| Turn 4: Review #3 (`:max-errors` & fallback `:error/message`) | 126.1 s (exec 45.3 s) | **109.4 s (exec 29.0 s)** | **0 cold JVMs** vs 16 |
-| **4-Turn Session Total** | **314.0 s** (med 308.1 s, exec 82.8 s) | **256.5 s** (med **243.4 s**, exec **36.6 s**) | **-57.5 s/session** (`-64.7 s` med), **-55.8% exec**, **0 vs 29** fg JVMs |
-
-On **3 deep multi-file compiler/linter stress tests** (`babashka/sci` 43 ns, `clj-kondo` 92 ns; 2–6 edited files each, `k = 3`, **18 trials**, `--timeout 480`, `--prompt-hint focused` on both arms):
-
-| Task | `bare` (`focused`) Med / Mean | `cljember` Med / Mean | Delta (Wall / Exec / FG JVMs) |
-|---|---:|---:|---|
-| `sci-1146` (`babashka/sci`, 5 files) | 184.8 s / 281.9 s (1 TO) | **113.7 s / 111.4 s (0 TO)** | **-38.5% med / -60.5% mean (2.53×)**, **4.64× exec**, 19 -> **0** JVMs |
-| `kondo-3080` (`clj-kondo`, 92 ns) | 182.1 s / 187.2 s (0 TO) | **117.0 s / 116.2 s (0 TO)** | **-35.7% med / -37.9% mean (1.61×)**, **5.65× exec**, 12 -> **0** JVMs |
-| `kondo-3070` (`clj-kondo`, 6 files) | 480.0 s / 461.7 s (2 TO) | **335.6 s / 337.3 s (0 TO)** | **-30.1% med / -26.9% mean**, **2.38× exec**, 50 -> **0** JVMs |
-| **All 3 Deep Tasks (9 trials / arm)** | **236.1 s / 310.3 s** (3 TO) | **117.0 s / 188.3 s** (**0 TO**) | **-50.4% med (2.02×)**, **-66.7% exec (3.00×)**, **81 -> 0** fg JVMs |
-
-## Name
-
-**cljember** combines **Clojure** and **ember**: keeping a project JVM glowing warm between edits so coding agents verify changes in hundreds of milliseconds instead of cold-starting Java on every run.
-
-## Install
-
-`cljember` ships as a single native binary. You don't need a Rust or Lean 4 toolchain at runtime (only your project's existing `clojure` CLI / JVM, plus optional `clj-kondo`).
-
-### GitHub Releases (prebuilt binaries)
-
-Download the archive for your platform (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, or `aarch64-apple-darwin`) from [GitHub Releases](https://github.com/conao3/rust-cljember/releases):
+Download the archive for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, or `aarch64-apple-darwin` from [GitHub Releases](https://github.com/conao3/rust-cljember/releases):
 
 ```sh
-curl -fsSL https://github.com/conao3/rust-cljember/releases/latest/download/cljember-x86_64-unknown-linux-gnu.tar.gz \
+curl -fsSL \
+  https://github.com/conao3/rust-cljember/releases/latest/download/cljember-x86_64-unknown-linux-gnu.tar.gz \
   | tar -xz -C ~/.local/bin
 ```
 
-### Nix
+**Nix:**
 
 ```sh
 nix run github:conao3/rust-cljember -- test run-changed --output table
 nix profile add github:conao3/rust-cljember
 ```
 
-### Cargo
-
-Builds from the checked-in generated Rust sources (`LEANFRAN_OFFLINE=1`, no Lean 4 required):
+**Cargo (builds from checked-in generated Rust sources):**
 
 ```sh
 LEANFRAN_OFFLINE=1 cargo install --git https://github.com/conao3/rust-cljember --locked
 ```
 
+### Run
+
+From any directory inside a Clojure `deps.edn` repository:
+
+```sh
+cljember test run-changed --output table | column -t -s $'\t'
+```
+
+Warm output after editing `src/malli/experimental/describe.cljc` in `metosin/malli`:
+
+```text
+STATUS: OK
+Session: managed nREPL :42825 (aliases: :test, warm, 0 cold starts) | Changed: 1 ns | Reloaded: 2 ns | Tests: 1 ns (1 tests, 25 pass, 0 fail, 0 error) | 571 ms
+Check      Status  DurationMs  Summary
+reload     ok      184         malli.experimental.describe, malli.experimental.describe-test
+test       ok      59          1 tests, 25 pass, 0 fail, 0 error
+clj-kondo  ok      103         0 errors, 0 warnings
+```
+
+Single-edit latency on `metosin/malli` (JDK 21, Clojure 1.12.7):
+
+| Workflow | Elapsed | Cold JVM Boot | Scope |
+|---|---:|---:|---|
+| `kaocha.runner` full suite | 29,650 ms | 1 per run | Full test suite |
+| `kaocha.runner --focus` | 8,110 ms | 1 per run | 1 target namespace |
+| `cljember repl warm-up --context` | 68 to 87 ms / 6 to 8 ms | 1 async | Cached project map, background nREPL boot, hub preload |
+| `cljember code slice --query ...` | ~110 ms (`clj-kondo` 92 ns) | 0 | Zero-JVM call graph, line-numbered windows, `:kw` flow |
+| `cljember test run-changed` (1st run, auto-boot) | 14,596 ms | 1 once | Auto nREPL boot, reload, affected tests, `clj-kondo` |
+| `cljember test run-changed` (2nd edit, warm) | 1,241 ms | 0 | Reload (499 ms), test (101 ms), `clj-kondo` (276 ms) |
+| `cljember test run-changed` (3rd edit, JIT warm) | **575 ms** | **0** | Reload (184 ms), test (59 ms), `clj-kondo` (103 ms) |
+
+Once JIT warms up, 575 ms is **51.6x faster** than a full cold suite and **14.1x faster** than a single-namespace cold run. With the `SessionStart` hook enabled, the initial background boot runs while the agent is still reading code.
+
+## Architecture
+
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="cljember Architecture: Zero-JVM Code Search and Warm nREPL Verification" width="960">
+</p>
+
+AI agents work through a **3-command surface** (`cljember <domain> <action>`):
+
+1. **Explore (no JVM)**: `cljember code slice --query "<terms>" [--symbols 'ns/fn'] [--ns <ns>] --output text`
+   Cross-file Tree-sitter search returning a 1-hop call graph, `:kw` read/write/dispatch flow, `L<line>:`-numbered excerpts windowed around matches, and related `deftest` bodies within a 10 KB default cap.
+2. **Eval (warm nREPL)**: `cljember repl eval-code --code '<expr>' --output table`
+   Reloads changed namespaces in topological order, evaluates any Clojure expression on the warm JVM, and caps output size.
+3. **Verify (warm nREPL)**: `cljember test run-changed --output table` / `cljember test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table`
+   Reloads changed namespaces, runs affected or explicit tests in parallel, inlines failing `deftest` source, and reports `clj-kondo` diagnostics.
+
+Edits use your agent's native `Edit` or `Write` tools; delimiter balance is checked automatically via the post-edit hook.
+
+## Claude Code Setup
+
+Generate the agent instruction snippet and all 3 hook entries in one command:
+
+```sh
+cljember agent init-config --target claude --output text
+```
+
+Merge the emitted hooks into `.claude/settings.json` (or `~/.claude/settings.json`):
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "cljember repl warm-up --context" }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "cljember agent hook-pre-bash" }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|Bash",
+        "hooks": [
+          { "type": "command", "command": "cljember agent hook-post-edit" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+What each hook does:
+
+- **`SessionStart` (`repl warm-up --context`)**: Emits the 3-command guide and cached project map (`6 to 8 ms` warm) while spawning the background nREPL and preloading high-fan-in hub namespaces (`malli.core`, etc.).
+- **`PreToolUse` (`agent hook-pre-bash`)**: Blocks cold `clojure`, `lein`, and `bb` test invocations (including inside `timeout`, `env`, `eval`, or `bash -c` wrappers) and redirects the agent to warm `cljember` commands.
+- **`PostToolUse` (`agent hook-post-edit`)**: Emits 0 tokens when valid; on delimiter or syntax errors in modified Clojure files, prints `file:line:col` and a 5-line snippet before any JVM compile.
+
+For Codex or Gemini CLI, pass `--target codex` or `--target gemini` to `cljember agent init-config`.
+
+## Benchmarks
+
+All measurements run via the reproducible [`clj-agent-bench`](bench/README.md) runner with Claude Code Sonnet on real-world Clojure repositories checked out via `git archive` (future history stripped), `--setting-sources ""`, `--strict-mcp-config`, symmetric `--focus` permission across all arms, and `cljember v0.6.2` with `--warmup-hook`. Full per-task logs and 19-task data are in [`bench/RESULTS.md`](bench/RESULTS.md).
+
+In the tables below, **fg JVM** counts synchronous cold JVM launches that block the agent, and **bg JVM** counts the single background nREPL launched once and reused.
+
+### 4-Turn Human-Review Iteration (`malli.experimental.validate`)
+
+Four consecutive turns per session via `claude -p --resume` (initial implementation plus 3 rounds of spec revisions, 3 sessions per arm, 24 turns total):
+
+<p align="center">
+  <img src="docs/assets/bench-iter.svg" alt="4-Turn Human-Review Session Mean Time per Stage" width="960">
+</p>
+
+| Stage (mean of 3 sessions) | `bare` Wall | `bare` Exec | `bare` fg JVM (3-session total) | `cljember` Wall | `cljember` Exec | `cljember` fg/bg JVM (3-session total) | Exec Speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Turn 1: Initial | 58.7 s | 13.3 s | 4 | 50.8 s | 3.0 s | 0 / 3 | 4.4x |
+| Turn 2: Review 1 | 31.9 s | 8.7 s | 3 | 23.1 s | 0.6 s | 0 / 0 | 14.5x |
+| Turn 3: Review 2 | 97.4 s | 15.4 s | 6 | 52.7 s | 1.2 s | 0 / 0 | 12.8x |
+| Turn 4: Review 3 | 126.1 s | 45.3 s | 16 | 70.1 s | 7.7 s | 0 / 0 | 5.9x |
+| **4-Turn Mean (Median)** | **314.0 s (308.1 s)** | **82.8 s (88.7 s)** | **29** | **196.6 s (197.9 s)** | **12.5 s (12.2 s)** | **0 / 3** | **6.6x** |
+
+- **6.6x faster execution** (`82.8 s` to `12.5 s`) and **117.4 s saved per session** (`1.6x` wall; Turns 2-4 review loop: `1.8x` wall, `7.3x` execution).
+- **3/3 sessions passed** the final hidden evaluation suite vs **0/3** for `bare`, with **0 foreground JVMs** (`-89.7%` total JVM launches) and lower cost (`$1.7` vs `$1.8`).
+
+### 4-Arm Comparison and Effort Pareto (4 Hard Tasks)
+
+Four multi-step tasks (`malli-validate`, `malli-transform-infer`, `honeysql-618`, `edamame-151`), 3 trials each (12 trials per row):
+
+<p align="center">
+  <img src="docs/assets/bench-hard4.svg" alt="Hard 4-Task Median Time and Effort Pareto Comparison" width="960">
+</p>
+
+| Arm (effort) | Resolved | Median | Mean Wall | Mean Exec | Mean Output Tokens | fg/bg JVM | 12-Trial Cost |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `bare` (high) | 12/12 | 87.1 s | 83.6 s | 16.7 s | 9,298 | 32 / 0 | $3.3 |
+| `clojure-mcp` (high) | 12/12 | 97.9 s | 99.0 s | 14.9 s | 9,723 | 15 / 12 | $3.5 |
+| `clojure-mcp-light` (high) | 12/12 | 89.5 s | 85.8 s | 23.7 s | 8,749 | 28 / 3 | $3.1 |
+| **`cljember` v0.6.2 (high)** | **12/12** | **76.9 s** | **77.6 s** | **17.3 s** | **7,903** | **0 / 12** | **$2.8** |
+| `bare` (low) | 12/12 | 59.3 s | 66.6 s | 16.4 s | 6,807 | 32 / 0 | $2.5 |
+| **`cljember` v0.6.2 (low)** | **12/12** | **49.5 s** | **66.7 s** | **9.9 s** | **5,588** | **0 / 12** | **$2.2** |
+
+- At default `effort: high`, `cljember` is the fastest and cheapest of all 4 arms (`76.9 s` median, `$2.8`, `-17.3%` cost).
+- Paired with `--effort low`, `cljember` keeps **12/12 (100%)** resolution while cutting median time **1.8x** (`49.5 s`) and API cost **-35.5%** (`$2.2`) vs `bare` (high), with **0** truncated tool outputs.
+
+### Large Multi-File Tasks (`babashka/sci`, `clj-kondo`)
+
+Three real commits spanning 2 to 6 edited files across `babashka/sci` (43 ns) and `clj-kondo` (92 ns), 3 trials each. Because `bare` timed out at 480 s in 2/3 trials on `kondo-3070`, the table reports uncensored no-timeout completion runs for `bare`:
+
+<p align="center">
+  <img src="docs/assets/bench-deep3.svg" alt="Large Multi-File Tasks: Median-Trial Breakdown" width="960">
+</p>
+
+| Task | Arm (effort) | Median | Mean Wall | Mean Exec | fg JVM (3-trial total) | Mean Cost |
+|---|---|---:|---:|---:|---:|---:|
+| `sci-1146` (5 files) | `bare` (high) | 184.8 s | 281.9 s | 44.1 s | 19 | $0.6 |
+| | `cljember` v0.6.2 (high) | **99.5 s** | **93.6 s** | **7.6 s** | **0** | **$0.4** |
+| | `cljember` v0.6.2 (low) | **87.4 s** | 99.4 s | 17.9 s | **0** | **$0.4** |
+| `kondo-3080` (92 ns) | `bare` (high) | 182.1 s | 187.2 s | 63.8 s | 12 | $0.5 |
+| | `cljember` v0.6.2 (high) | **122.0 s** | **124.3 s** | **14.7 s** | **0** | **$0.4** |
+| | `cljember` v0.6.2 (low) | **98.2 s** | **104.5 s** | 24.0 s | **0** | **$0.3** |
+| `kondo-3070` (6 files) | `bare` (high, no timeout) | 496.7 s | 531.8 s | 252.1 s | 43 | $1.2 |
+| | `cljember` v0.6.2 (high) | **345.3 s** | **362.0 s** | **91.5 s** | **0** | **$1.0** |
+
+- Execution time drops **5.8x** on `sci-1146`, **4.3x** on `kondo-3080`, and **2.8x** on `kondo-3070` (where `bare` hit up to `794.6 s` with `468.2 s` waiting on 22 cold JVMs).
+- On `sci-1146` and `kondo-3080`, `cljember` resolves **6/6** even at `effort: low` at about **2x** the speed of `bare` (high).
+
+## How It Works
+
+- **Zero-config nREPL injection**: Injects a trailing `:__cljember_nrepl` alias via `-Sdeps` after JVM test aliases. Because `tools.deps` prioritizes the trailing `:main-opts`, existing test runners (`:test-runner`, `:runner`, `:kaocha`) do not hijack nREPL startup. Attaches to a live editor `.nrepl-port` when present; otherwise manages lock and state files under `$XDG_RUNTIME_DIR/cljember/` without touching the working tree. Walks up parent directories to discover `deps.edn` when invoked from subdirectories.
+- **Git-aware workspace sync and recovery**: Tracks SHA-256 hashes of all `.clj`/`.cljc` files plus `git HEAD` and `deps.edn`/`tests.edn`. `git restore` reloads reverted code incrementally; clean `git commit` preserves the warm JVM; branch switches deleting namespaces, changing `defprotocol`, or modifying 10+ files recycle the daemon. Hitting a stale protocol error at runtime triggers one automatic managed-JVM recycle and retry.
+- **Parallel smart test execution**: Defaults to `--scope smart` (direct tests first, falling back to affected reverse dependents for internal namespaces without direct tests). Multi-namespace and `--all` runs execute across 2 to 8 threads, deferring unchanged test reloads; any namespace failing under parallel contention (`with-redefs` or shared atoms) reruns serially, and persistent failures inline the failing `deftest` body. Full JIT is default (`CLJEMBER_FAST_BOOT=1` opts into C1 JIT).
+- **Zero-JVM Tree-sitter code intelligence**: Parses `.clj`/`.cljc` files across threads in Rust. `code slice` enforces a 10 KB default budget so chained tool calls stay compact, windows monolith functions around query hits, and traces `:kw` dataflow across `{:keys [...]}`, `assoc`, `get`, and `defmethod`.
+
 ## Commands
 
-All commands follow AWS-CLI grammar (`cljember [global-opts] <command> <subcommand> [--param value ...]`), support `--output json|text|table` (default `json`), `file://` values (including `file:///dev/stdin`), `--debug`, `--version`, and `help` at every level. Exit codes are `0` (success), `252` (CLI syntax error), `254` (test/compile/lint/cycle failure), and `255` (host/transport error).
+All commands follow AWS-CLI grammar (`cljember [global-opts] <command> <subcommand> [--param value ...]`), support `--output json|text|table` (default `json`), `file://` arguments (including `file:///dev/stdin`), `--debug`, `--version`, and `help` at any level.
+
+Exit codes: `0` success, `252` CLI syntax error, `254` test/compile/lint/cycle failure, `255` host or transport error.
 
 | Command | Subcommand | Description |
 |---|---|---|
-| `test` | `run-changed` | Ensure warm nREPL, reload changed namespaces & reverse dependents, run smart direct tests (`--scope smart\|direct\|affected`, falling back to affected when no direct test exists, with failing `deftest` source inlined) + `clj-kondo` |
-| `test` | `run-namespaces` | Run explicit test namespace(s), every JVM test namespace (`--all`, in parallel), or single `deftest` `--vars` in the warm nREPL; only content-changed files reload (`--force-reload` to override) |
-| `code` | `slice` | Zero-JVM exploration in one call: seed definitions by `--query` (cross-file diverse ranking), `--symbols` (fuzzy fallback on misses), and/or `--ns`, a `## Keyword Flow` for `:kw` query tokens (write / read / dispatch, incl. `{:keys [..]}` destructuring and `->` threading), a compact call graph (1-hop callers + callees, alias/`:refer`/`defmethod`/protocol-impl aware), `L<line>:`-numbered sources (large defs windowed around hits; 1–2 `--symbols` print in full), and related `deftest`s |
-| `repl` | `warm-up` | Non-blocking background nREPL pre-warm + hub-namespace preload (`--context` emits cached project map in parallel for Claude Code `SessionStart`) |
-| `repl` | `eval-code` | Evaluate Clojure expression(s) in the warm nREPL with bounded output |
+| `code` | `slice` | Cross-file Tree-sitter slice: `--query`, `--symbols 'ns/fn'`, or `--ns` with 1-hop call graph, `:kw` dataflow, `L<line>:` windowed source, and related `deftest`s (10 KB default cap) |
+| `repl` | `warm-up` | Non-blocking background nREPL boot and hub preload (`--context` outputs cached project map for `SessionStart`) |
+| `repl` | `eval-code` | Auto-reload changed namespaces in topological order and evaluate Clojure code on the warm nREPL with bounded output |
 | `repl` | `list-sessions` | List managed background nREPL sessions |
 | `repl` | `stop-session` | Stop a managed background nREPL session |
-| `agent` | `init-config` | Emit a minimal 0-MCP-token instruction snippet plus Claude Code `SessionStart` / `PreToolUse` / `PostToolUse` hooks |
-| `agent` | `hook-pre-bash` | Claude Code `PreToolUse(Bash)` guardrail redirecting cold `clojure`/`clj`/`java … clojure.main` test runners and `-i` probes (also inside `timeout`/`env`/`eval`/`bash -c` wrappers) to warm `cljember` |
-| `agent` | `hook-post-edit` | Zero-token-when-clean Claude Code `PostToolUse(Write\|Edit\|Bash)` Tree-sitter syntax/paren checker (`Bash` checks every modified/untracked Clojure file) with `file:line:col` and a 5-line snippet |
+| `test` | `run-changed` | Reload changed namespaces and reverse dependents, run smart direct tests (`--scope smart\|direct\|affected`) and `clj-kondo` |
+| `test` | `run-namespaces` | Run explicit `--namespaces`, single `--vars <ns/test>`, or `--all` JVM test namespaces in parallel |
+| `agent` | `init-config` | Emit 0-MCP-token agent instructions and hooks (`--target claude\|codex\|gemini`) |
+| `agent` | `hook-pre-bash` | Claude Code `PreToolUse(Bash)` hook blocking cold Clojure test runners |
+| `agent` | `hook-post-edit` | Claude Code `PostToolUse(Write\|Edit\|Bash)` Tree-sitter syntax/delimiter checker |
 
-## Verified planner
+## Verified Planner
 
-The dependency-closure and topological reload planner in [`src/planner.rs`](src/planner.rs) is specified and proved in Lean 4, generated into Rust with [leanfran](https://github.com/conao3/lean-leanfran), and mutation-audited with [leanassay](https://github.com/conao3/lean-leanassay) (`21/21` mutants killed, `0` holes, `0` untested across `reverseClosure`, `affectedTests`, and `topoSort`).
+The dependency-closure and topological reload planner in [`src/planner.rs`](src/planner.rs) is specified and proved in Lean 4, generated into Rust with [leanfran](https://github.com/conao3/lean-leanfran), and mutation-tested with [leanassay](https://github.com/conao3/lean-leanassay):
 
-## Benchmark
+- **21/21 mutants killed** (`0` holes, `0` untested) across `reverseClosure`, `affectedTests`, and `topoSort`.
+- **43 unit and live-JVM integration tests** covering Tree-sitter parsing, `.cljc` reader-conditional filtering (`:clj` / `:default`), `ns-unmap` of deleted vars and changed `defmulti`, Bencode transport, git transitions, and parallel `clojure.test` execution.
 
-See [`bench/README.md`](bench/README.md) and [`bench/RESULTS.md`](bench/RESULTS.md) for the reproducible 19-task real-world Clojure OSS benchmark harness (`clj-agent-bench`) across 8 repositories (138 uncontended trials comparing `bare`, `clojure-mcp`, `clojure-mcp-light`, and `cljember`). Funding roadmap draft: [`docs/clojurists-together-proposal.md`](docs/clojurists-together-proposal.md).
+## Limits and Roadmap
+
+- Targets Clojure `deps.edn` projects; Leiningen `project.clj`, Babashka `bb.edn`, and Kaocha `tests.edn` exclusion filters are planned.
+- Test namespaces that mutate the process working directory (such as parts of `babashka/fs`) can be skipped with `--exclude-namespaces`.
+- Small repositories with ~2 s cold startups (`weavejester/integrant` 1.7 s, `clojure/tools.cli` 2.1 s) see smaller absolute savings.
+- Editing a root namespace containing `defprotocol` or global instrumentation (such as `malli.core`) and then running 30+ test namespaces on the same JVM can trigger stale extension interference in a few tests.
+
+See the roadmap draft in [`docs/clojurists-together-proposal.md`](docs/clojurists-together-proposal.md).
 
 ## Development
 

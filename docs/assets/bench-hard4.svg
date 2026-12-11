@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="420" viewBox="0 0 1080 420" font-family="'Inter', 'Noto Sans', sans-serif">
+  <rect x="0" y="0" width="1080" height="420" rx="16" fill="#fff"/>
+
+  <!-- Title & Subtitle -->
+  <text x="36" y="40" font-size="19.5" font-weight="bold" fill="#1a2433">Hard 4-Task Median Time and Effort Pareto Comparison (12 trials each, --focus allowed)</text>
+  <text x="36" y="64" font-size="13.2" fill="#556070">All 6 rows resolved 12/12 | Median wall time in seconds (shorter is faster) and 12-trial total cost</text>
+
+  <!-- Grid: x=240 is 0s, scale=4.8px/s (100s -> 480px, max x=720) -->
+  <line x1="240" y1="84" x2="240" y2="366" stroke="#d0d7de" stroke-width="1.5"/>
+  <line x1="360" y1="84" x2="360" y2="366" stroke="#eef1f4" stroke-width="1"/>
+  <line x1="480" y1="84" x2="480" y2="366" stroke="#eef1f4" stroke-width="1"/>
+  <line x1="600" y1="84" x2="600" y2="366" stroke="#eef1f4" stroke-width="1"/>
+  <line x1="720" y1="84" x2="720" y2="366" stroke="#eef1f4" stroke-width="1"/>
+
+  <text x="240" y="388" font-size="12.5" text-anchor="middle" fill="#556070">0 s</text>
+  <text x="360" y="388" font-size="12.5" text-anchor="middle" fill="#556070">25 s</text>
+  <text x="480" y="388" font-size="12.5" text-anchor="middle" fill="#556070">50 s</text>
+  <text x="600" y="388" font-size="12.5" text-anchor="middle" fill="#556070">75 s</text>
+  <text x="720" y="388" font-size="12.5" text-anchor="middle" fill="#556070">100 s</text>
+
+  <!-- Band 1: high effort (4 arms) -->
+  <!-- bare (high): 87.1s -> 418px -->
+  <text x="224" y="114" font-size="13.2" font-weight="bold" text-anchor="end" fill="#234">bare (high)</text>
+  <rect x="240" y="96" width="418" height="26" rx="5" fill="#9aa5b1"/>
+  <text x="670" y="114" font-size="12.8" font-weight="bold" fill="#234">87.1 s ($3.3, 32 fg JVMs)</text>
+
+  <!-- clojure-mcp (high): 97.9s -> 470px -->
+  <text x="224" y="152" font-size="13.2" font-weight="bold" text-anchor="end" fill="#234">clojure-mcp (high)</text>
+  <rect x="240" y="134" width="470" height="26" rx="5" fill="#5b8def"/>
+  <text x="722" y="152" font-size="12.8" font-weight="bold" fill="#234">97.9 s ($3.5, 15 fg JVMs)</text>
+
+  <!-- clojure-mcp-light (high): 89.5s -> 430px -->
+  <text x="224" y="190" font-size="13.2" font-weight="bold" text-anchor="end" fill="#234">clojure-mcp-light (high)</text>
+  <rect x="240" y="172" width="430" height="26" rx="5" fill="#7c6fd6"/>
+  <text x="682" y="190" font-size="12.8" font-weight="bold" fill="#234">89.5 s ($3.1, 28 fg JVMs)</text>
+
+  <!-- cljember v0.6.2 (high): 76.9s -> 369px -->
+  <text x="224" y="228" font-size="13.2" font-weight="bold" text-anchor="end" fill="#136f45">cljember v0.6.2 (high)</text>
+  <rect x="240" y="210" width="369" height="26" rx="5" fill="#2c8f62"/>
+  <text x="621" y="228" font-size="12.8" font-weight="bold" fill="#136f45">76.9 s ($2.8, 0 fg JVMs)</text>
+
+  <!-- Divider between high and low effort -->
+  <line x1="36" y1="254" x2="1044" y2="254" stroke="#dde3ea" stroke-width="1.2" stroke-dasharray="4,4"/>
+  <text x="36" y="274" font-size="12" font-weight="bold" fill="#556070">effort: low (fast iteration mode)</text>
+
+  <!-- bare (low): 59.3s -> 285px -->
+  <text x="224" y="306" font-size="13.2" font-weight="bold" text-anchor="end" fill="#234">bare (low)</text>
+  <rect x="240" y="288" width="285" height="26" rx="5" fill="#9aa5b1"/>
+  <text x="537" y="306" font-size="12.8" font-weight="bold" fill="#234">59.3 s ($2.5, 32 fg JVMs)</text>
+
+  <!-- cljember v0.6.2 (low): 49.5s -> 238px -->
+  <text x="224" y="346" font-size="13.2" font-weight="bold" text-anchor="end" fill="#136f45">cljember v0.6.2 (low)</text>
+  <rect x="240" y="328" width="238" height="26" rx="5" fill="#136f45"/>
+  <text x="490" y="346" font-size="12.8" font-weight="bold" fill="#136f45">49.5 s ($2.2, 0 fg JVMs / 1.8x vs bare high, -35.5% cost)</text>
+</svg>

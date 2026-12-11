@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="440" viewBox="0 0 1080 440" font-family="'Inter', 'Noto Sans', sans-serif">
+  <rect x="0" y="0" width="1080" height="440" rx="16" fill="#fff"/>
+
+  <!-- Title & Legend -->
+  <text x="36" y="40" font-size="19.5" font-weight="bold" fill="#1a2433">4-Turn Human-Review Session Mean Time per Stage (malli, 3 sessions each)</text>
+  <rect x="36" y="56" width="14" height="14" rx="3" fill="#5b8def"/>
+  <text x="56" y="68" font-size="12.8" fill="#334">LLM time (thinking and generation)</text>
+  <rect x="284" y="56" width="14" height="14" rx="3" fill="#136f45"/>
+  <text x="304" y="68" font-size="12.8" fill="#334">JVM and CLI exec time</text>
+  <text x="470" y="68" font-size="12.8" fill="#556070">Top bar: bare (focused) / Bottom bar: cljember v0.6.2</text>
+
+  <!-- Grid: x=240 is 0s, scale=4.0px/s (140s -> 560px, max x=800) -->
+  <line x1="240" y1="92" x2="240" y2="366" stroke="#d0d7de" stroke-width="1.5"/>
+  <line x1="380" y1="92" x2="380" y2="366" stroke="#eef1f4" stroke-width="1"/>
+  <line x1="520" y1="92" x2="520" y2="366" stroke="#eef1f4" stroke-width="1"/>
+  <line x1="660" y1="92" x2="660" y2="366" stroke="#eef1f4" stroke-width="1"/>
+  <line x1="800" y1="92" x2="800" y2="366" stroke="#eef1f4" stroke-width="1"/>
+
+  <text x="240" y="386" font-size="12.5" text-anchor="middle" fill="#556070">0 s</text>
+  <text x="380" y="386" font-size="12.5" text-anchor="middle" fill="#556070">35 s</text>
+  <text x="520" y="386" font-size="12.5" text-anchor="middle" fill="#556070">70 s</text>
+  <text x="660" y="386" font-size="12.5" text-anchor="middle" fill="#556070">105 s</text>
+  <text x="800" y="386" font-size="12.5" text-anchor="middle" fill="#556070">140 s</text>
+
+  <!-- Turn 1: bare 58.7s (45.4+13.3), cljember v0.6.2 50.8s (47.8+3.0) -->
+  <text x="36" y="128" font-size="13.2" font-weight="bold" fill="#1a2433">Turn 1: Initial</text>
+  <text x="228" y="117" font-size="12.2" text-anchor="end" fill="#334">bare</text>
+  <rect x="240" y="102" width="182" height="20" rx="3" fill="#5b8def"/>
+  <rect x="422" y="102" width="53" height="20" rx="3" fill="#136f45"/>
+  <text x="485" y="117" font-size="12.2" fill="#234">58.7 s (exec 13.3 s)</text>
+  <text x="228" y="143" font-size="12.2" font-weight="bold" text-anchor="end" fill="#136f45">cljember</text>
+  <rect x="240" y="128" width="191" height="20" rx="3" fill="#5b8def"/>
+  <rect x="431" y="128" width="12" height="20" rx="2" fill="#136f45"/>
+  <text x="453" y="143" font-size="12.2" font-weight="bold" fill="#136f45">50.8 s (exec 3.0 s / 4.4x)</text>
+
+  <!-- Turn 2: bare 31.9s (23.2+8.7), cljember v0.6.2 23.1s (22.4+0.6) -->
+  <line x1="36" y1="162" x2="1044" y2="162" stroke="#f0f2f5" stroke-width="1"/>
+  <text x="36" y="198" font-size="13.2" font-weight="bold" fill="#1a2433">Turn 2: Review 1</text>
+  <text x="228" y="187" font-size="12.2" text-anchor="end" fill="#334">bare</text>
+  <rect x="240" y="172" width="93" height="20" rx="3" fill="#5b8def"/>
+  <rect x="333" y="172" width="35" height="20" rx="3" fill="#136f45"/>
+  <text x="378" y="187" font-size="12.2" fill="#234">31.9 s (exec 8.7 s)</text>
+  <text x="228" y="213" font-size="12.2" font-weight="bold" text-anchor="end" fill="#136f45">cljember</text>
+  <rect x="240" y="198" width="90" height="20" rx="3" fill="#5b8def"/>
+  <rect x="330" y="198" width="3" height="20" rx="1" fill="#136f45"/>
+  <text x="343" y="213" font-size="12.2" font-weight="bold" fill="#136f45">23.1 s (exec 0.6 s / 14.5x, total 1.4x)</text>
+
+  <!-- Turn 3: bare 97.4s (82.0+15.4), cljember v0.6.2 52.7s (51.6+1.2) -->
+  <line x1="36" y1="232" x2="1044" y2="232" stroke="#f0f2f5" stroke-width="1"/>
+  <text x="36" y="268" font-size="13.2" font-weight="bold" fill="#1a2433">Turn 3: Review 2</text>
+  <text x="228" y="257" font-size="12.2" text-anchor="end" fill="#334">bare</text>
+  <rect x="240" y="242" width="328" height="20" rx="3" fill="#5b8def"/>
+  <rect x="568" y="242" width="62" height="20" rx="3" fill="#136f45"/>
+  <text x="640" y="257" font-size="12.2" fill="#234">97.4 s (exec 15.4 s)</text>
+  <text x="228" y="283" font-size="12.2" font-weight="bold" text-anchor="end" fill="#136f45">cljember</text>
+  <rect x="240" y="268" width="206" height="20" rx="3" fill="#5b8def"/>
+  <rect x="446" y="268" width="5" height="20" rx="2" fill="#136f45"/>
+  <text x="461" y="283" font-size="12.2" font-weight="bold" fill="#136f45">52.7 s (exec 1.2 s / 12.8x, total 1.8x)</text>
+
+  <!-- Turn 4: bare 126.1s (80.8+45.3), cljember v0.6.2 70.1s (62.3+7.7) -->
+  <line x1="36" y1="302" x2="1044" y2="302" stroke="#f0f2f5" stroke-width="1"/>
+  <text x="36" y="338" font-size="13.2" font-weight="bold" fill="#1a2433">Turn 4: Review 3</text>
+  <text x="228" y="327" font-size="12.2" text-anchor="end" fill="#334">bare</text>
+  <rect x="240" y="312" width="323" height="20" rx="3" fill="#5b8def"/>
+  <rect x="563" y="312" width="181" height="20" rx="3" fill="#136f45"/>
+  <text x="754" y="327" font-size="12.2" fill="#234">126.1 s (exec 45.3 s)</text>
+  <text x="228" y="353" font-size="12.2" font-weight="bold" text-anchor="end" fill="#136f45">cljember</text>
+  <rect x="240" y="338" width="249" height="20" rx="3" fill="#5b8def"/>
+  <rect x="489" y="338" width="31" height="20" rx="3" fill="#136f45"/>
+  <text x="530" y="353" font-size="12.2" font-weight="bold" fill="#136f45">70.1 s (exec 7.7 s / 5.9x, total 1.8x)</text>
+
+  <!-- Footer Summary -->
+  <text x="36" y="420" font-size="12.5" font-weight="bold" fill="#136f45">4-turn mean total: bare 314.0 s (exec 82.8 s, 29 fg JVMs) -> cljember 196.6 s (exec 12.5 s / 6.6x, 0 fg JVMs / -117.4 s)</text>
+</svg>

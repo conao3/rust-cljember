@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="468" viewBox="0 0 1100 468" font-family="'Inter', 'Noto Sans', sans-serif">
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0f4c81"/>
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#5b3a99"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#136f45"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1100" height="468" rx="16" fill="#ffffff"/>
+
+  <!-- Header -->
+  <text x="32" y="36" font-size="19" font-weight="bold" fill="#1a2433">cljember Architecture: Zero-JVM Code Search and Warm nREPL Verification</text>
+  <text x="32" y="57" font-size="12.5" fill="#556070">Single Rust binary (no MCP server, 0 schema tokens) / background per-project nREPL daemon</text>
+
+  <!-- ==================== LEFT: AI Coding Agent ==================== -->
+  <rect x="32" y="78" width="212" height="318" rx="14" fill="#eef4fb" stroke="#0f4c81" stroke-width="2"/>
+  <text x="138" y="104" font-size="16" font-weight="bold" text-anchor="middle" fill="#0f4c81">AI Coding Agent</text>
+  <text x="138" y="122" font-size="11.5" text-anchor="middle" fill="#445566">Claude Code / Codex</text>
+
+  <!-- Step 1: Explore & Edit -->
+  <rect x="46" y="176" width="184" height="60" rx="9" fill="#ffffff" stroke="#7d5ec0" stroke-width="1.8"/>
+  <text x="138" y="200" font-size="13" font-weight="bold" text-anchor="middle" fill="#5b3a99">1. Explore and Edit</text>
+  <text x="138" y="221" font-size="11.2" text-anchor="middle" fill="#445">code slice + paren hook</text>
+
+  <!-- Step 2: Verify & Eval -->
+  <rect x="46" y="314" width="184" height="60" rx="9" fill="#ffffff" stroke="#2c8f62" stroke-width="1.8"/>
+  <text x="138" y="338" font-size="13" font-weight="bold" text-anchor="middle" fill="#136f45">2. Verify and Eval</text>
+  <text x="138" y="359" font-size="11.2" text-anchor="middle" fill="#445">test / repl eval-code</text>
+
+  <!-- ==================== TOP BAR: SessionStart Hook ==================== -->
+  <rect x="286" y="78" width="782" height="44" rx="10" fill="#eef4fb" stroke="#9abae0" stroke-width="1.4"/>
+  <rect x="298" y="88" width="140" height="24" rx="12" fill="#0f4c81"/>
+  <text x="368" y="104" font-size="11.2" font-weight="bold" text-anchor="middle" fill="#fff">SessionStart hook</text>
+  <text x="450" y="104" font-size="12" fill="#1a3450">Injects project map (6-8 ms) + boots nREPL in background and preloads hub namespaces</text>
+
+  <line x1="244" y1="100" x2="279" y2="100" stroke="#0f4c81" stroke-width="2" stroke-dasharray="4,3" marker-end="url(#arrow-blue)"/>
+
+  <!-- ==================== UPPER LANE: Zero-JVM Tree-sitter Path ==================== -->
+  <rect x="286" y="134" width="782" height="118" rx="14" fill="#f7f4fc" stroke="#d5c7ef" stroke-width="1.5"/>
+  <rect x="300" y="144" width="268" height="23" rx="11.5" fill="#5b3a99"/>
+  <text x="434" y="160" font-size="11.3" font-weight="bold" text-anchor="middle" fill="#fff">Path A: Zero-JVM Static Analysis (~110 ms)</text>
+
+  <!-- Node A1: Tree-sitter engine -->
+  <rect x="330" y="176" width="352" height="62" rx="10" fill="#ffffff" stroke="#5b3a99" stroke-width="2"/>
+  <text x="506" y="200" font-size="13.8" font-weight="bold" text-anchor="middle" fill="#5b3a99">Tree-sitter Clojure Engine</text>
+  <text x="506" y="221" font-size="11.2" text-anchor="middle" fill="#445">Call graph / line windows / :kw flow / syntax check</text>
+
+  <!-- Node A2: Source files -->
+  <rect x="774" y="176" width="276" height="62" rx="10" fill="#ffffff" stroke="#7c8798" stroke-width="1.5"/>
+  <text x="912" y="200" font-size="13.8" font-weight="bold" text-anchor="middle" fill="#234">Repository Sources</text>
+  <text x="912" y="221" font-size="11.2" text-anchor="middle" fill="#556070">deps.edn / src, test (.clj, .cljc)</text>
+
+  <!-- Arrows Upper Lane -->
+  <line x1="244" y1="206" x2="323" y2="206" stroke="#5b3a99" stroke-width="2.2" marker-end="url(#arrow-purple)"/>
+  <text x="284" y="196" font-size="11" font-weight="bold" text-anchor="middle" fill="#5b3a99">CLI</text>
+
+  <line x1="682" y1="207" x2="767" y2="207" stroke="#5b3a99" stroke-width="2" marker-end="url(#arrow-purple)"/>
+  <text x="725" y="197" font-size="10.8" text-anchor="middle" fill="#5b3a99">Direct read</text>
+
+  <!-- ==================== LOWER LANE: Warm nREPL Verification Path ==================== -->
+  <rect x="286" y="264" width="782" height="132" rx="14" fill="#eef8f2" stroke="#b3dec6" stroke-width="1.5"/>
+  <rect x="300" y="274" width="322" height="23" rx="11.5" fill="#136f45"/>
+  <text x="461" y="290" font-size="11.3" font-weight="bold" text-anchor="middle" fill="#fff">Path B: Warm nREPL Verification (0 fg JVMs / 575 ms)</text>
+
+  <!-- Node B1: Lean 4 Verified Planner -->
+  <rect x="330" y="306" width="352" height="78" rx="10" fill="#ffffff" stroke="#136f45" stroke-width="2"/>
+  <text x="506" y="329" font-size="13.8" font-weight="bold" text-anchor="middle" fill="#136f45">Lean 4 Verified Reload Planner</text>
+  <text x="506" y="350" font-size="11.2" text-anchor="middle" fill="#345">Reverse-dep topological sort / file-hash sync</text>
+  <text x="506" y="369" font-size="11" text-anchor="middle" fill="#556070">Unmaps deleted vars / blocks cold test runs via hook</text>
+
+  <!-- Node B2: Warm JVM + clj-kondo -->
+  <rect x="774" y="306" width="276" height="78" rx="10" fill="#ffffff" stroke="#136f45" stroke-width="2"/>
+  <text x="912" y="329" font-size="13.8" font-weight="bold" text-anchor="middle" fill="#136f45">Warm nREPL (JVM) + clj-kondo</text>
+  <text x="912" y="350" font-size="11.2" text-anchor="middle" fill="#345">Preloaded hubs / 2-8 thread parallel tests</text>
+  <text x="912" y="369" font-size="11" text-anchor="middle" fill="#556070">Inlines failing deftest body / XDG state dir</text>
+
+  <!-- Arrows Lower Lane -->
+  <line x1="244" y1="344" x2="323" y2="344" stroke="#136f45" stroke-width="2.2" marker-end="url(#arrow-green)"/>
+  <text x="284" y="334" font-size="11" font-weight="bold" text-anchor="middle" fill="#136f45">CLI</text>
+
+  <line x1="690" y1="344" x2="766" y2="344" stroke="#136f45" stroke-width="2.2" marker-end="url(#arrow-green)" marker-start="url(#arrow-green)"/>
+  <text x="728" y="332" font-size="10.8" font-weight="bold" text-anchor="middle" fill="#136f45">TCP Bencode</text>
+
+  <!-- ==================== FOOTER COMPARISON STRIP ==================== -->
+  <rect x="32" y="412" width="1036" height="38" rx="8" fill="#f6f8fa" stroke="#dde3ea" stroke-width="1"/>
+  <text x="550" y="436" font-size="12.2" text-anchor="middle" fill="#234">
+    <tspan fill="#556070">malli single edit: </tspan>
+    <tspan font-weight="bold" fill="#334">Cold 29.7 s (1 ns 8.1 s)</tspan>
+    <tspan fill="#8892a0"> -> </tspan>
+    <tspan font-weight="bold" fill="#136f45">cljember 575 ms</tspan>
+    <tspan fill="#b0bac5">   |   </tspan>
+    <tspan fill="#556070">clj-kondo (113 ns full suite): </tspan>
+    <tspan font-weight="bold" fill="#136f45">Slice ~110 ms / Parallel suite 13.4 s</tspan>
+  </text>
+</svg>

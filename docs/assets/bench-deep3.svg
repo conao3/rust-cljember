@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="390" viewBox="0 0 1080 390" font-family="'Inter', 'Noto Sans', sans-serif">
+  <rect x="0" y="0" width="1080" height="390" rx="16" fill="#fff"/>
+
+  <!-- Title & Legend -->
+  <text x="36" y="40" font-size="19.5" font-weight="bold" fill="#1a2433">Large Multi-File Tasks: Median-Trial Breakdown (sci and clj-kondo, 3 trials each)</text>
+  <rect x="36" y="56" width="14" height="14" rx="3" fill="#5b8def"/>
+  <text x="56" y="68" font-size="12.8" fill="#334">LLM time (thinking and generation)</text>
+  <rect x="284" y="56" width="14" height="14" rx="3" fill="#136f45"/>
+  <text x="304" y="68" font-size="12.8" fill="#334">JVM and CLI exec time</text>
+  <text x="470" y="68" font-size="12.8" fill="#556070">Top bar: bare (focused) / Bottom bar: cljember v0.6.2</text>
+
+  <!-- Grid: x=240 is 0s, scale=1.06px/s (500s -> 530px, x=770) -->
+  <line x1="240" y1="92" x2="240" y2="300" stroke="#d0d7de" stroke-width="1.5"/>
+  <line x1="346" y1="92" x2="346" y2="300" stroke="#eef1f4" stroke-width="1"/>
+  <line x1="452" y1="92" x2="452" y2="300" stroke="#eef1f4" stroke-width="1"/>
+  <line x1="558" y1="92" x2="558" y2="300" stroke="#eef1f4" stroke-width="1"/>
+  <line x1="664" y1="92" x2="664" y2="300" stroke="#eef1f4" stroke-width="1"/>
+  <line x1="770" y1="92" x2="770" y2="300" stroke="#eef1f4" stroke-width="1"/>
+
+  <text x="240" y="320" font-size="12.5" text-anchor="middle" fill="#556070">0 s</text>
+  <text x="346" y="320" font-size="12.5" text-anchor="middle" fill="#556070">100 s</text>
+  <text x="452" y="320" font-size="12.5" text-anchor="middle" fill="#556070">200 s</text>
+  <text x="558" y="320" font-size="12.5" text-anchor="middle" fill="#556070">300 s</text>
+  <text x="664" y="320" font-size="12.5" text-anchor="middle" fill="#556070">400 s</text>
+  <text x="770" y="320" font-size="12.5" text-anchor="middle" fill="#556070">500 s</text>
+
+  <!-- sci-1146 median: bare t1 184.8s (126.3+58.5), cljember v0.6.2 t3 99.5s (91.0+8.5) -->
+  <text x="36" y="122" font-size="13.5" font-weight="bold" fill="#1a2433">sci-1146</text>
+  <text x="36" y="140" font-size="11.5" fill="#556070">babashka/sci (5 files)</text>
+  <text x="228" y="117" font-size="12.2" text-anchor="end" fill="#334">bare</text>
+  <rect x="240" y="102" width="134" height="20" rx="3" fill="#5b8def"/>
+  <rect x="374" y="102" width="62" height="20" rx="3" fill="#136f45"/>
+  <text x="444" y="117" font-size="11.8" fill="#234">184.8 s (exec 58.5 s, 19 fg JVMs / 3 trials)</text>
+  <text x="228" y="143" font-size="12.2" font-weight="bold" text-anchor="end" fill="#136f45">cljember</text>
+  <rect x="240" y="128" width="96" height="20" rx="3" fill="#5b8def"/>
+  <rect x="336" y="128" width="9" height="20" rx="2" fill="#136f45"/>
+  <text x="353" y="143" font-size="11.8" font-weight="bold" fill="#136f45">99.5 s (exec 8.5 s, 0 fg JVMs / 1.9x, low 87.4 s)</text>
+
+  <!-- kondo-3080 median: bare t1 182.1s (121.0+61.2), cljember v0.6.2 t2 122.0s (110.3+11.7) -->
+  <line x1="36" y1="162" x2="1044" y2="162" stroke="#f0f2f5" stroke-width="1"/>
+  <text x="36" y="192" font-size="13.5" font-weight="bold" fill="#1a2433">kondo-3080</text>
+  <text x="36" y="210" font-size="11.5" fill="#556070">clj-kondo (92 ns)</text>
+  <text x="228" y="187" font-size="12.2" text-anchor="end" fill="#334">bare</text>
+  <rect x="240" y="172" width="128" height="20" rx="3" fill="#5b8def"/>
+  <rect x="368" y="172" width="65" height="20" rx="3" fill="#136f45"/>
+  <text x="441" y="187" font-size="11.8" fill="#234">182.1 s (exec 61.2 s, 12 fg JVMs / 3 trials)</text>
+  <text x="228" y="213" font-size="12.2" font-weight="bold" text-anchor="end" fill="#136f45">cljember</text>
+  <rect x="240" y="198" width="117" height="20" rx="3" fill="#5b8def"/>
+  <rect x="357" y="198" width="12" height="20" rx="3" fill="#136f45"/>
+  <text x="377" y="213" font-size="11.8" font-weight="bold" fill="#136f45">122.0 s (exec 11.7 s, 0 fg JVMs / 1.5x, low 98.2 s)</text>
+
+  <!-- kondo-3070 median: bare uncensored t2 496.7s (282.1+214.6, max 794.6s), cljember v0.6.2 t1 345.3s (279.0+66.4) -->
+  <line x1="36" y1="232" x2="1044" y2="232" stroke="#f0f2f5" stroke-width="1"/>
+  <text x="36" y="262" font-size="13.5" font-weight="bold" fill="#1a2433">kondo-3070</text>
+  <text x="36" y="280" font-size="11.5" fill="#556070">clj-kondo (6 files)</text>
+  <text x="228" y="257" font-size="12.2" text-anchor="end" fill="#334">bare</text>
+  <rect x="240" y="242" width="299" height="20" rx="3" fill="#5b8def"/>
+  <rect x="539" y="242" width="227" height="20" rx="3" fill="#136f45"/>
+  <text x="774" y="257" font-size="11.8" fill="#234">496.7 s (max 794.6 s, 43 fg JVMs)</text>
+  <text x="228" y="283" font-size="12.2" font-weight="bold" text-anchor="end" fill="#136f45">cljember</text>
+  <rect x="240" y="268" width="296" height="20" rx="3" fill="#5b8def"/>
+  <rect x="536" y="268" width="70" height="20" rx="3" fill="#136f45"/>
+  <text x="614" y="283" font-size="11.8" font-weight="bold" fill="#136f45">345.3 s (exec 66.4 s, 0 fg JVMs / 1.4x)</text>
+
+  <!-- Footer Summary -->
+  <text x="36" y="352" font-size="12.8" font-weight="bold" fill="#136f45">Mean exec speedup: sci-1146 5.8x (44.1 -> 7.6 s) | kondo-3080 4.3x (63.8 -> 14.7 s) | kondo-3070 2.8x (252.1 -> 91.5 s)</text>
+  <text x="36" y="373" font-size="11.5" fill="#556070">Foreground JVM launches: bare 74 -> cljember 0 | At effort: low, sci-1146 87.4 s (2.1x) and kondo-3080 98.2 s (1.9x)</text>
+</svg>
