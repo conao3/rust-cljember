@@ -141,7 +141,7 @@ fn ensure_private_dir(path: &Path, require_strict_0700: bool) -> Result<(), Stri
     verify_private_dir(path, require_strict_0700)
 }
 
-fn read_to_string_nofollow(path: &Path) -> std::io::Result<String> {
+pub(crate) fn read_to_string_nofollow(path: &Path) -> std::io::Result<String> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -187,7 +187,7 @@ pub fn runtime_dir() -> Result<PathBuf, String> {
     }
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
+pub(crate) fn hex_digest(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         use std::fmt::Write;
@@ -214,11 +214,18 @@ pub fn compute_manifest_hash(project_dir: &Path, config: &ProjectConfig) -> Stri
             hasher.update(&bytes);
         }
     }
-    for lr in &config.local_roots {
-        let p = project_dir.join(lr).join("deps.edn");
-        hasher.update(lr.as_bytes());
-        if let Ok(bytes) = fs::read(&p) {
+    for root in &config.local_roots {
+        let manifest = project_dir.join(root).join("deps.edn");
+        hasher.update((root.len() as u64).to_le_bytes());
+        hasher.update(root.as_bytes());
+        if manifest.is_file()
+            && let Ok(bytes) = fs::read(&manifest)
+        {
+            hasher.update([1]);
+            hasher.update((bytes.len() as u64).to_le_bytes());
             hasher.update(&bytes);
+        } else {
+            hasher.update([0]);
         }
     }
     for a in &config.aliases {

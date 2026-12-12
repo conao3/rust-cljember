@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::bencode::NreplClient;
 use crate::code_intel::{FailingTestSnippet, failing_test_snippets, scan_project};
 use crate::daemon::{
-    ManagedSessionState, SessionSummary, StoredDef, TreeSyncDiff, compute_workspace_file_hashes,
-    current_git_head, diff_workspace_hashes, ensure_session, save_state,
-    should_recycle_on_tree_change, stop_session, touch_activity,
+    ManagedSessionState, SessionSummary, StoredDef, TreeSyncDiff, current_git_head,
+    diff_workspace_hashes, ensure_session, save_state, should_recycle_on_tree_change, stop_session,
+    touch_activity,
 };
 use crate::deps_edn::{ProjectConfig, resolve_project_config};
 use crate::ns_graph::{AstDiff, DefInfo, ProjectNsGraph, diff_defs, scan_project_graph};
@@ -1319,7 +1319,7 @@ fn ensure_synced_session(
     if session.kind != "managed" || state_opt.is_none() {
         return Ok((session, state_opt, state_path, None));
     }
-    let curr_hashes = compute_workspace_file_hashes(project_dir, graph);
+    let curr_hashes = graph.file_hashes.clone();
     let curr_head = current_git_head(project_dir);
     let mut diff = TreeSyncDiff::default();
     if let Some(st) = &state_opt

@@ -1,18 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tree_sitter::{Node, Parser};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::daemon::{hex_digest, project_hash, read_to_string_nofollow, runtime_dir};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefInfo {
     pub kind: String,
     pub name: String,
     pub fingerprint: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileNsInfo {
+    #[serde(skip)]
     pub path: PathBuf,
     pub ns_name: String,
     pub requires: BTreeSet<String>,
@@ -22,6 +29,8 @@ pub struct FileNsInfo {
 
 #[derive(Debug, Clone, Default)]
 pub struct ProjectNsGraph {
+    /// Hash the same bytes that produced the graph, even if a file changes during JVM startup.
+    pub file_hashes: BTreeMap<String, String>,
     pub files_by_ns: BTreeMap<String, FileNsInfo>,
     pub ns_by_rel_path: BTreeMap<String, String>,
     pub all_namespaces: BTreeSet<String>,
@@ -29,10 +38,51 @@ pub struct ProjectNsGraph {
     pub test_namespaces: BTreeSet<String>,
 }
 
+// Bump the cache version when namespace extraction semantics change. The file is a
+// disposable parse cache, never a record of what was successfully loaded into the JVM.
+type ParseCache = BTreeMap<String, (String, Option<FileNsInfo>)>;
+
+fn write_cache(path: &Path, entries: &ParseCache) -> std::io::Result<()> {
+    let temp = path.with_extension(format!("graph-{}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec(entries)?;
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let result = file
+        .write_all(&bytes)
+        .and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
 pub fn scan_project_graph(
     project_dir: &Path,
     active_paths: &[String],
     exclude_test_ns: &BTreeSet<String>,
+) -> Result<ProjectNsGraph, String> {
+    let cache = project_hash(project_dir)
+        .and_then(|(_, id)| Ok(runtime_dir()?.join(format!("{id}.graph-v1"))))
+        .ok();
+    let mut parser = clojure_parser()?;
+    scan_with_cache(
+        project_dir,
+        active_paths,
+        exclude_test_ns,
+        cache.as_deref(),
+        |path, src| parse_with(&mut parser, path, src),
+    )
+}
+
+fn scan_with_cache(
+    project_dir: &Path,
+    active_paths: &[String],
+    exclude_test_ns: &BTreeSet<String>,
+    cache_path: Option<&Path>,
+    mut parse: impl FnMut(&Path, &str) -> Result<Option<FileNsInfo>, String>,
 ) -> Result<ProjectNsGraph, String> {
     let mut graph = ProjectNsGraph::default();
     let mut files = Vec::new();
@@ -43,16 +93,43 @@ pub fn scan_project_graph(
         }
     }
     files.sort();
+    files.dedup();
 
+    let mut previous: ParseCache = cache_path
+        .and_then(|p| read_to_string_nofollow(p).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let mut current = ParseCache::new();
+    let mut dirty = false;
     for path in files {
+        let rel = path
+            .strip_prefix(project_dir)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
         let src = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        if let Some(info) = parse_clojure_file(&path, &src)? {
-            let rel = path
-                .strip_prefix(project_dir)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
+        let digest = hex_digest(&Sha256::digest(src.as_bytes()));
+        let info = match previous.remove(&rel) {
+            Some((hash, info)) if hash == digest => info,
+            _ => {
+                dirty = true;
+                parse(&path, &src)?
+            }
+        };
+        current.insert(rel, (digest, info));
+    }
+    if (dirty || !previous.is_empty())
+        && let Some(path) = cache_path
+    {
+        let _ = write_cache(path, &current);
+    }
+
+    // Reapply classpath membership and test exclusions on every scan, including cache hits.
+    for (rel, (digest, info)) in current {
+        if let Some(mut info) = info {
+            info.path = project_dir.join(&rel);
+            graph.file_hashes.insert(rel.clone(), digest);
             graph.ns_by_rel_path.insert(rel, info.ns_name.clone());
             graph.all_namespaces.insert(info.ns_name.clone());
             if info.has_tests && !exclude_test_ns.contains(&info.ns_name) {
@@ -75,23 +152,27 @@ pub fn scan_project_graph(
     Ok(graph)
 }
 
-fn collect_clj_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+pub(crate) fn collect_clj_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
         let p = entry.path();
         if let Some(name) = p.file_name().and_then(|s| s.to_str())
-            && name.starts_with('.')
+            && (name.starts_with('.') || name == "clj-kondo.exports")
         {
             continue;
         }
-        if p.is_dir() {
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", p.display()))?;
+        if kind.is_dir() {
             collect_clj_files(&p, out)?;
         } else if matches!(
             p.extension().and_then(|s| s.to_str()),
             Some("clj") | Some("cljc")
-        ) {
+        ) && (kind.is_file() || (kind.is_symlink() && p.is_file()))
+        {
             out.push(p);
         }
     }
@@ -99,10 +180,18 @@ fn collect_clj_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 pub fn parse_clojure_file(path: &Path, src: &str) -> Result<Option<FileNsInfo>, String> {
+    parse_with(&mut clojure_parser()?, path, src)
+}
+
+fn clojure_parser() -> Result<Parser, String> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_clojure::LANGUAGE.into())
         .map_err(|e| format!("tree-sitter-clojure language error: {e}"))?;
+    Ok(parser)
+}
+
+fn parse_with(parser: &mut Parser, path: &Path, src: &str) -> Result<Option<FileNsInfo>, String> {
     let tree = parser
         .parse(src, None)
         .ok_or_else(|| format!("failed to parse {}", path.display()))?;
@@ -142,30 +231,16 @@ pub fn parse_clojure_file(path: &Path, src: &str) -> Result<Option<FileNsInfo>, 
                     }
                 }
             }
-            "deftest" | "defspec" => {
-                has_tests = true;
+            "deftest" | "defspec" | "defn" | "defn-" | "def" | "defmacro" | "defmulti"
+            | "defprotocol" | "deftype" | "defrecord" | "defonce" => {
+                has_tests |= matches!(head_short, "deftest" | "defspec");
                 if let Some(sym) = items.get(1).and_then(|n| symbol_text(*n, src)) {
-                    let fp = normalize_ws(node_text(form, src));
                     defs.insert(
                         sym.to_string(),
                         DefInfo {
                             kind: head_short.to_string(),
                             name: sym.to_string(),
-                            fingerprint: fp,
-                        },
-                    );
-                }
-            }
-            "defn" | "defn-" | "def" | "defmacro" | "defmulti" | "defprotocol" | "deftype"
-            | "defrecord" | "defonce" => {
-                if let Some(sym) = items.get(1).and_then(|n| symbol_text(*n, src)) {
-                    let fp = normalize_ws(node_text(form, src));
-                    defs.insert(
-                        sym.to_string(),
-                        DefInfo {
-                            kind: head_short.to_string(),
-                            name: sym.to_string(),
-                            fingerprint: fp,
+                            fingerprint: definition_hash(form, src),
                         },
                     );
                 }
@@ -181,7 +256,7 @@ pub fn parse_clojure_file(path: &Path, src: &str) -> Result<Option<FileNsInfo>, 
                         DefInfo {
                             kind: "defmethod".to_string(),
                             name: sym.to_string(),
-                            fingerprint: normalize_ws(node_text(form, src)),
+                            fingerprint: definition_hash(form, src),
                         },
                     );
                 }
@@ -201,6 +276,12 @@ pub fn parse_clojure_file(path: &Path, src: &str) -> Result<Option<FileNsInfo>, 
         has_tests,
         defs,
     }))
+}
+
+fn definition_hash(form: Node, src: &str) -> String {
+    hex_digest(&Sha256::digest(
+        normalize_ws(node_text(form, src)).as_bytes(),
+    ))
 }
 
 pub(crate) fn node_text<'a>(node: Node<'a>, src: &'a str) -> &'a str {
@@ -415,4 +496,101 @@ pub fn diff_defs(prev: &BTreeMap<String, DefInfo>, curr: &BTreeMap<String, DefIn
     diff.remove_methods.sort();
     diff.remove_methods.dedup();
     diff
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn reuses_only_identical_sources_and_rebuilds_edges_and_exclusions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cache = root.join("index");
+        fs::create_dir_all(root.join("src/lib")).unwrap();
+        let file = root.join("src/lib/core.cljc");
+        let original = "(ns lib.core) (defn f [] \"private literal\")";
+        fs::write(&file, original).unwrap();
+        fs::write(root.join("src/no_ns.clj"), "(+ 1 2)").unwrap();
+        fs::write(
+            root.join("src/check.clj"),
+            "(ns check (:require [lib.core])) (deftest t)",
+        )
+        .unwrap();
+        symlink(root, root.join("src/lib/cycle")).unwrap();
+        let scan = |excluded: BTreeSet<String>, expected: usize| {
+            let mut parsed = 0;
+            let graph = scan_with_cache(
+                root,
+                &["src".into(), "src/lib".into()],
+                &excluded,
+                Some(&cache),
+                |path, src| {
+                    parsed += 1;
+                    parse_clojure_file(path, src)
+                },
+            )
+            .unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(
+                graph.file_hashes,
+                crate::daemon::compute_workspace_file_hashes(root, &graph)
+            );
+            graph
+        };
+        let first = scan(BTreeSet::new(), 3);
+        assert_eq!(first.file_hashes.len(), 2);
+        assert!(first.test_namespaces.contains("check"));
+        assert!(first.deps["check"].contains("lib.core"));
+        assert!(
+            !fs::read_to_string(&cache)
+                .unwrap()
+                .contains("private literal")
+        );
+        assert_eq!(
+            fs::metadata(&cache).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let hit = scan(BTreeSet::from(["check".into()]), 0);
+        assert!(hit.test_namespaces.is_empty());
+        assert_eq!(hit.files_by_ns["lib.core"].path, file);
+        assert_eq!(
+            hit.files_by_ns["lib.core"].defs,
+            first.files_by_ns["lib.core"].defs
+        );
+
+        let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, original.replace("core", "more")).unwrap();
+        fs::File::open(&file).unwrap().set_modified(mtime).unwrap();
+        let changed = scan(BTreeSet::new(), 1);
+        assert!(changed.deps["check"].is_empty());
+        assert_ne!(first.file_hashes, changed.file_hashes);
+        fs::write(&file, original).unwrap();
+        assert_eq!(scan(BTreeSet::new(), 1).deps, first.deps);
+        fs::remove_file(&file).unwrap();
+        assert!(scan(BTreeSet::new(), 0).deps["check"].is_empty());
+        assert!(!fs::read_to_string(&cache).unwrap().contains("core.cljc"));
+    }
+
+    #[test]
+    fn corrupt_or_unwritable_cache_never_blocks_analysis() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("app.clj"), "(ns app)").unwrap();
+        let cache = root.join("bad");
+        fs::write(&cache, "{").unwrap();
+        for path in [Some(cache.as_path()), Some(root), None] {
+            let graph = scan_with_cache(
+                root,
+                &[".".into()],
+                &BTreeSet::new(),
+                path,
+                parse_clojure_file,
+            )
+            .unwrap();
+            assert!(graph.all_namespaces.contains("app"));
+        }
+        assert!(serde_json::from_str::<ParseCache>(&fs::read_to_string(cache).unwrap()).is_ok());
+    }
 }

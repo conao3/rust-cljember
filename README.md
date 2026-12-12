@@ -235,6 +235,33 @@ Three real commits spanning 2 to 6 edited files across `babashka/sci` (43 ns) an
 
 ## How It Works
 
+### Working across local modules
+
+Run from the workspace root to include tests that consume another module. For example, this root manifest puts the implementation in a local dependency and the tests in the workspace.
+
+```clojure
+{:paths []
+ :deps {example/core {:local/root "modules/core"}}
+ :aliases {:test {:extra-paths ["test"]}}}
+```
+
+With `{:paths ["src"]}` in `modules/core/deps.edn`, an edit to `modules/core/src/example/core.clj` can select `test/example/core_test.clj` and tests in other namespaces that require it.
+
+```sh
+cljember code slice --ns example.core --output text
+cljember test run-changed --paths modules/core/src/example/core.clj --scope affected --output text
+```
+
+The scanner follows nested `:local/root` directories with readable `deps.edn` files and applies the selected root aliases, including replacement paths and dependency overrides. It visits each canonical module once. Selected manifests outside the workspace participate in JVM invalidation, but their sources stay outside the scan. The JVM resolves remote dependencies, exclusions and version conflicts. Use `--project-dir` to choose the workspace explicitly from inside a module.
+
+### Repeated edits
+
+Test and evaluation commands read each source once per graph scan. A private, disposable `*.graph-v1` file in the runtime directory holds namespace metadata and definition fingerprints. Matching SHA-256 content reuses the parse even after a timestamp change. An edit of the same size still invalidates it. The scanner rebuilds dependency edges and test selection on each invocation. An unreadable cache triggers a fresh scan. A failed reload leaves the last successful JVM snapshot intact.
+
+Use the project’s own full check before merging. Keep existing cold-start measurements on their original commands and JVM settings.
+
+### Session and analysis details
+
 - **Zero-config nREPL injection**: Injects a trailing `:__cljember_nrepl` alias via `-Sdeps` after JVM test aliases. Because `tools.deps` prioritizes the trailing `:main-opts`, existing test runners (`:test-runner`, `:runner`, `:kaocha`) do not hijack nREPL startup. Attaches to a live editor `.nrepl-port` when present; otherwise manages lock and state files under `$XDG_RUNTIME_DIR/cljember/` without touching the working tree. Walks up parent directories to discover `deps.edn` when invoked from subdirectories.
 - **Git-aware workspace sync and recovery**: Tracks SHA-256 hashes of all `.clj`/`.cljc` files plus `git HEAD` and `deps.edn`/`tests.edn`. `git restore` reloads reverted code incrementally; clean `git commit` preserves the warm JVM; branch switches deleting namespaces, changing `defprotocol`, or modifying 10+ files recycle the daemon. Hitting a stale protocol error at runtime triggers one automatic managed-JVM recycle and retry.
 - **Parallel smart test execution**: Defaults to `--scope smart` (direct tests first, falling back to affected reverse dependents for internal namespaces without direct tests). Multi-namespace and `--all` runs execute across 2 to 8 threads, deferring unchanged test reloads; any namespace failing under parallel contention (`with-redefs` or shared atoms) reruns serially, and persistent failures inline the failing `deftest` body. Full JIT is default (`CLJEMBER_FAST_BOOT=1` opts into C1 JIT).
@@ -264,7 +291,7 @@ Exit codes: `0` success, `252` CLI syntax error, `254` test/compile/lint/cycle f
 The dependency-closure and topological reload planner in [`src/planner.rs`](src/planner.rs) is specified and proved in Lean 4, generated into Rust with [leanfran](https://github.com/conao3/lean-leanfran), and mutation-tested with [leanassay](https://github.com/conao3/lean-leanassay):
 
 - **21/21 mutants killed** (`0` holes, `0` untested) across `reverseClosure`, `affectedTests`, and `topoSort`.
-- **43 unit and live-JVM integration tests** covering Tree-sitter parsing, `.cljc` reader-conditional filtering (`:clj` / `:default`), `ns-unmap` of deleted vars and changed `defmulti`, Bencode transport, git transitions, and parallel `clojure.test` execution.
+- **Unit and live-JVM integration tests** covering Tree-sitter parsing, `.cljc` reader-conditional filtering (`:clj` / `:default`), `ns-unmap` of deleted vars and changed `defmulti`, Bencode transport, git transitions, and parallel `clojure.test` execution.
 
 ## Limits and Roadmap
 

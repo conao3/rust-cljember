@@ -126,7 +126,7 @@ fn collect_files(project_dir: &Path, cfg: &ProjectConfig) -> Result<Vec<PathBuf>
     for rel in intel_paths(project_dir, cfg) {
         let dir = project_dir.join(&rel);
         if dir.is_dir() {
-            collect_clj_files(&dir, &mut files)?;
+            crate::ns_graph::collect_clj_files(&dir, &mut files)?;
         }
     }
     files.sort();
@@ -143,30 +143,6 @@ fn path_rank(rel: &str) -> u8 {
         Some("test") => 1,
         _ => 2,
     }
-}
-
-fn collect_clj_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        // `clj-kondo.exports` hook stubs re-declare real namespaces; never let them shadow `src/`.
-        if p.file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n.starts_with('.') || n == "clj-kondo.exports")
-        {
-            continue;
-        }
-        if p.is_dir() {
-            collect_clj_files(&p, out)?;
-        } else if matches!(
-            p.extension().and_then(|s| s.to_str()),
-            Some("clj") | Some("cljc")
-        ) {
-            out.push(p);
-        }
-    }
-    Ok(())
 }
 
 fn rel_path_of(project_dir: &Path, path: &Path) -> String {

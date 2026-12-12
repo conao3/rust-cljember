@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Edn {
@@ -292,6 +293,7 @@ pub struct ProjectConfig {
     pub extra_env: BTreeMap<String, String>,
     pub exclude_test_ns: BTreeSet<String>,
     pub active_paths: Vec<String>,
+    /// Selected local dependency roots checked for deps.edn, relative to the project when possible.
     pub local_roots: Vec<String>,
 }
 
@@ -322,13 +324,10 @@ fn is_non_jvm_alias(name: &str, def: &Edn) -> bool {
 }
 
 fn alias_has_test_paths(def: &Edn) -> bool {
-    let Some(paths) = def.map_get("extra-paths").and_then(Edn::as_seq) else {
-        return false;
-    };
-    paths.iter().any(|p| {
-        p.as_str()
-            .is_some_and(|s| s == "test" || s.ends_with("/test") || s.contains("test/clojure"))
-    })
+    ["extra-paths", "replace-paths", "paths"]
+        .into_iter()
+        .flat_map(|key| path_entries(def, key))
+        .any(|s| s == "test" || s.ends_with("/test") || s.contains("test/clojure"))
 }
 
 fn alias_has_test_deps_or_overrides(name: &str, def: &Edn) -> bool {
@@ -423,29 +422,8 @@ pub fn resolve_project_config(
         cfg.exclude_test_ns.insert(ex.clone());
     }
 
-    // Collect top-level paths and detect if org.clojure/clojure is pinned at root
-    let mut root_paths: Vec<String> = Vec::new();
-    if let Some(ps) = deps_edn.map_get("paths").and_then(Edn::as_seq) {
-        for p in ps {
-            if let Some(s) = p.as_str() {
-                root_paths.push(s.to_string());
-            }
-        }
-    } else {
-        root_paths.push("src".to_string());
-    }
-
-    let mut root_has_clojure = false;
-    if let Some(root_deps) = deps_edn.map_get("deps").and_then(Edn::as_map) {
-        for (k, v) in root_deps {
-            if k.as_symbol() == Some("org.clojure/clojure") {
-                root_has_clojure = true;
-            }
-            if let Some(lr) = v.map_get("local/root").and_then(Edn::as_str) {
-                cfg.local_roots.push(lr.to_string());
-            }
-        }
-    }
+    let root_has_clojure =
+        dependency_entries(&deps_edn, "deps").any(|(lib, _)| lib == "org.clojure/clojure");
 
     let aliases_map: BTreeMap<String, &Edn> = deps_edn
         .map_get("aliases")
@@ -524,29 +502,196 @@ pub fn resolve_project_config(
         cfg.aliases = chosen;
     }
 
-    // Collect active JVM classpath paths from root + selected aliases
-    let mut active_set: BTreeSet<String> = root_paths.into_iter().collect();
-    for a in &cfg.aliases {
-        if let Some(def) = aliases_map.get(a) {
-            if let Some(ep) = def.map_get("extra-paths").and_then(Edn::as_seq) {
-                for p in ep {
-                    if let Some(s) = p.as_str() {
-                        active_set.insert(s.to_string());
-                    }
-                }
-            }
-            if let Some(ed) = def.map_get("extra-deps").and_then(Edn::as_map) {
-                for (_, v) in ed {
-                    if let Some(lr) = v.map_get("local/root").and_then(Edn::as_str) {
-                        cfg.local_roots.push(lr.to_string());
-                    }
-                }
-            }
-        }
-    }
-    cfg.active_paths = active_set.into_iter().collect();
+    let project_root = fs::canonicalize(project_dir)
+        .map_err(|e| format!("failed to canonicalize {}: {e}", project_dir.display()))?;
+    let active_aliases: Vec<&Edn> = cfg
+        .aliases
+        .iter()
+        .filter_map(|alias| aliases_map.get(alias).copied())
+        .collect();
+    resolve_classpath(&project_root, &deps_edn, &active_aliases, &mut cfg);
 
     Ok(cfg)
+}
+
+fn path_entries<'a>(manifest: &'a Edn, key: &str) -> impl Iterator<Item = &'a str> {
+    manifest
+        .map_get(key)
+        .and_then(Edn::as_seq)
+        .into_iter()
+        .flatten()
+        .filter_map(Edn::as_str)
+}
+
+fn dependency_entries<'a>(
+    manifest: &'a Edn,
+    key: &str,
+) -> impl Iterator<Item = (&'a str, &'a Edn)> {
+    manifest
+        .map_get(key)
+        .and_then(Edn::as_map)
+        .into_iter()
+        .flatten()
+        .filter_map(|(lib, coord)| Some((lib.as_symbol()?, coord)))
+}
+
+fn has_alias_key(aliases: &[&Edn], keys: &[&str]) -> bool {
+    aliases.iter().any(|alias| {
+        keys.iter()
+            .any(|key| alias.map_get(key).is_some_and(|value| *value != Edn::Nil))
+    })
+}
+
+fn resolve_classpath(
+    project_root: &Path,
+    manifest: &Edn,
+    aliases: &[&Edn],
+    cfg: &mut ProjectConfig,
+) {
+    let mut active_paths = BTreeSet::new();
+    let mut add_project_path = |path| {
+        if let Some(path) = project_scan_path(project_root, &project_root.join(path)) {
+            active_paths.insert(path);
+        }
+    };
+    if has_alias_key(aliases, &["paths", "replace-paths"]) {
+        for alias in aliases {
+            path_entries(alias, "paths")
+                .chain(path_entries(alias, "replace-paths"))
+                .for_each(&mut add_project_path);
+        }
+    } else if manifest.map_get("paths").and_then(Edn::as_seq).is_some() {
+        path_entries(manifest, "paths").for_each(&mut add_project_path);
+    } else {
+        add_project_path("src");
+    }
+    for alias in aliases {
+        path_entries(alias, "extra-paths").for_each(&mut add_project_path);
+    }
+
+    // Combine each alias key independently. Extra deps supersede the project map,
+    // while overrides apply only to a library already encountered in the graph.
+    let mut deps: BTreeMap<_, _> = if has_alias_key(aliases, &["deps", "replace-deps"]) {
+        ["deps", "replace-deps"]
+            .into_iter()
+            .flat_map(|key| {
+                aliases
+                    .iter()
+                    .flat_map(move |alias| dependency_entries(alias, key))
+            })
+            .collect()
+    } else {
+        dependency_entries(manifest, "deps").collect()
+    };
+    deps.extend(
+        aliases
+            .iter()
+            .flat_map(|alias| dependency_entries(alias, "extra-deps")),
+    );
+    let overrides: BTreeMap<_, _> = aliases
+        .iter()
+        .flat_map(|alias| dependency_entries(alias, "override-deps"))
+        .collect();
+    // Clojure itself is supplied by the CLI even if the project omits it.
+    if let Some(&coord) = overrides.get("org.clojure/clojure") {
+        deps.entry("org.clojure/clojure").or_insert(coord);
+    }
+
+    let mut pending: VecDeque<_> = deps
+        .iter()
+        .filter_map(|(lib, coord)| {
+            local_dependency_root(project_root, overrides.get(lib).copied().unwrap_or(coord))
+        })
+        .collect();
+
+    if !pending.is_empty() {
+        // Select direct coordinates first, then expand breadth-first. Read each
+        // canonical directory once, even when several libs refer to it.
+        let mut selected_libs: BTreeSet<String> = deps.keys().map(|&lib| lib.to_string()).collect();
+        let mut visited = BTreeSet::from([project_root.to_path_buf()]);
+        let mut local_roots = BTreeSet::new();
+        while let Some(root) = pending.pop_front() {
+            let Ok(root) = root.canonicalize() else {
+                continue;
+            };
+            if !root.is_dir() || !visited.insert(root.clone()) {
+                continue;
+            }
+            if let Some(path) = root.strip_prefix(project_root).unwrap_or(&root).to_str() {
+                local_roots.insert(path.to_string());
+            }
+
+            let manifest_path = root.join("deps.edn");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let Ok(source) = fs::read_to_string(manifest_path) else {
+                continue;
+            };
+            let Ok(module) = parse_edn(&source) else {
+                continue;
+            };
+
+            if module.map_get("paths").and_then(Edn::as_seq).is_some() {
+                for path in path_entries(&module, "paths") {
+                    active_paths.extend(project_scan_path(project_root, &root.join(path)));
+                }
+            } else {
+                active_paths.extend(project_scan_path(project_root, &root.join("src")));
+            }
+
+            for (lib, coord) in dependency_entries(&module, "deps") {
+                if selected_libs.contains(lib) {
+                    continue;
+                }
+                selected_libs.insert(lib.to_string());
+                let child = match overrides.get(lib) {
+                    Some(override_coord) => local_dependency_root(project_root, override_coord),
+                    None => local_dependency_root(&root, coord),
+                };
+                pending.extend(child);
+            }
+        }
+        cfg.local_roots = local_roots.into_iter().collect();
+    }
+    cfg.active_paths = active_paths.into_iter().collect();
+}
+
+fn local_dependency_root(base: &Path, coord: &Edn) -> Option<PathBuf> {
+    if let Some(kind) = coord.map_get("deps/manifest").and_then(Edn::as_keyword)
+        && kind != "deps"
+    {
+        return None;
+    }
+    let root = coord.map_get("local/root")?.as_str()?;
+    (!root.is_empty()).then(|| base.join(root))
+}
+
+// Reject external scan roots including symlink targets. Retain declared output
+// directories that are still missing when their existing parent is in the project.
+fn project_scan_path(project_root: &Path, path: &Path) -> Option<String> {
+    let canonical = match path.canonicalize() {
+        Ok(path) => path,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            path.ancestors().skip(1).find_map(|parent| {
+                let suffix = path.strip_prefix(parent).ok()?;
+                if !suffix
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+                {
+                    return None;
+                }
+                parent.canonicalize().ok().map(|base| base.join(suffix))
+            })?
+        }
+        Err(_) => return None,
+    };
+    let relative = canonical.strip_prefix(project_root).ok()?;
+    if relative.as_os_str().is_empty() {
+        Some(".".to_string())
+    } else {
+        relative.to_str().map(str::to_string)
+    }
 }
 
 /// JVM flags prepended to every `clojure` spawn. C1-only JIT (`TieredStopAtLevel=1`) cuts
@@ -595,5 +740,234 @@ pub fn resolve_default_project_dir(project_dir: &Path) -> PathBuf {
     match discover_project_root(project_dir) {
         Some(root) if fs::canonicalize(".").ok().as_deref() != Some(root.as_path()) => root,
         _ => project_dir.to_path_buf(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::compute_manifest_hash;
+    use crate::ns_graph::scan_project_graph;
+
+    fn write(root: &Path, file: &str, text: &str) {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn classpath_follows_local_modules_and_ignores_unselected_dirs() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        write(
+            root,
+            "deps.edn",
+            r#"{:paths []
+                :deps {demo/core {:local/root "modules/core"}
+                       demo/db {:local/root "modules/db"}
+                       demo/missing {:local/root "modules/missing"}}
+                :aliases {:test {:extra-paths ["modules/db/test"]}}}"#,
+        );
+        write(
+            root,
+            "modules/core/deps.edn",
+            r#"{:paths ["src" "resources" "../db/src"]
+                :deps {demo/shared {:local/root "../shared"}}
+                :aliases {:test {:extra-paths ["test"]}}}"#,
+        );
+        write(root, "modules/db/deps.edn", r#"{:paths ["src"]}"#);
+        write(
+            root,
+            "modules/shared/deps.edn",
+            r#"{:deps {demo/cycle {:local/root "../core"}
+                       demo/root {:local/root "../.."}}}"#,
+        );
+        write(root, "modules/core/src/demo/core.clj", "(ns demo.core)");
+        write(root, "modules/db/src/demo/db.clj", "(ns demo.db)");
+        write(
+            root,
+            "modules/shared/src/demo/shared.clj",
+            "(ns demo.shared)",
+        );
+        write(
+            root,
+            "modules/db/test/demo/db_test.clj",
+            "(ns demo.db-test (:require [clojure.test :refer [deftest]])) (deftest runs)",
+        );
+        write(
+            root,
+            "modules/core/test/demo/ignored.clj",
+            "(ns demo.ignored)",
+        );
+        write(root, "other/src/demo/ignored.clj", "(ns demo.unrelated)");
+        let cfg = resolve_project_config(root, &[], &[]).unwrap();
+        assert_eq!(
+            cfg.active_paths,
+            [
+                "modules/core/resources",
+                "modules/core/src",
+                "modules/db/src",
+                "modules/db/test",
+                "modules/shared/src",
+            ]
+        );
+        assert_eq!(
+            cfg.local_roots,
+            ["modules/core", "modules/db", "modules/shared"]
+        );
+        let graph = scan_project_graph(root, &cfg.active_paths, &cfg.exclude_test_ns).unwrap();
+        assert_eq!(
+            graph.all_namespaces.into_iter().collect::<Vec<_>>(),
+            ["demo.core", "demo.db", "demo.db-test", "demo.shared"]
+        );
+        assert!(graph.test_namespaces.contains("demo.db-test"));
+
+        let intel = crate::code_intel::scan_project(root, &cfg).unwrap();
+        assert!(intel.file_for_ns("demo.core").is_some());
+        assert!(intel.file_for_ns("demo.db").is_some());
+        assert!(intel.file_for_ns("demo.unrelated").is_none());
+    }
+
+    #[test]
+    fn active_aliases_merge_replacements_extras_and_overrides_by_lib() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        write(
+            root,
+            "deps.edn",
+            r#"{:paths ["root-src"]
+                :deps {demo/base {:local/root "base"}}
+                :aliases
+                {:first {:replace-paths ["first-path"]
+                         :replace-deps {demo/replaced {:local/root "replaced"}
+                                        demo/parent {:local/root "parent"}}
+                         :extra-paths ["first-extra"]
+                         :extra-deps {demo/extra {:local/root "shadowed"}
+                                      demo/remote {:local/root "also-shadowed"}}
+                         :override-deps {demo/child {:local/root "old-child"}
+                                         demo/unused {:local/root "unused"}}}
+                 :second {:replace-paths ["second-path"]
+                          :replace-deps {demo/replaced {:local/root "new-replaced"}}
+                          :extra-paths ["second-extra"]
+                          :extra-deps {demo/extra {:local/root "extra"}}
+                          :override-deps {demo/child {:local/root "child"}
+                                          demo/remote {:mvn/version "1"}}}
+                 :unused {:extra-deps {demo/unused {:local/root "unused"}}}}}"#,
+        );
+        const MODULES: &[&str] = &[
+            "base",
+            "replaced",
+            "new-replaced",
+            "parent/child",
+            "old-child",
+            "child",
+            "shadowed",
+            "also-shadowed",
+            "extra",
+            "unused",
+        ];
+        for module in MODULES {
+            write(root, &format!("{module}/deps.edn"), r#"{:paths ["src"]}"#);
+        }
+        write(
+            root,
+            "parent/deps.edn",
+            r#"{:paths [] :deps {demo/child {:local/root "child"}}}"#,
+        );
+        let cfg = resolve_project_config(root, &["first".into(), "second".into()], &[]).unwrap();
+        assert_eq!(
+            cfg.active_paths,
+            [
+                "child/src",
+                "extra/src",
+                "first-extra",
+                "first-path",
+                "new-replaced/src",
+                "second-extra",
+                "second-path",
+            ]
+        );
+        assert_eq!(
+            cfg.local_roots,
+            ["child", "extra", "new-replaced", "parent"]
+        );
+
+        let before = compute_manifest_hash(root, &cfg);
+        write(root, "replaced/deps.edn", "{:paths []}");
+        assert_eq!(compute_manifest_hash(root, &cfg), before);
+        write(root, "child/deps.edn", "{:paths []}");
+        assert_ne!(compute_manifest_hash(root, &cfg), before);
+    }
+
+    #[test]
+    fn empty_alias_replacements_remove_project_paths_and_deps() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        write(
+            root,
+            "deps.edn",
+            r#"{:paths ["src"]
+                :deps {demo/module {:local/root "module"}}
+                :aliases {:test {:replace-paths [] :replace-deps {}}}}"#,
+        );
+        write(root, "module/deps.edn", r#"{:paths ["src"]}"#);
+        let cfg = resolve_project_config(root, &[], &[]).unwrap();
+        assert!(cfg.active_paths.is_empty());
+        assert!(cfg.local_roots.is_empty());
+    }
+
+    #[test]
+    fn sibling_manifests_affect_the_hash_without_adding_external_scan_paths() {
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace = workspace.path();
+        let root = workspace.join("project");
+        write(
+            &root,
+            "deps.edn",
+            r#"{:paths ["../sibling/src" "linked"]
+                :deps {demo/module {:local/root "module"}
+                       demo/sibling {:local/root "../sibling"}}}"#,
+        );
+        write(
+            &root,
+            "module/deps.edn",
+            r#"{:paths ["src" "../../sibling/src" "linked"]}"#,
+        );
+        write(
+            workspace,
+            "sibling/deps.edn",
+            r#"{:paths ["src"] :deps {demo/nested {:local/root "../nested"}}}"#,
+        );
+        write(workspace, "nested/deps.edn", r#"{:paths ["src"]}"#);
+        write(workspace, "sibling/src/other.clj", "(ns sibling.other)");
+        write(workspace, "nested/src/other.clj", "(ns nested.other)");
+        for link in ["linked", "module/linked"] {
+            std::os::unix::fs::symlink(workspace.join("sibling/src"), root.join(link)).unwrap();
+        }
+        let cfg = resolve_project_config(&root, &[], &[]).unwrap();
+        assert_eq!(cfg.active_paths, ["module/src"]);
+        assert_eq!(cfg.local_roots.len(), 3);
+
+        let before = compute_manifest_hash(&root, &cfg);
+        fs::remove_file(workspace.join("nested/deps.edn")).unwrap();
+        assert_ne!(compute_manifest_hash(&root, &cfg), before);
+    }
+
+    #[test]
+    fn missing_manifest_does_not_scan_its_directory() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        write(
+            root,
+            "deps.edn",
+            r#"{:paths [] :deps {demo/module {:local/root "module"}}}"#,
+        );
+        write(root, "module/src/demo/hidden.clj", "(ns demo.hidden)");
+        let cfg = resolve_project_config(root, &[], &[]).unwrap();
+        assert!(cfg.active_paths.is_empty());
+
+        let before = compute_manifest_hash(root, &cfg);
+        write(root, "module/deps.edn", r#"{:paths ["src"]}"#);
+        assert_ne!(compute_manifest_hash(root, &cfg), before);
     }
 }
