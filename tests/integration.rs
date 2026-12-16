@@ -147,6 +147,51 @@ fn ns_graph_prunes_cljs_reader_conditionals_and_parses_prefix_lists() {
 }
 
 #[test]
+fn jvm_reader_conditionals_keep_graph_and_code_slice_in_agreement() {
+    let src = r#"
+(ns demo.platform
+  (:require #?(:default [demo.default :as d]
+               :clj [demo.late-clj :as late])
+            #?@(:cljs [[demo.js]]
+                :clj [[demo.jvm :as j]
+                      #?(:clj [demo.inner :as i])
+                      [demo.keywords :as-alias k]])))
+#?(:clj #?(:default (defn selected [] [::k/marker (d/f) (j/f) (i/f)])
+           :clj (defn ignored [] (late/f))))
+#?(:cljs (deftest js-only))
+"#;
+    let graph = parse_clojure_file(Path::new("src/demo/platform.cljc"), src)
+        .unwrap()
+        .unwrap();
+    let intel = analyze_source("src/demo/platform.cljc", src)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        graph.requires,
+        ["demo.default", "demo.inner", "demo.jvm"]
+            .map(String::from)
+            .into()
+    );
+    assert_eq!(
+        intel
+            .requires
+            .iter()
+            .filter(|spec| !spec.alias_only)
+            .map(|spec| spec.ns.as_str())
+            .collect::<BTreeSet<_>>(),
+        graph.requires.iter().map(String::as_str).collect()
+    );
+    assert_eq!(intel.aliases["k"], "demo.keywords");
+    assert_eq!(
+        graph.defs.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["selected"]
+    );
+    assert_eq!(intel.defs[0].name, "selected");
+    assert_eq!(intel.defs.len(), 1);
+    assert!(!graph.has_tests);
+}
+
+#[test]
 fn deps_edn_alias_selection_handles_real_repo_shapes() {
     // 1. babashka/fs shape: no :test alias, only :test-runner with :main-opts + :clj-1.12
     let td = TempDir::new().unwrap();
@@ -1839,6 +1884,80 @@ fn code_slice_bundles_cross_file_call_graph_defs_and_tests() {
     let nfj: serde_json::Value = serde_json::from_slice(&nf.stdout).unwrap();
     assert_eq!(nfj["Status"], "NOT_FOUND");
     assert_eq!(nfj["NotFound"][0], "nope/nothing");
+}
+
+#[test]
+fn code_slice_follows_renamed_var_imports_both_ways() {
+    use cljember::code_intel::ProjectIntel;
+
+    let files = [
+        (
+            "src/demo/core.clj",
+            "(ns demo.core)
+             (defn original [] 42)
+             (defn ignored [] 0)
+             (defmulti dispatch identity)",
+        ),
+        (
+            "src/demo/caller.clj",
+            "(ns demo.caller
+               (:require [demo.core :refer [original dispatch]
+                          :rename {original local dispatch choose ignored unavailable}]))
+             (defn run [] (local))
+             (defn not-referred [] (unavailable))
+             (defmethod choose :demo [_] :ok)",
+        ),
+        (
+            "test/demo/core_test.clj",
+            "(ns demo.core-test
+               (:require [clojure.test :refer [deftest is]]
+                         [demo.core :refer :all :rename {original another}]))
+             (deftest checks-value (is (= 42 (another))))
+             (deftest old-spelling (is (= 42 (original))))",
+        ),
+    ]
+    .into_iter()
+    .map(|(path, src)| analyze_source(path, src).unwrap().unwrap())
+    .collect();
+    let intel = ProjectIntel { files };
+    let slice = |symbol: &str| {
+        slice_in(
+            &intel,
+            &SliceOptions {
+                symbols: vec![symbol.to_string()],
+                depth: 1,
+                max_defs: 10,
+                max_bytes: 10 * 1024,
+                with_tests: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        slice("demo.caller/run").graph[0].callees,
+        ["demo.core/original"]
+    );
+    assert!(
+        slice("demo.caller/not-referred").graph[0]
+            .callees
+            .is_empty()
+    );
+    let original = slice("demo.core/original");
+    assert_eq!(original.graph[0].callers, ["demo.caller/run"]);
+    assert_eq!(
+        original
+            .tests
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>(),
+        ["checks-value"]
+    );
+
+    let method = slice("demo.core/dispatch:demo");
+    assert_eq!(method.graph[0].name, "dispatch");
+    assert_eq!(method.graph[0].namespace, "demo.core");
+    assert_eq!(method.graph[0].dispatch.as_deref(), Some(":demo"));
 }
 
 #[test]

@@ -1,3 +1,10 @@
 #!/bin/sh
 set -eu
+
+# Tests start nested Git repositories. Keep Git's commit index and other
+# repository-local environment variables out of those subprocesses.
+git_local_env=$(git rev-parse --local-env-vars)
+# shellcheck disable=SC2086
+unset $git_local_env
+
 exec nix develop --command make check

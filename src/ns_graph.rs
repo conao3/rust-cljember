@@ -65,7 +65,7 @@ pub fn scan_project_graph(
     exclude_test_ns: &BTreeSet<String>,
 ) -> Result<ProjectNsGraph, String> {
     let cache = project_hash(project_dir)
-        .and_then(|(_, id)| Ok(runtime_dir()?.join(format!("{id}.graph-v1"))))
+        .and_then(|(_, id)| Ok(runtime_dir()?.join(format!("{id}.graph-v2"))))
         .ok();
     let mut parser = clojure_parser()?;
     scan_with_cache(
@@ -202,15 +202,11 @@ fn parse_with(parser: &mut Parser, path: &Path, src: &str) -> Result<Option<File
     let mut has_tests = false;
     let mut defs = BTreeMap::new();
 
-    let mut top_forms = Vec::new();
-    expand_clj_forms(root, src, &mut top_forms);
-
-    for form in top_forms {
+    for form in clj_forms(root, src) {
         if form.kind() != "list_lit" {
             continue;
         }
-        let mut items = Vec::new();
-        expand_clj_forms(form, src, &mut items);
+        let items = clj_forms(form, src);
         let Some(head) = items.first() else {
             continue;
         };
@@ -344,27 +340,32 @@ pub(crate) fn keyword_text<'a>(node: Node<'a>, src: &'a str) -> Option<&'a str> 
     None
 }
 
-/// Expand child forms of a container node while evaluating `#?(:clj ... :default ...)`
-/// and `#?@(:clj [...] :default [...])` reader conditionals for JVM `:clj`.
-fn expand_clj_forms<'a>(container: Node<'a>, src: &'a str, out: &mut Vec<Node<'a>>) {
+/// Child forms the JVM reader sees, excluding comments, discards, and metadata.
+pub(crate) fn clj_forms<'a>(container: Node<'a>, src: &'a str) -> Vec<Node<'a>> {
+    let mut out = Vec::new();
+    push_clj_forms(container, src, &mut out);
+    out
+}
+
+fn push_clj_forms<'a>(container: Node<'a>, src: &'a str, out: &mut Vec<Node<'a>>) {
     let mut cursor = container.walk();
     for child in container.named_children(&mut cursor) {
-        if matches!(child.kind(), "comment" | "dis_expr") {
+        let child = unwrap_meta(child);
+        if matches!(
+            child.kind(),
+            "comment" | "dis_expr" | "meta_lit" | "old_meta_lit"
+        ) {
             continue;
         }
-        let child = unwrap_meta(child);
-        if child.kind() == "read_cond_lit" {
-            if let Some(selected) = select_reader_cond_branch(child, src) {
-                out.push(unwrap_meta(selected));
-            }
-        } else if child.kind() == "splicing_read_cond_lit" {
-            if let Some(selected) = select_reader_cond_branch(child, src) {
-                let selected = unwrap_meta(selected);
-                if matches!(selected.kind(), "vec_lit" | "list_lit") {
-                    expand_clj_forms(selected, src, out);
-                } else {
-                    out.push(selected);
-                }
+        let splice = child.kind() == "splicing_read_cond_lit";
+        if splice || child.kind() == "read_cond_lit" {
+            let Some(selected) = resolve_reader_cond(child, src) else {
+                continue;
+            };
+            if !splice {
+                out.push(selected);
+            } else if matches!(selected.kind(), "vec_lit" | "list_lit") {
+                push_clj_forms(selected, src, out);
             }
         } else {
             out.push(child);
@@ -372,26 +373,31 @@ fn expand_clj_forms<'a>(container: Node<'a>, src: &'a str, out: &mut Vec<Node<'a
     }
 }
 
-pub(crate) fn select_reader_cond_branch<'a>(cond_node: Node<'a>, src: &'a str) -> Option<Node<'a>> {
-    let mut cursor = cond_node.walk();
-    let items: Vec<Node<'a>> = cond_node
-        .children_by_field_name("value", &mut cursor)
-        .filter(|ch| !matches!(ch.kind(), "comment" | "dis_expr"))
-        .collect();
-    let mut default_branch = None;
-    let mut i = 0;
-    while i + 1 < items.len() {
-        let feat = keyword_text(items[i], src);
-        let form = items[i + 1];
-        if feat == Some(":clj") {
-            return Some(form);
+/// Pick the first matching feature as the JVM reader does, even if it is :default
+/// before :clj. The selected value may itself be a reader conditional.
+fn resolve_reader_cond<'a>(mut cond: Node<'a>, src: &'a str) -> Option<Node<'a>> {
+    loop {
+        let mut cursor = cond.walk();
+        let mut items = cond
+            .children_by_field_name("value", &mut cursor)
+            .filter(|ch| {
+                !matches!(
+                    ch.kind(),
+                    "comment" | "dis_expr" | "meta_lit" | "old_meta_lit"
+                )
+            });
+        let selected = loop {
+            let feature = items.next()?;
+            let value = items.next()?;
+            if matches!(keyword_text(feature, src), Some(":clj" | ":default")) {
+                break unwrap_meta(value);
+            }
+        };
+        if selected.kind() != "read_cond_lit" {
+            return Some(selected);
         }
-        if feat == Some(":default") && default_branch.is_none() {
-            default_branch = Some(form);
-        }
-        i += 2;
+        cond = selected;
     }
-    default_branch
 }
 
 fn extract_ns_clause(clause: Node<'_>, src: &str, out: &mut BTreeSet<String>) {
@@ -399,8 +405,7 @@ fn extract_ns_clause(clause: Node<'_>, src: &str, out: &mut BTreeSet<String>) {
     if clause.kind() != "list_lit" {
         return;
     }
-    let mut items = Vec::new();
-    expand_clj_forms(clause, src, &mut items);
+    let items = clj_forms(clause, src);
     let Some(first) = items.first() else {
         return;
     };
@@ -424,8 +429,7 @@ fn extract_libspec(node: Node<'_>, src: &str, prefix: Option<&str>, out: &mut BT
         return;
     }
     if matches!(node.kind(), "vec_lit" | "list_lit") {
-        let mut items = Vec::new();
-        expand_clj_forms(node, src, &mut items);
+        let items = clj_forms(node, src);
         let Some(first) = items.first() else {
             return;
         };
@@ -442,7 +446,12 @@ fn extract_libspec(node: Node<'_>, src: &str, prefix: Option<&str>, out: &mut BT
             for sub in &items[1..] {
                 extract_libspec(*sub, src, Some(head_sym), out);
             }
-        } else {
+        } else if !items[1..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|option| keyword_text(option[0], src) == Some(":as-alias"))
+        {
             let full = match prefix {
                 Some(p) => format!("{p}.{head_sym}"),
                 None => head_sym.to_string(),

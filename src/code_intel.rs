@@ -13,9 +13,7 @@ use serde::Serialize;
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::deps_edn::ProjectConfig;
-use crate::ns_graph::{
-    keyword_text, node_text, normalize_ws, select_reader_cond_branch, symbol_text,
-};
+use crate::ns_graph::{clj_forms, keyword_text, node_text, normalize_ws, symbol_text};
 
 pub const DEFAULT_CONTEXT_MAX_CHARS: usize = 4000;
 
@@ -61,6 +59,8 @@ pub struct RequireSpec {
     pub alias: Option<String>,
     pub refer: Vec<String>,
     pub refer_all: bool,
+    pub rename: BTreeMap<String, String>,
+    pub alias_only: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -71,10 +71,8 @@ pub struct FileIntel {
     pub requires: Vec<RequireSpec>,
     /// alias -> namespace
     pub aliases: BTreeMap<String, String>,
-    /// referred symbol -> namespace
-    pub refers: BTreeMap<String, String>,
-    /// namespaces referred with `:refer :all` / `:use`
-    pub refer_all: Vec<String>,
+    /// local name of an explicitly referred var -> (namespace, original name)
+    pub refers: BTreeMap<String, (String, String)>,
     pub defs: Vec<RichDef>,
     /// Top-level `extend-type` / `extend-protocol` / `extend` forms (protocol implementations).
     pub impls: Vec<RichDef>,
@@ -227,38 +225,6 @@ pub fn analyze_source(rel_path: &str, src: &str) -> Result<Option<FileIntel>, St
     Ok(analyze_tree(rel_path, src, &tree))
 }
 
-/// Child forms of a node with `#?(:clj ...)` / `#?@(:clj [...])` selected for the JVM and
-/// comments, discarded forms, and metadata removed.
-fn forms<'a>(container: Node<'a>, src: &'a str) -> Vec<Node<'a>> {
-    let mut out = Vec::new();
-    push_forms(container, src, &mut out);
-    out
-}
-
-fn push_forms<'a>(container: Node<'a>, src: &'a str, out: &mut Vec<Node<'a>>) {
-    let mut cursor = container.walk();
-    for child in container.named_children(&mut cursor) {
-        match child.kind() {
-            "comment" | "dis_expr" | "meta_lit" | "old_meta_lit" => {}
-            "read_cond_lit" => {
-                if let Some(sel) = select_reader_cond_branch(child, src) {
-                    out.push(sel);
-                }
-            }
-            "splicing_read_cond_lit" => {
-                if let Some(sel) = select_reader_cond_branch(child, src) {
-                    if matches!(sel.kind(), "vec_lit" | "list_lit") {
-                        push_forms(sel, src, out);
-                    } else {
-                        out.push(sel);
-                    }
-                }
-            }
-            _ => out.push(child),
-        }
-    }
-}
-
 fn head_short<'a>(items: &[Node<'a>], src: &'a str) -> Option<&'a str> {
     let head = symbol_text(*items.first()?, src)?;
     Some(head.rsplit('/').next().unwrap_or(head))
@@ -277,7 +243,7 @@ fn split_sym(s: &str) -> (Option<&str>, &str) {
 
 fn analyze_tree(rel_path: &str, src: &str, tree: &Tree) -> Option<FileIntel> {
     let root = tree.root_node();
-    let top = forms(root, src);
+    let top = clj_forms(root, src);
     let mut intel = FileIntel {
         rel_path: rel_path.to_string(),
         line_count: src.lines().count(),
@@ -288,7 +254,7 @@ fn analyze_tree(rel_path: &str, src: &str, tree: &Tree) -> Option<FileIntel> {
         if form.kind() != "list_lit" {
             continue;
         }
-        let items = forms(*form, src);
+        let items = clj_forms(*form, src);
         if head_short(&items, src) == Some("ns") {
             if let Some(name) = items.get(1).and_then(|n| symbol_text(*n, src)) {
                 intel.ns_name = name.to_string();
@@ -327,7 +293,7 @@ fn extract_ns_clause(clause: Node<'_>, src: &str, intel: &mut FileIntel) {
     if clause.kind() != "list_lit" {
         return;
     }
-    let items = forms(clause, src);
+    let items = clj_forms(clause, src);
     let Some(first) = items.first() else {
         return;
     };
@@ -346,11 +312,15 @@ fn add_require(intel: &mut FileIntel, spec: RequireSpec) {
     if let Some(a) = &spec.alias {
         intel.aliases.insert(a.clone(), spec.ns.clone());
     }
-    for r in &spec.refer {
-        intel.refers.insert(r.clone(), spec.ns.clone());
-    }
-    if spec.refer_all && !intel.refer_all.contains(&spec.ns) {
-        intel.refer_all.push(spec.ns.clone());
+    for original in spec
+        .refer
+        .iter()
+        .chain(spec.rename.keys().filter(|_| spec.refer_all))
+    {
+        let local = spec.rename.get(original).unwrap_or(original);
+        intel
+            .refers
+            .insert(local.clone(), (spec.ns.clone(), original.clone()));
     }
     intel.requires.push(spec);
 }
@@ -380,7 +350,7 @@ fn extract_libspec(
     if !matches!(node.kind(), "vec_lit" | "list_lit") {
         return;
     }
-    let items = forms(node, src);
+    let items = clj_forms(node, src);
     let Some(head_sym) = items.first().and_then(|n| symbol_text(*n, src)) else {
         return;
     };
@@ -406,6 +376,7 @@ fn extract_libspec(
         let val = items[i + 1];
         match key {
             Some(":as") | Some(":as-alias") => {
+                spec.alias_only = key == Some(":as-alias");
                 if let Some(a) = symbol_text(val, src) {
                     spec.alias = Some(a.to_string());
                 }
@@ -414,7 +385,7 @@ fn extract_libspec(
                 if keyword_text(val, src) == Some(":all") {
                     spec.refer_all = true;
                 } else if matches!(val.kind(), "vec_lit" | "list_lit") {
-                    for r in forms(val, src) {
+                    for r in clj_forms(val, src) {
                         if let Some(s) = symbol_text(r, src) {
                             spec.refer.push(s.to_string());
                         }
@@ -425,12 +396,13 @@ fn extract_libspec(
                 }
             }
             Some(":rename") if val.kind() == "map_lit" => {
-                let kv = forms(val, src);
+                let kv = clj_forms(val, src);
                 for pair in kv.chunks(2) {
                     if let [from, to] = pair
-                        && let (Some(_), Some(t)) = (symbol_text(*from, src), symbol_text(*to, src))
+                        && let (Some(from), Some(to)) =
+                            (symbol_text(*from, src), symbol_text(*to, src))
                     {
-                        spec.refer.push(t.to_string());
+                        spec.rename.insert(from.to_string(), to.to_string());
                     }
                 }
             }
@@ -456,7 +428,7 @@ fn extract_def(form: Node<'_>, src: &str, intel: &FileIntel) -> Option<RichDef> 
     if form.kind() != "list_lit" {
         return None;
     }
-    let items = forms(form, src);
+    let items = clj_forms(form, src);
     let kind = head_short(&items, src)?;
     if !DEF_KINDS.contains(&kind) {
         return None;
@@ -493,7 +465,9 @@ fn extract_def(form: Node<'_>, src: &str, intel: &FileIntel) -> Option<RichDef> 
         "defprotocol" => {
             for it in rest {
                 if it.kind() == "list_lit"
-                    && let Some(m) = forms(*it, src).first().and_then(|n| symbol_text(*n, src))
+                    && let Some(m) = clj_forms(*it, src)
+                        .first()
+                        .and_then(|n| symbol_text(*n, src))
                 {
                     def.protocol_methods.push(m.to_string());
                 }
@@ -507,15 +481,16 @@ fn extract_def(form: Node<'_>, src: &str, intel: &FileIntel) -> Option<RichDef> 
         }
         "defmethod" => {
             let (ns_part, name_part) = split_sym(raw_name);
-            def.name = name_part.to_string();
-            def.target_ns = Some(match ns_part {
-                Some(a) => intel.resolve_alias(a),
+            let (target_ns, target_name) = match ns_part {
+                Some(a) => (intel.resolve_alias(a), name_part.to_string()),
                 None => intel
                     .refers
                     .get(name_part)
                     .cloned()
-                    .unwrap_or_else(|| intel.ns_name.clone()),
-            });
+                    .unwrap_or_else(|| (intel.ns_name.clone(), name_part.to_string())),
+            };
+            def.name = target_name;
+            def.target_ns = Some(target_ns);
             if let Some(d) = rest.first() {
                 let d = normalize_ws(node_text(*d, src));
                 def.signature = d.clone();
@@ -541,7 +516,7 @@ fn extract_impl(form: Node<'_>, src: &str, intel: &FileIntel) -> Option<RichDef>
     if form.kind() != "list_lit" {
         return None;
     }
-    let items = forms(form, src);
+    let items = clj_forms(form, src);
     let kind = head_short(&items, src)?;
     if !matches!(kind, "extend-type" | "extend-protocol" | "extend") {
         return None;
@@ -582,7 +557,7 @@ fn fn_signature(rest: &[Node<'_>], src: &str) -> String {
         .iter()
         .filter(|n| n.kind() == "list_lit")
         .filter_map(|n| {
-            forms(**n, src)
+            clj_forms(**n, src)
                 .first()
                 .filter(|v| v.kind() == "vec_lit")
                 .map(|v| normalize_ws(node_text(*v, src)))
@@ -786,7 +761,7 @@ pub fn render_repo_context(
     let mut dependents: BTreeMap<&str, usize> = BTreeMap::new();
     for f in &intel.files {
         for r in &f.requires {
-            if r.ns != f.ns_name && all_ns.contains(r.ns.as_str()) {
+            if !r.alias_only && r.ns != f.ns_name && all_ns.contains(r.ns.as_str()) {
                 *dependents.entry(r.ns.as_str()).or_default() += 1;
             }
         }
@@ -1009,7 +984,7 @@ fn collect_symbols<'a>(node: Node<'a>, src: &'a str, out: &mut Vec<&'a str>) {
         "str_lit" | "num_lit" | "char_lit" | "nil_lit" | "bool_lit" | "regex_lit" | "comment"
         | "dis_expr" | "kwd_lit" | "quoting_lit" => {}
         _ => {
-            for c in forms(node, src) {
+            for c in clj_forms(node, src) {
                 collect_symbols(c, src, out);
             }
         }
@@ -1046,11 +1021,11 @@ const FN_LIKE: &[&str] = &[
 /// binding (even-position) side of `let`-like vectors.
 fn collect_bound_symbols<'a>(node: Node<'a>, src: &'a str, out: &mut BTreeSet<&'a str>) {
     if matches!(node.kind(), "list_lit" | "anon_fn_lit") {
-        let items = forms(node, src);
+        let items = clj_forms(node, src);
         match head_short(&items, src) {
             Some(h) if LET_LIKE.contains(&h) => {
                 if let Some(v) = items.get(1).filter(|v| v.kind() == "vec_lit") {
-                    for (i, b) in forms(*v, src).into_iter().enumerate() {
+                    for (i, b) in clj_forms(*v, src).into_iter().enumerate() {
                         if i % 2 == 0 {
                             let mut syms = Vec::new();
                             collect_symbols(b, src, &mut syms);
@@ -1064,7 +1039,7 @@ fn collect_bound_symbols<'a>(node: Node<'a>, src: &'a str, out: &mut BTreeSet<&'
                 for it in &items[1..] {
                     let params = match it.kind() {
                         "vec_lit" => Some(*it),
-                        "list_lit" => forms(*it, src)
+                        "list_lit" => clj_forms(*it, src)
                             .first()
                             .copied()
                             .filter(|v| v.kind() == "vec_lit"),
@@ -1086,7 +1061,7 @@ fn collect_bound_symbols<'a>(node: Node<'a>, src: &'a str, out: &mut BTreeSet<&'
     ) {
         return;
     }
-    for c in forms(node, src) {
+    for c in clj_forms(node, src) {
         collect_bound_symbols(c, src, out);
     }
 }
@@ -1126,14 +1101,15 @@ fn symbol_candidates(file: &FileIntel, sym: &str) -> Vec<(String, String)> {
     match ns_part {
         Some(a) => vec![(file.resolve_alias(a), name.to_string())],
         None => {
-            if let Some(ns) = file.refers.get(name) {
-                return vec![(ns.clone(), name.to_string())];
+            if let Some(target) = file.refers.get(name) {
+                return vec![target.clone()];
             }
             let mut out = vec![(file.ns_name.clone(), name.to_string())];
             out.extend(
-                file.refer_all
+                file.requires
                     .iter()
-                    .map(|ns| (ns.clone(), name.to_string())),
+                    .filter(|spec| spec.refer_all && !spec.rename.contains_key(name))
+                    .map(|spec| (spec.ns.clone(), name.to_string())),
             );
             out
         }
@@ -1466,7 +1442,7 @@ impl<'a> Linker<'a> {
             key,
             hits: Vec::new(),
         };
-        for form in forms(tree.root_node(), src) {
+        for form in clj_forms(tree.root_node(), src) {
             walker.visit(form, Ctx::Normal, &mut Vec::new());
         }
         let mut seen = BTreeSet::new();
@@ -1512,6 +1488,21 @@ fn target_keys(d: &RichDef) -> Vec<(String, String)> {
     keys
 }
 
+/// Source spellings to check before parsing potential references.
+fn reference_spellings<'a>(
+    file: &'a FileIntel,
+    keys: &'a BTreeSet<(String, String)>,
+) -> BTreeSet<&'a str> {
+    let mut names: BTreeSet<_> = keys.iter().map(|(_, name)| name.as_str()).collect();
+    names.extend(
+        file.refers
+            .iter()
+            .filter(|(_, target)| keys.contains(*target))
+            .map(|(local, _)| local.as_str()),
+    );
+    names
+}
+
 /// Non-test callers of each node across all files: alias/`:refer`-resolved call sites,
 /// `defmethod`s of a `defmulti`, and `defrecord`/`deftype`/`extend-*` protocol impls.
 fn slice_callers<'a>(
@@ -1520,11 +1511,12 @@ fn slice_callers<'a>(
     linker: &mut Linker<'a>,
 ) -> Vec<Vec<String>> {
     let keys: Vec<Vec<(String, String)>> = nodes.iter().map(|d| target_keys(d)).collect();
-    let names: BTreeSet<String> = keys.iter().flatten().map(|(_, n)| n.clone()).collect();
+    let all_keys = keys.iter().flatten().cloned().collect();
     let mut out = vec![Vec::new(); nodes.len()];
     for f in intel.files.iter().filter(|f| !f.is_test) {
+        let names = reference_spellings(f, &all_keys);
         for c in f.defs.iter().chain(f.impls.iter()) {
-            if is_test_kind(c) || !names.iter().any(|n| c.source.contains(n.as_str())) {
+            if is_test_kind(c) || !names.iter().any(|name| c.source.contains(name)) {
                 continue;
             }
             let refs = linker.referenced_keys(c);
@@ -2124,8 +2116,9 @@ pub fn slice_in(intel: &ProjectIntel, opts: &SliceOptions) -> Result<SliceReport
             let counterpart = seed_ns
                 .iter()
                 .any(|ns| f.ns_name == format!("{ns}-test") || f.ns_name == format!("{ns}-tests"));
+            let names = reference_spellings(f, &seed_keys);
             for d in f.defs.iter().filter(|d| is_test_kind(d)) {
-                let mentions = seed_keys.iter().any(|(_, n)| d.source.contains(n.as_str()));
+                let mentions = names.iter().any(|name| d.source.contains(name));
                 let refs = mentions && {
                     let keys = linker.referenced_keys(d);
                     seed_keys.iter().any(|k| keys.contains(k))
@@ -2563,7 +2556,7 @@ impl<'a> KeyWalker<'a, '_> {
         ctx_of: impl Fn(usize, Node<'a>) -> Ctx,
         path: &mut Vec<KFrame<'a>>,
     ) {
-        let items = forms(node, self.src);
+        let items = clj_forms(node, self.src);
         let len = items.len();
         for (i, child) in items.into_iter().enumerate() {
             path.push(KFrame {
@@ -2609,7 +2602,7 @@ impl<'a> KeyWalker<'a, '_> {
             ),
             "vec_lit" if ctx == Ctx::ForVec => {
                 let src = self.src;
-                let items = forms(node, src);
+                let items = clj_forms(node, src);
                 let mut ctxs = Vec::with_capacity(items.len());
                 let mut i = 0;
                 while i < items.len() {
@@ -2635,7 +2628,7 @@ impl<'a> KeyWalker<'a, '_> {
 
     fn visit_list(&mut self, node: Node<'a>, ctx: Ctx, path: &mut Vec<KFrame<'a>>) {
         let src = self.src;
-        let items = forms(node, src);
+        let items = clj_forms(node, src);
         let len = items.len();
         let head = if node.kind() == "list_lit" {
             head_short(&items, src)
@@ -2700,7 +2693,7 @@ impl<'a> KeyWalker<'a, '_> {
     /// `{:keys [k ...]}`, `{:ns/keys [k]}`, `{::keys [k]}`, `{local :k}` binding maps.
     fn destructure(&mut self, node: Node<'a>, path: &mut Vec<KFrame<'a>>) {
         let src = self.src;
-        let items = forms(node, src);
+        let items = clj_forms(node, src);
         for pair in items.chunks(2) {
             let [k, v] = pair else {
                 self.visit(pair[0], Ctx::Binding, path);
@@ -2729,7 +2722,7 @@ impl<'a> KeyWalker<'a, '_> {
                 (true, None) => Some(self.intel.ns_name.clone()),
                 (false, p) => p.map(str::to_string),
             };
-            for e in forms(*v, src) {
+            for e in clj_forms(*v, src) {
                 let matched = if let Some(t) = keyword_text(e, src) {
                     keyword_matches(t, self.intel, self.key)
                 } else if let Some(t) = symbol_text(e, src) {
@@ -3110,7 +3103,12 @@ pub fn hub_namespaces(project_dir: &Path, cfg: &ProjectConfig, limit: usize) -> 
         .collect();
     let mut indegree: BTreeMap<&str, usize> = BTreeMap::new();
     for f in &intels {
-        let reqs: BTreeSet<&str> = f.requires.iter().map(|r| r.ns.as_str()).collect();
+        let reqs: BTreeSet<&str> = f
+            .requires
+            .iter()
+            .filter(|r| !r.alias_only)
+            .map(|r| r.ns.as_str())
+            .collect();
         for r in reqs {
             if r != f.ns_name && candidates.contains(r) {
                 *indegree.entry(r).or_default() += 1;
