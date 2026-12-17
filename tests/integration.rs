@@ -4002,9 +4002,16 @@ fn end_to_end_live_parallel_run_namespaces_all_and_lazy_reload() {
     let t = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{t}");
     assert!(t.contains("STATUS: OK"), "{t}");
+    let reload_line = t
+        .lines()
+        .find(|l| l.starts_with("reload\tok\t"))
+        .unwrap_or_else(|| panic!("missing reload ok line:\n{t}"));
+    for ns in ["demo.a", "demo.a-test", "demo.b-test", "demo.c-test"] {
+        assert!(reload_line.contains(ns), "missing {ns} in:\n{t}");
+    }
     assert!(
-        t.contains("reload\tok\t") && t.contains("demo.a-test, demo.b-test, demo.c-test"),
-        "{t}"
+        reload_line.find("demo.a,").unwrap() < reload_line.find("demo.a-test").unwrap(),
+        "source dep demo.a must reload before demo.a-test:\n{t}"
     );
 }
 
@@ -4467,4 +4474,311 @@ fn end_to_end_live_stale_protocol_failure_recycles_managed_jvm_once() {
         "{j}"
     );
     assert_ne!(j["Session"]["Pid"].as_u64().unwrap(), pid, "{j}");
+}
+
+#[test]
+fn planner_topo_sort_subset_orders_dependencies_and_detects_cycles() {
+    use cljember::planner::{PlanError, topo_sort_subset};
+
+    let all: BTreeSet<String> = ["app.base", "app.foo", "app.foo-test", "app.unrelated"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    deps.insert("app.foo".into(), ["app.base".into()].into_iter().collect());
+    deps.insert(
+        "app.foo-test".into(),
+        ["app.foo".into()].into_iter().collect(),
+    );
+
+    let subset: BTreeSet<String> = ["app.foo-test", "app.base", "app.foo", "external.lib"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let order = topo_sort_subset(&all, &deps, &subset).unwrap();
+    assert_eq!(order, vec!["app.base", "app.foo", "app.foo-test"]);
+
+    let mut cyc_deps = deps.clone();
+    cyc_deps.insert("app.base".into(), ["app.foo".into()].into_iter().collect());
+    let err = topo_sort_subset(&all, &cyc_deps, &subset).unwrap_err();
+    assert!(matches!(err, PlanError::CycleDetected { .. }), "{err:?}");
+}
+
+#[test]
+fn end_to_end_live_run_namespaces_reloads_changed_source_deps_and_force_reload() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let _guard = StopGuard {
+        bin,
+        runtime: runtime.path(),
+        pdir,
+    };
+    let run_json = |args: &[&str]| {
+        let out = Command::new(bin)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .args(args)
+            .arg("--project-dir")
+            .arg(pdir)
+            .output()
+            .unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "bad json ({e}) for {args:?}:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code(), j)
+    };
+    let run_table = |args: &[&str]| {
+        let out = Command::new(bin)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .args(args)
+            .arg("--project-dir")
+            .arg(pdir)
+            .args(["--output", "table"])
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+
+    fs::create_dir_all(root.join("src/app")).unwrap();
+    fs::create_dir_all(root.join("test/app")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/app/base.clj"),
+        "(ns app.base)\n(defn v [] 1)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/app/foo.clj"),
+        "(ns app.foo (:require [app.base :as base]))\n(def captured (base/v))\n(defn update! [a b c] (+ a b c))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/app/foo_test.clj"),
+        "(ns app.foo-test (:require [clojure.test :refer [deftest is]] [app.base :as base] [app.foo :as foo]))\n(deftest update-test (is (= 6 (foo/update! 1 2 3))) (is (= (base/v) foo/captured)))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/app/other_test.clj"),
+        "(ns app.other-test (:require [clojure.test :refer [deftest is]] [app.foo :as foo]))\n(deftest other-test (is (= 1 foo/captured)))\n",
+    )
+    .unwrap();
+    init_git_repo(root);
+
+    // Boot a warm nREPL and connect to it as an external (--port) session.
+    let (code, j) = run_json(&["repl", "warm-up", "--wait", "--timeout-ms", "120000"]);
+    assert_eq!(code, Some(0), "{j}");
+    let port = j["Port"].as_u64().unwrap().to_string();
+
+    // 1. Initial run loads app.base, app.foo, app.foo-test into the external nREPL.
+    let (code, j) = run_json(&[
+        "test",
+        "run-namespaces",
+        "--port",
+        &port,
+        "--namespaces",
+        "app.foo-test",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(j["TotalPass"], 2, "{j}");
+
+    // 2. Issue #9 core case: edit source arity (3 -> 4 args) and test; external run-namespaces
+    //    must reload app.foo BEFORE app.foo-test and report Changed/Reloaded accurately.
+    fs::write(
+        root.join("src/app/foo.clj"),
+        "(ns app.foo (:require [app.base :as base]))\n(def captured (base/v))\n(defn update! [a b c d] (+ a b c d))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/app/foo_test.clj"),
+        "(ns app.foo-test (:require [clojure.test :refer [deftest is]] [app.base :as base] [app.foo :as foo]))\n(deftest update-test (is (= 10 (foo/update! 1 2 3 4))) (is (= (base/v) foo/captured)))\n",
+    )
+    .unwrap();
+    let (code, j) = run_json(&[
+        "test",
+        "run-namespaces",
+        "--port",
+        &port,
+        "--namespaces",
+        "app.foo-test",
+    ]);
+    assert_eq!(code, Some(0), "changed source must reload before test: {j}");
+    assert_eq!(
+        j["ChangedNamespaces"],
+        serde_json::json!(["app.foo", "app.foo-test"]),
+        "{j}"
+    );
+    assert_eq!(
+        j["ReloadedNamespaces"],
+        serde_json::json!(["app.foo", "app.foo-test"]),
+        "{j}"
+    );
+    let (code, table) = run_table(&[
+        "test",
+        "run-namespaces",
+        "--port",
+        &port,
+        "--namespaces",
+        "app.foo-test",
+    ]);
+    assert_eq!(code, Some(0), "{table}");
+    assert!(
+        table.contains("Changed: 2 ns | Reloaded: 2 ns"),
+        "table summary should reflect changed & reloaded counts:\n{table}"
+    );
+
+    // 3. Transitive source edit: commit, then edit ONLY app.base. Running app.foo-test on --port
+    //    must reload app.base -> app.foo -> app.foo-test in topological order (so foo/captured updates).
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "--no-verify", "-m", "4-arg update"]);
+    fs::write(
+        root.join("src/app/base.clj"),
+        "(ns app.base)\n(defn v [] 2)\n",
+    )
+    .unwrap();
+    let (code, j) = run_json(&[
+        "test",
+        "run-namespaces",
+        "--port",
+        &port,
+        "--namespaces",
+        "app.foo-test",
+    ]);
+    assert_eq!(code, Some(0), "transitive dep must reload in order: {j}");
+    assert_eq!(
+        j["ChangedNamespaces"],
+        serde_json::json!(["app.base"]),
+        "{j}"
+    );
+    assert_eq!(
+        j["ReloadedNamespaces"],
+        serde_json::json!(["app.base", "app.foo", "app.foo-test"]),
+        "{j}"
+    );
+
+    // 4. --force-reload on external (--port) session reloads target AND its source deps even when
+    //    git is clean. Corrupt app.foo/update! in memory to prove app.foo is reloaded from disk.
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "--no-verify", "-m", "base v2"]);
+    let (code, j) = run_json(&[
+        "repl",
+        "eval-code",
+        "--port",
+        &port,
+        "--code",
+        "(alter-var-root #'app.foo/update! (constantly (fn [& _] -1)))",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    let (code, j) = run_json(&[
+        "test",
+        "run-namespaces",
+        "--port",
+        &port,
+        "--namespaces",
+        "app.foo-test",
+        "--force-reload",
+    ]);
+    assert_eq!(
+        code,
+        Some(0),
+        "--force-reload must reload source deps of target: {j}"
+    );
+    assert_eq!(
+        j["ReloadedNamespaces"],
+        serde_json::json!(["app.base", "app.foo", "app.foo-test"]),
+        "{j}"
+    );
+
+    // 5. Managed session: baseline sync, corrupt app.foo/update! in memory, then --force-reload
+    //    reloads source deps in topological order; editing app.foo reports ChangedNamespaces.
+    let (code, j) = run_json(&["test", "run-namespaces", "--namespaces", "app.foo-test"]);
+    assert_eq!(code, Some(0), "{j}");
+    let (code, j) = run_json(&[
+        "repl",
+        "eval-code",
+        "--code",
+        "(alter-var-root #'app.foo/update! (constantly (fn [& _] -1)))",
+    ]);
+    assert_eq!(code, Some(0), "{j}");
+    let (code, j) = run_json(&[
+        "test",
+        "run-namespaces",
+        "--namespaces",
+        "app.foo-test",
+        "--force-reload",
+    ]);
+    assert_eq!(
+        code,
+        Some(0),
+        "managed --force-reload must reload source deps: {j}"
+    );
+    assert_eq!(
+        j["ReloadedNamespaces"],
+        serde_json::json!(["app.base", "app.foo", "app.foo-test"]),
+        "{j}"
+    );
+    fs::write(
+        root.join("src/app/foo.clj"),
+        "(ns app.foo (:require [app.base :as base]))\n(def captured (base/v))\n(defn update! [a b c d] (+ a b c d 0))\n",
+    )
+    .unwrap();
+    let (code, j) = run_json(&["test", "run-namespaces", "--namespaces", "app.foo-test"]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(
+        j["ChangedNamespaces"],
+        serde_json::json!(["app.foo"]),
+        "{j}"
+    );
+    assert_eq!(
+        j["ChangedFiles"],
+        serde_json::json!(["src/app/foo.clj"]),
+        "{j}"
+    );
+
+    // 6. Non-git directory with --port: still reloads loaded source deps in topological order.
+    fs::remove_dir_all(root.join(".git")).unwrap();
+    fs::write(
+        root.join("src/app/foo.clj"),
+        "(ns app.foo (:require [app.base :as base]))\n(def captured (base/v))\n(defn update! [a b c d e] (+ a b c d e))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/app/foo_test.clj"),
+        "(ns app.foo-test (:require [clojure.test :refer [deftest is]] [app.base :as base] [app.foo :as foo]))\n(deftest update-test (is (= 15 (foo/update! 1 2 3 4 5))) (is (= (base/v) foo/captured)))\n",
+    )
+    .unwrap();
+    let (code, j) = run_json(&[
+        "test",
+        "run-namespaces",
+        "--port",
+        &port,
+        "--namespaces",
+        "app.foo-test",
+    ]);
+    assert_eq!(
+        code,
+        Some(0),
+        "non-git --port run-namespaces must reload loaded source deps: {j}"
+    );
+    assert_eq!(j["TotalPass"], 2, "{j}");
 }

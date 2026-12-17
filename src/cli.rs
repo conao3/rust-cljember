@@ -227,7 +227,7 @@ pub struct RunNamespacesArgs {
     #[arg(long, num_args = 1..)]
     pub aliases: Vec<String>,
 
-    /// Force `:reload` of the target namespaces even when their files are unchanged
+    /// Force `:reload` of the target namespaces and their project dependencies in dependency order
     #[arg(long, default_value_t = false)]
     pub force_reload: bool,
 

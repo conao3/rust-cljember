@@ -14,7 +14,7 @@ use crate::daemon::{
 };
 use crate::deps_edn::{ProjectConfig, resolve_project_config};
 use crate::ns_graph::{AstDiff, DefInfo, ProjectNsGraph, diff_defs, scan_project_graph};
-use crate::planner::{PlanError, plan_reload};
+use crate::planner::{PlanError, plan_reload, topo_sort_subset};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -149,8 +149,8 @@ pub struct RunNamespacesOptions {
     /// Test namespaces skipped by `all`.
     pub exclude_namespaces: Vec<String>,
     pub explicit_aliases: Vec<String>,
-    /// Force `:reload` of the target namespaces even when unchanged (always done for unmanaged
-    /// sessions, whose loaded state cannot be tracked).
+    /// Force `:reload` of the target namespaces and their project dependencies in dependency
+    /// order even when unchanged.
     pub force_reload: bool,
     pub fresh_session: bool,
     pub port_override: Option<u16>,
@@ -457,7 +457,6 @@ fn open_eval_session(
             graph,
             &sync.diff,
             &cfg.active_paths,
-            None,
             max_bytes,
         )?,
         _ => StaleReload::default(),
@@ -1071,49 +1070,46 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
     let closure = graph.as_ref().map(|g| forward_closure(g, &namespaces));
     let mut client = NreplClient::connect(session.port, Duration::from_millis(opts.timeout_ms))?;
     await_preload(&mut client, opts.timeout_ms, &mut warnings)?;
-    let t_sync = Instant::now();
-    // Only files whose content changed since the last sync (plus their loaded reverse
-    // dependents) reload; unchanged targets are never force-reloaded, and the runner requires
-    // targets the JVM has not loaded yet.
-    let stale = match (&sync, &graph) {
-        (Some(sync), Some(graph)) => reload_stale_tree(
-            &mut client,
-            state_opt.as_ref(),
-            graph,
-            &sync.diff,
-            &cfg.active_paths,
-            closure.as_ref(),
-            opts.max_bytes,
-        )?,
-        _ => StaleReload::default(),
-    };
-    let sync_ms = t_sync.elapsed().as_millis() as u64;
-    let mut reload_list = stale.reloaded;
-    // Unmanaged (external/discovered) sessions keep no workspace hashes: force-reload targets.
-    let force = opts.force_reload || sync.is_none() || graph.is_none();
-    let (reload_ms, reload_err) = if stale.error.is_some() {
-        (0, stale.error)
-    } else if force {
-        let res = reload_via_nrepl(
-            &mut client,
-            &[],
-            &[],
-            &[],
-            &explicit_set,
-            &namespaces,
-            &namespaces,
-            opts.max_bytes,
-        )?;
-        for ns in &namespaces {
-            if !reload_list.contains(ns) {
-                reload_list.push(ns.clone());
-            }
-        }
-        res
-    } else {
-        (0, None)
-    };
-    let reload_ms = reload_ms + sync_ms;
+    let reload = plan_and_reload_namespaces(
+        &mut client,
+        &opts.project_dir,
+        &cfg.active_paths,
+        state_opt.as_ref(),
+        graph.as_ref(),
+        sync.as_ref(),
+        &namespaces,
+        &explicit_set,
+        closure.as_ref(),
+        opts.force_reload,
+        opts.max_bytes,
+    )?;
+    if reload.cycle_detected {
+        return Ok(RunChangedReport {
+            status: "CYCLE_DETECTED".to_string(),
+            session,
+            changed_files: reload.changed_files,
+            changed_namespaces: reload.changed_namespaces,
+            reloaded_namespaces: Vec::new(),
+            unmapped_symbols: Vec::new(),
+            affected_test_namespaces: namespaces,
+            direct_test_namespaces: Vec::new(),
+            skipped_test_namespaces: Vec::new(),
+            reload_duration_ms: reload.reload_ms,
+            test_duration_ms: 0,
+            total_tests: 0,
+            total_pass: 0,
+            total_fail: 0,
+            total_error: 0,
+            test_results: Vec::new(),
+            lint: None,
+            warnings,
+            error_message: reload.error,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        });
+    }
+    let reload_list = reload.reloaded_namespaces;
+    let reload_ms = reload.reload_ms;
+    let reload_err = reload.error;
     let t_test = Instant::now();
     let mut test_results = if reload_err.is_some() {
         Vec::new()
@@ -1147,7 +1143,7 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
         && let (Some(sync), Some(graph), Some(st), Some(closure)) =
             (sync, &graph, state_opt.as_mut(), &closure)
     {
-        st.dirty_test_ns = next_dirty_tests(&st.dirty_test_ns, &stale.deferred, closure, graph);
+        st.dirty_test_ns = next_dirty_tests(&st.dirty_test_ns, &reload.deferred, closure, graph);
         record_sync(st, graph, sync.curr_hashes, sync.curr_head);
         let _ = save_state(&state_path, st);
     }
@@ -1171,10 +1167,10 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
     Ok(RunChangedReport {
         status: status.to_string(),
         session,
-        changed_files: Vec::new(),
-        changed_namespaces: Vec::new(),
+        changed_files: reload.changed_files,
+        changed_namespaces: reload.changed_namespaces,
         reloaded_namespaces: reload_list,
-        unmapped_symbols: Vec::new(),
+        unmapped_symbols: reload.unmapped_symbols,
         affected_test_namespaces: namespaces,
         direct_test_namespaces: Vec::new(),
         skipped_test_namespaces: Vec::new(),
@@ -1190,6 +1186,357 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
         error_message: reload_err,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })
+}
+
+struct NamespacesReloadOutcome {
+    changed_files: Vec<String>,
+    changed_namespaces: Vec<String>,
+    reloaded_namespaces: Vec<String>,
+    unmapped_symbols: Vec<String>,
+    deferred: BTreeSet<String>,
+    reload_ms: u64,
+    error: Option<String>,
+    cycle_detected: bool,
+}
+
+fn cycle_outcome(
+    changed_files: Vec<String>,
+    changed_namespaces: Vec<String>,
+    namespaces: &[String],
+    reload_ms: u64,
+) -> NamespacesReloadOutcome {
+    NamespacesReloadOutcome {
+        changed_files,
+        changed_namespaces,
+        reloaded_namespaces: Vec::new(),
+        unmapped_symbols: Vec::new(),
+        deferred: BTreeSet::new(),
+        reload_ms,
+        error: Some(format!(
+            "Namespace dependency cycle detected among: {}",
+            namespaces.join(", ")
+        )),
+        cycle_detected: true,
+    }
+}
+
+fn append_untracked_targets(order: &mut Vec<String>, namespaces: &[String]) {
+    for ns in namespaces {
+        if !order.contains(ns) {
+            order.push(ns.clone());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_and_reload_namespaces(
+    client: &mut NreplClient,
+    project_dir: &Path,
+    active_paths: &[String],
+    state_opt: Option<&ManagedSessionState>,
+    graph: Option<&ProjectNsGraph>,
+    sync: Option<&WorkspaceSync>,
+    namespaces: &[String],
+    explicit_set: &BTreeSet<String>,
+    closure: Option<&BTreeSet<String>>,
+    force_reload: bool,
+    max_bytes: usize,
+) -> Result<NamespacesReloadOutcome, String> {
+    let t_reload = Instant::now();
+    let Some(graph) = graph else {
+        let (reload_ms, error) = reload_via_nrepl(
+            client,
+            &[],
+            &[],
+            &[],
+            explicit_set,
+            namespaces,
+            namespaces,
+            max_bytes,
+        )?;
+        return Ok(NamespacesReloadOutcome {
+            changed_files: Vec::new(),
+            changed_namespaces: Vec::new(),
+            reloaded_namespaces: namespaces.to_vec(),
+            unmapped_symbols: Vec::new(),
+            deferred: BTreeSet::new(),
+            reload_ms,
+            error,
+            cycle_detected: false,
+        });
+    };
+
+    let closure_set = closure.expect("closure is always computed when graph is Some");
+    let closure_in_project: BTreeSet<String> = closure_set
+        .intersection(&graph.all_namespaces)
+        .cloned()
+        .collect();
+
+    if let Some(sync) = sync {
+        // Managed session: file hashes track exact changes since the last sync.
+        let changed_files = sync.diff.changed_files.clone();
+        let mut stale_ns = namespaces_for_files(graph, &sync.diff.changed_files);
+        let (removed_ns, deleted_dependents) = collect_removed_and_dependents(
+            state_opt,
+            graph,
+            &sync.diff.deleted_files,
+            active_paths,
+        );
+        stale_ns.extend(deleted_dependents);
+        let changed_namespaces: Vec<String> = stale_ns.iter().cloned().collect();
+        let dirty: BTreeSet<String> = state_opt
+            .map(|st| {
+                st.dirty_test_ns
+                    .iter()
+                    .filter(|ns| graph.all_namespaces.contains(*ns) && closure_set.contains(*ns))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        stale_ns.extend(dirty);
+
+        let mut unmap_pairs = Vec::new();
+        let mut remove_methods = Vec::new();
+        if let Some(st) = state_opt {
+            for ns in &stale_ns {
+                if let Some(d) = ns_ast_diff(st, graph, ns) {
+                    unmap_pairs.extend(d.unmap_syms.into_iter().map(|sym| (ns.clone(), sym)));
+                    remove_methods.extend(
+                        d.remove_methods
+                            .into_iter()
+                            .map(|(sym, dispatch)| (ns.clone(), sym, dispatch)),
+                    );
+                }
+            }
+        }
+
+        let (stale_order, deferred) = if !stale_ns.is_empty() {
+            let plan = match plan_reload(
+                &graph.all_namespaces,
+                &graph.deps,
+                &graph.test_namespaces,
+                &stale_ns,
+            ) {
+                Ok(p) => p,
+                Err(PlanError::CycleDetected { namespaces }) => {
+                    return Ok(cycle_outcome(
+                        changed_files,
+                        changed_namespaces,
+                        &namespaces,
+                        t_reload.elapsed().as_millis() as u64,
+                    ));
+                }
+            };
+            split_deferred_tests(graph, plan.reload_order, Some(closure_set))
+        } else {
+            (Vec::new(), BTreeSet::new())
+        };
+        unmap_pairs.retain(|(ns, _)| !deferred.contains(ns));
+        remove_methods.retain(|(ns, _, _)| !deferred.contains(ns));
+
+        let (reload_order, force_set) = if force_reload {
+            let mut combined: BTreeSet<String> = stale_order.into_iter().collect();
+            combined.extend(closure_in_project.iter().cloned());
+            let mut order = match topo_sort_subset(&graph.all_namespaces, &graph.deps, &combined) {
+                Ok(o) => o,
+                Err(PlanError::CycleDetected { namespaces }) => {
+                    return Ok(cycle_outcome(
+                        changed_files,
+                        changed_namespaces,
+                        &namespaces,
+                        t_reload.elapsed().as_millis() as u64,
+                    ));
+                }
+            };
+            append_untracked_targets(&mut order, namespaces);
+            let mut force_set = closure_in_project;
+            force_set.extend(explicit_set.iter().cloned());
+            (order, force_set)
+        } else {
+            (stale_order, BTreeSet::new())
+        };
+
+        let (_, error) = reload_via_nrepl(
+            client,
+            &removed_ns,
+            &unmap_pairs,
+            &remove_methods,
+            &force_set,
+            &reload_order,
+            &[],
+            max_bytes,
+        )?;
+        let unmapped_symbols = unmap_pairs
+            .into_iter()
+            .map(|(ns, sym)| format!("{ns}/{sym}"))
+            .collect();
+        return Ok(NamespacesReloadOutcome {
+            changed_files,
+            changed_namespaces,
+            reloaded_namespaces: reload_order,
+            unmapped_symbols,
+            deferred,
+            reload_ms: t_reload.elapsed().as_millis() as u64,
+            error,
+            cycle_detected: false,
+        });
+    }
+
+    // Unmanaged (external --port or discovered .nrepl-port) session:
+    // detect changed source namespaces via git and reload them (plus intermediates) in
+    // topological dependency order before the requested test namespaces.
+    match detect_git_changed_files(project_dir) {
+        Ok((git_changed, git_deleted)) => {
+            let mut all_changed_ns = namespaces_for_files(graph, &git_changed);
+            let (removed_ns, deleted_dependents) =
+                collect_removed_and_dependents(state_opt, graph, &git_deleted, active_paths);
+            all_changed_ns.extend(deleted_dependents);
+
+            let changed_in_closure: BTreeSet<String> =
+                all_changed_ns.intersection(closure_set).cloned().collect();
+            let changed_namespaces: Vec<String> = changed_in_closure.iter().cloned().collect();
+            let changed_files: Vec<String> = git_changed
+                .into_iter()
+                .filter(|rel| {
+                    let norm = rel.trim_start_matches("./").replace('\\', "/");
+                    graph
+                        .ns_by_rel_path
+                        .get(&norm)
+                        .is_some_and(|ns| changed_in_closure.contains(ns))
+                })
+                .collect();
+
+            let affected_in_closure = if !changed_in_closure.is_empty() {
+                match plan_reload(
+                    &closure_in_project,
+                    &graph.deps,
+                    &graph.test_namespaces,
+                    &changed_in_closure,
+                ) {
+                    Ok(p) => p.reload_order,
+                    Err(PlanError::CycleDetected { namespaces }) => {
+                        return Ok(cycle_outcome(
+                            changed_files,
+                            changed_namespaces,
+                            &namespaces,
+                            t_reload.elapsed().as_millis() as u64,
+                        ));
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+
+            let mut unmap_pairs = Vec::new();
+            let mut remove_methods = Vec::new();
+            if let Some(st) = state_opt {
+                for ns in &changed_in_closure {
+                    if let Some(d) = ns_ast_diff(st, graph, ns) {
+                        unmap_pairs.extend(d.unmap_syms.into_iter().map(|sym| (ns.clone(), sym)));
+                        remove_methods.extend(
+                            d.remove_methods
+                                .into_iter()
+                                .map(|(sym, dispatch)| (ns.clone(), sym, dispatch)),
+                        );
+                    }
+                }
+            }
+
+            let combined: BTreeSet<String> = if force_reload {
+                closure_in_project.clone()
+            } else {
+                let mut set: BTreeSet<String> = affected_in_closure.into_iter().collect();
+                for ns in explicit_set {
+                    if graph.all_namespaces.contains(ns) {
+                        set.insert(ns.clone());
+                    }
+                }
+                set
+            };
+            let mut reload_order =
+                match topo_sort_subset(&graph.all_namespaces, &graph.deps, &combined) {
+                    Ok(o) => o,
+                    Err(PlanError::CycleDetected { namespaces }) => {
+                        return Ok(cycle_outcome(
+                            changed_files,
+                            changed_namespaces,
+                            &namespaces,
+                            t_reload.elapsed().as_millis() as u64,
+                        ));
+                    }
+                };
+            append_untracked_targets(&mut reload_order, namespaces);
+            let mut force_set = combined;
+            force_set.extend(explicit_set.iter().cloned());
+
+            let (_, error) = reload_via_nrepl(
+                client,
+                &removed_ns,
+                &unmap_pairs,
+                &remove_methods,
+                &force_set,
+                &reload_order,
+                &[],
+                max_bytes,
+            )?;
+            let unmapped_symbols = unmap_pairs
+                .into_iter()
+                .map(|(ns, sym)| format!("{ns}/{sym}"))
+                .collect();
+            Ok(NamespacesReloadOutcome {
+                changed_files,
+                changed_namespaces,
+                reloaded_namespaces: reload_order,
+                unmapped_symbols,
+                deferred: BTreeSet::new(),
+                reload_ms: t_reload.elapsed().as_millis() as u64,
+                error,
+                cycle_detected: false,
+            })
+        }
+        Err(_) => {
+            // Outside a git repository with an unmanaged session: we have neither file hashes
+            // nor git status, so reload project dependencies in the forward closure (guarded by
+            // `find-ns` unless `--force-reload` is set) before reloading the target namespaces.
+            let mut reload_order =
+                match topo_sort_subset(&graph.all_namespaces, &graph.deps, &closure_in_project) {
+                    Ok(o) => o,
+                    Err(PlanError::CycleDetected { namespaces }) => {
+                        return Ok(cycle_outcome(
+                            Vec::new(),
+                            Vec::new(),
+                            &namespaces,
+                            t_reload.elapsed().as_millis() as u64,
+                        ));
+                    }
+                };
+            append_untracked_targets(&mut reload_order, namespaces);
+            let mut force_set = explicit_set.clone();
+            if force_reload {
+                force_set.extend(closure_in_project);
+            }
+            let (_, error) = reload_via_nrepl(
+                client,
+                &[],
+                &[],
+                &[],
+                &force_set,
+                &reload_order,
+                &[],
+                max_bytes,
+            )?;
+            Ok(NamespacesReloadOutcome {
+                changed_files: Vec::new(),
+                changed_namespaces: Vec::new(),
+                reloaded_namespaces: reload_order,
+                unmapped_symbols: Vec::new(),
+                deferred: BTreeSet::new(),
+                reload_ms: t_reload.elapsed().as_millis() as u64,
+                error,
+                cycle_detected: false,
+            })
+        }
+    }
 }
 
 /// Whether `ns` has only a non-JVM (`.cljs` / `.cljd`) source file under the active paths.
@@ -1509,31 +1856,24 @@ struct StaleReload {
     reloaded: Vec<String>,
     /// Compile/load error or dependency cycle.
     error: Option<String>,
-    /// Stale test namespaces outside the run closure whose reload was deferred.
-    deferred: BTreeSet<String>,
 }
 
 /// Bring the warm JVM in line with files changed since the last sync: drop deleted namespaces
-/// and vars, then reload the reverse closure of the stale namespaces that are already loaded.
-/// With `closure` (the forward dependency closure of the tests about to run), stale test
-/// namespaces outside it are deferred and previously deferred ones inside it are flushed;
-/// `None` reloads (and flushes) everything.
+/// and vars, then reload the reverse closure of the stale namespaces (and any previously
+/// deferred test namespaces) that are already loaded.
 fn reload_stale_tree(
     client: &mut NreplClient,
     st: Option<&ManagedSessionState>,
     graph: &ProjectNsGraph,
     diff: &TreeSyncDiff,
     active_paths: &[String],
-    closure: Option<&BTreeSet<String>>,
     max_bytes: usize,
 ) -> Result<StaleReload, String> {
     let dirty: BTreeSet<String> = st
         .map(|st| {
             st.dirty_test_ns
                 .iter()
-                .filter(|ns| {
-                    graph.all_namespaces.contains(*ns) && closure.is_none_or(|c| c.contains(*ns))
-                })
+                .filter(|ns| graph.all_namespaces.contains(*ns))
                 .cloned()
                 .collect()
         })
@@ -1577,10 +1917,7 @@ fn reload_stale_tree(
             });
         }
     };
-    let (order, deferred) = split_deferred_tests(graph, plan.reload_order, closure);
-    // Deferred namespaces keep their vars until flushed; unmap only reloaded ones.
-    unmap_pairs.retain(|(ns, _)| !deferred.contains(ns));
-    remove_methods.retain(|(ns, _, _)| !deferred.contains(ns));
+    let order = plan.reload_order;
     // Empty `changed_ns` / test sets: every reload is guarded by `find-ns`, so namespaces the
     // JVM never loaded stay unloaded.
     let (_, error) = reload_via_nrepl(
@@ -1596,7 +1933,6 @@ fn reload_stale_tree(
     Ok(StaleReload {
         reloaded: order,
         error,
-        deferred,
     })
 }
 

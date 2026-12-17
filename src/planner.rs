@@ -610,3 +610,46 @@ pub fn plan_reload(
         affected_tests,
     })
 }
+
+/// Sort `subset` (restricted to `all_namespaces`) in topological dependency order
+/// (dependencies before dependents), using the Lean-verified `topo_sort`.
+pub fn topo_sort_subset(
+    all_namespaces: &BTreeSet<String>,
+    deps: &BTreeMap<String, BTreeSet<String>>,
+    subset: &BTreeSet<String>,
+) -> Result<Vec<String>, PlanError> {
+    let mut id_to_ns: Vec<String> = subset
+        .iter()
+        .filter(|ns| all_namespaces.contains(*ns))
+        .cloned()
+        .collect();
+    id_to_ns.sort();
+    let ns_to_id: BTreeMap<String, u64> = id_to_ns
+        .iter()
+        .enumerate()
+        .map(|(idx, ns)| (ns.clone(), idx as u64))
+        .collect();
+
+    let nodes: Vec<u64> = (0..id_to_ns.len() as u64).collect();
+    let mut edges: Vec<(u64, u64)> = Vec::new();
+    for (caller, reqs) in deps {
+        if let Some(&caller_id) = ns_to_id.get(caller) {
+            for dep in reqs {
+                if let Some(&dep_id) = ns_to_id.get(dep) {
+                    edges.push((caller_id, dep_id));
+                }
+            }
+        }
+    }
+
+    let Some(order_ids) = generated::topo_sort(nodes, edges) else {
+        return Err(PlanError::CycleDetected {
+            namespaces: id_to_ns,
+        });
+    };
+
+    Ok(order_ids
+        .into_iter()
+        .filter_map(|id| id_to_ns.get(id as usize).cloned())
+        .collect())
+}
