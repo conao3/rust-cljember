@@ -1,8 +1,8 @@
 # cljember development
 
 Use Rust edition 2024, clap derive, serde, serde_json, tree-sitter-clojure,
-flake-parts, treefmt-nix, leanfran, and leanassay. Keep code, tests, commits,
-and documentation in English. Default branch is `master`.
+flake-parts, treefmt-nix, leanfran, leankeel, and leanassay. Keep code, tests,
+commits, and documentation in English. Default branch is `master`.
 
 ## Architecture & Responsibilities
 
@@ -30,5 +30,8 @@ and documentation in English. Default branch is `master`.
 - Stage generated `lean/` and `.leanfran/cache/` files alongside Lean changes.
 - Run `nix develop --command cargo build` after editing embedded Lean to regenerate artifacts.
 - Run `nix develop --command make check` and `nix build` before committing.
+  `make check` builds the Lean proofs with `--wfail` and runs leankeel on
+  `lean/LeanRustGen/Embed` using `leankeel.toml`.
 - Run `nix develop --command make audit` after changing any Lean function or theorem.
+  The audit uses leanassay revision `bec28b8c18267608db23af7d22b989170011a2d2`.
 - Enable the pre-commit hook with `git config core.hooksPath .githooks`.

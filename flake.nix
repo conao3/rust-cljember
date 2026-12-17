@@ -7,6 +7,11 @@
     treefmt-nix.url = "github:numtide/treefmt-nix";
     leanfran.url = "github:conao3/lean-leanfran/38b96a4350d38eb51ec69a645f816be766859970";
     leanfran.inputs.nixpkgs.follows = "nixpkgs";
+    leankeel = {
+      url = "github:conao3/rust-leankeel/a5815bf6a1432902444e14514e26b9421ea0a1f0";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.leanfran.follows = "leanfran";
+    };
   };
 
   outputs =
@@ -46,6 +51,7 @@
               rustc
               rustfmt
               inputs.leanfran.packages.${system}.leanfran
+              inputs.leankeel.packages.${system}.default
             ];
             LEANFRAN_CLI = "${inputs.leanfran.packages.${system}.leanfran}/bin/leanfran";
             LEAN_SYSROOT = "${pkgs.lean4}";

@@ -288,9 +288,9 @@ Exit codes: `0` success, `252` CLI syntax error, `254` test/compile/lint/cycle f
 
 ## Verified Planner
 
-The dependency-closure and topological reload planner in [`src/planner.rs`](src/planner.rs) is specified and proved in Lean 4, generated into Rust with [leanfran](https://github.com/conao3/lean-leanfran), and mutation-tested with [leanassay](https://github.com/conao3/lean-leanassay):
+The dependency-closure and topological reload planner in [`src/planner.rs`](src/planner.rs) is specified and proved in Lean 4, generated into Rust with [leanfran](https://github.com/conao3/lean-leanfran), and mutation-tested with [leanassay](https://github.com/conao3/lean-leanassay/tree/bec28b8c18267608db23af7d22b989170011a2d2).
 
-- **21/21 mutants killed** (`0` holes, `0` untested) across `reverseClosure`, `affectedTests`, and `topoSort`.
+- **21/21 mutants killed** (`0` holes, `0` untested, `0` timeouts) across `reverseClosure`, `affectedTests`, and `topoSort`.
 - **Unit and live-JVM integration tests** covering Tree-sitter parsing, `.cljc` reader-conditional filtering (`:clj` / `:default`), `ns-unmap` of deleted vars and changed `defmulti`, Bencode transport, git transitions, and parallel `clojure.test` execution.
 
 ## Limits and Roadmap
@@ -310,5 +310,7 @@ nix develop --command make audit
 nix build
 git config core.hooksPath .githooks
 ```
+
+`make check` builds the Lean proofs with `--wfail` and runs leankeel on the extracted modules in `lean/LeanRustGen/Embed` using [leankeel.toml](leankeel.toml).
 
 Licensed under [Apache-2.0](LICENSE).

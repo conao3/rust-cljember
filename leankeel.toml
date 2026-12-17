@@ -1,0 +1,7 @@
+[rules]
+hasSorry = "deny"
+"leankeel.customAxiom" = "deny"
+"leankeel.nonStandardAxiom" = "deny"
+"leankeel.unsafeDecl" = "deny"
+"leankeel.externDecl" = "deny"
+"leankeel.implementedBy" = "deny"

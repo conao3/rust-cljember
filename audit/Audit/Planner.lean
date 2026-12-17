@@ -1,6 +1,10 @@
 import Assay
 import LeanRustGen.Embed.cljember.h04cbbc25b021b395.generated
 
-#assay generated.reverseClosure
-#assay generated.affectedTests
-#assay generated.topoSort
+open generated
+
+#assay reverseClosure using reverseClosure_subset_nodes reverseClosure_contains_changed
+  reverseClosure_closed_under_edges reverseClosure_monotone reverseClosure_empty_changed
+#assay affectedTests using affectedTests_mem_iff
+#assay topoSort using topoSort_mem_iff topoSort_length topoSort_respects_edges
+  topoSort_nil topoSort_singleton_no_loop topoSort_pair_order
