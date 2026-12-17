@@ -136,6 +136,8 @@ pub struct RunChangedOptions {
     pub max_bytes: usize,
     pub scope: TestScope,
     pub fail_fast: bool,
+    pub strip_ansi: bool,
+    pub full_trace: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +161,8 @@ pub struct RunNamespacesOptions {
     pub max_length: u64,
     pub max_depth: u64,
     pub max_bytes: usize,
+    pub strip_ansi: bool,
+    pub full_trace: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +178,7 @@ pub struct EvalOptions {
     pub max_length: u64,
     pub max_depth: u64,
     pub max_bytes: usize,
+    pub strip_ansi: bool,
 }
 
 /// Split affected test namespaces (order preserved) into direct tests — namespaces that are
@@ -628,6 +633,11 @@ fn execute_eval_once(opts: &EvalOptions) -> Result<EvalReport, String> {
         if let Some(st) = &state_opt {
             touch_activity(&st.touch_path);
         }
+        let err = if opts.strip_ansi {
+            strip_ansi(&err)
+        } else {
+            err
+        };
         return Ok(EvalReport {
             status: "COMPILE_ERROR".to_string(),
             session,
@@ -668,14 +678,28 @@ fn execute_eval_once(opts: &EvalOptions) -> Result<EvalReport, String> {
     } else {
         "OK"
     };
+    let stdout = if opts.strip_ansi {
+        strip_ansi(&resp.stdout)
+    } else {
+        resp.stdout
+    };
+    let stderr = if opts.strip_ansi {
+        strip_ansi(&resp.stderr)
+    } else {
+        resp.stderr
+    };
+    let exception = resp
+        .ex
+        .or(resp.root_ex)
+        .map(|e| if opts.strip_ansi { strip_ansi(&e) } else { e });
     Ok(EvalReport {
         status: status.to_string(),
         session,
         ns: resp.ns,
         values: resp.values,
-        stdout: resp.stdout,
-        stderr: resp.stderr,
-        exception: resp.ex.or(resp.root_ex),
+        stdout,
+        stderr,
+        exception,
         truncated: resp.truncated,
         reloaded_namespaces: reloaded,
         warnings,
@@ -882,10 +906,11 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
         &runnable,
         opts.max_bytes,
     )?;
+    let raw_cap = raw_test_output_cap(opts.max_bytes, opts.full_trace);
     let mut test_results = Vec::new();
     let t_test = Instant::now();
     if reload_err.is_none() {
-        test_results = run_tests_serial(&mut client, &run_direct, opts.max_bytes)?;
+        test_results = run_tests_serial(&mut client, &run_direct, raw_cap)?;
         let direct_failed = test_results.iter().any(|r| r.status != "ok");
         if indirect_tests.is_empty() {
             // Nothing else to run.
@@ -899,19 +924,23 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
             test_results.extend(run_tests_parallel_with_retry(
                 &mut client,
                 &indirect_tests,
-                opts.max_bytes,
+                raw_cap,
                 opts.timeout_ms,
                 &mut warnings,
             )?);
         } else {
-            test_results.extend(run_tests_serial(
-                &mut client,
-                &indirect_tests,
-                opts.max_bytes,
-            )?);
+            test_results.extend(run_tests_serial(&mut client, &indirect_tests, raw_cap)?);
         }
     }
     let test_ms = t_test.elapsed().as_millis() as u64;
+    let reload_err = reload_err.map(|e| if opts.strip_ansi { strip_ansi(&e) } else { e });
+    postprocess_test_results(
+        &mut test_results,
+        &graph.all_namespaces,
+        opts.strip_ansi,
+        opts.full_trace,
+        opts.max_bytes,
+    );
     attach_failing_test_sources(&opts.project_dir, &cfg, &mut test_results);
 
     // Update AST snapshots (and, for managed sessions, the synced file hashes) only when the
@@ -1109,7 +1138,10 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
     }
     let reload_list = reload.reloaded_namespaces;
     let reload_ms = reload.reload_ms;
-    let reload_err = reload.error;
+    let reload_err = reload
+        .error
+        .map(|e| if opts.strip_ansi { strip_ansi(&e) } else { e });
+    let raw_cap = raw_test_output_cap(opts.max_bytes, opts.full_trace);
     let t_test = Instant::now();
     let mut test_results = if reload_err.is_some() {
         Vec::new()
@@ -1118,24 +1150,36 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
             run_tests_parallel_with_retry(
                 &mut client,
                 &namespaces,
-                opts.max_bytes,
+                raw_cap,
                 opts.timeout_ms,
                 &mut warnings,
             )?
         } else {
-            run_tests_serial(&mut client, &namespaces, opts.max_bytes)?
+            run_tests_serial(&mut client, &namespaces, raw_cap)?
         }
     } else {
         let mut out = Vec::new();
         for ns in &namespaces {
             out.extend(match vars_by_ns.get(ns) {
-                Some(vars) => run_test_vars(&mut client, ns, vars, opts.max_bytes)?,
-                None => run_tests_serial(&mut client, std::slice::from_ref(ns), opts.max_bytes)?,
+                Some(vars) => run_test_vars(&mut client, ns, vars, raw_cap)?,
+                None => run_tests_serial(&mut client, std::slice::from_ref(ns), raw_cap)?,
             });
         }
         out
     };
     let test_ms = t_test.elapsed().as_millis() as u64;
+    let empty_ns = BTreeSet::new();
+    let project_ns = graph
+        .as_ref()
+        .map(|g| &g.all_namespaces)
+        .unwrap_or(&empty_ns);
+    postprocess_test_results(
+        &mut test_results,
+        project_ns,
+        opts.strip_ansi,
+        opts.full_trace,
+        opts.max_bytes,
+    );
     // A test namespace that failed to compile/load leaves the tree unsynced, so the next run
     // re-attempts the reload once the error is fixed.
     if reload_err.is_none()
@@ -1990,6 +2034,44 @@ fn update_snapshots(state: &mut ManagedSessionState, graph: &ProjectNsGraph) {
     state.ast_snapshots = snaps;
 }
 
+const RELOAD_OK_MARKER: &str = "__CLJEMBER_RELOAD_OK__";
+const RELOAD_ERR_PREFIX: &str = "__CLJEMBER_RELOAD_ERR__\n";
+
+/// Clojure `(fn [t] ...)` formatting a `Throwable` with its full cause chain, source file/line
+/// metadata (from `ex-data`), and bounded non-compiler `ex-data`. Uses only `clojure.core` and
+/// `java.lang` so it never depends on nREPL middleware or `clojure.main`.
+fn format_throwable_fn_expr(max_bytes: usize) -> String {
+    format!(
+        "(fn [t] \
+           (let [fmt-one (fn [e] \
+                           (let [cls (.getName (class e)) \
+                                 msg (.getMessage e) \
+                                 data (when (instance? clojure.lang.IExceptionInfo e) (ex-data e)) \
+                                 src (:clojure.error/source data) \
+                                 line (:clojure.error/line data) \
+                                 col (:clojure.error/column data) \
+                                 loc (when (and src line (not (and msg (.contains ^String msg (str src \":\" line))))) \
+                                       (str \" (\" src \":\" line (when col (str \":\" col)) \")\")) \
+                                 extra (when (map? data) \
+                                         (not-empty (into {{}} (remove (fn [[k _]] (and (keyword? k) (= \"clojure.error\" (namespace k))))) data))) \
+                                 extra-str (when extra \
+                                             (binding [*print-length* 10 *print-level* 4] \
+                                               (let [s (pr-str extra)] \
+                                                 (str \"\\n  ex-data: \" (if (> (count s) 512) (str (subs s 0 512) \"...\") s)))))] \
+                             (str cls (when msg (str \": \" msg)) loc extra-str))) \
+                 sb (StringBuilder.)] \
+             (loop [cur t depth 0 seen #{{}}] \
+               (when (and cur (< depth 10) (not (contains? seen cur))) \
+                 (when (pos? depth) (.append sb \"\\nCaused by: \")) \
+                 (.append sb (fmt-one cur)) \
+                 (recur (.getCause cur) (inc depth) (conj seen cur)))) \
+             (let [s (str sb)] \
+               (if (> (count s) {max_bytes}) \
+                 (str (subs s 0 {max_bytes}) \"\\n... [truncated]\") \
+                 s))))"
+    )
+}
+
 /// Reload phase: remove deleted namespaces, unmap deleted vars, and reload in topological order.
 /// Returns `(duration_ms, Some(error))` on a compile/load error.
 #[allow(clippy::too_many_arguments)]
@@ -2010,48 +2092,62 @@ fn reload_via_nrepl(
         || !remove_methods.is_empty()
         || !reload_order.is_empty()
     {
-        let mut expr = String::from("(do\n");
+        let fmt_ex = format_throwable_fn_expr(max_bytes);
+        let ok_lit = serde_json::to_string(RELOAD_OK_MARKER)
+            .map_err(|e| format!("failed to encode reload ok marker: {e}"))?;
+        let err_prefix_lit = serde_json::to_string(RELOAD_ERR_PREFIX)
+            .map_err(|e| format!("failed to encode reload err prefix: {e}"))?;
+        let mut expr =
+            format!("(let [cur (volatile! nil)\n      fmt-ex {fmt_ex}]\n  (try\n    (do\n");
         for ns in removed_ns {
-            expr.push_str(&format!("  (when (find-ns '{ns}) (remove-ns '{ns}))\n"));
+            expr.push_str(&format!(
+                "      (vreset! cur '{ns})\n      (when (find-ns '{ns}) (remove-ns '{ns}))\n"
+            ));
         }
         for (ns, sym) in unmap_pairs {
             expr.push_str(&format!(
-                "  (when-let [n (find-ns '{ns})] (ns-unmap n '{sym}))\n"
+                "      (when-let [n (find-ns '{ns})] (ns-unmap n '{sym}))\n"
             ));
         }
         for (ns, sym, dispatch) in remove_methods {
             let escaped = dispatch.replace('\\', "\\\\").replace('"', "\\\"");
             expr.push_str(&format!(
-                "  (when-let [n (find-ns '{ns})] (binding [*ns* n] (when-let [m (resolve '{sym})] (when (and (var? m) (instance? clojure.lang.MultiFn @m)) (remove-method @m (eval (read-string \"{escaped}\")))))))\n"
+                "      (when-let [n (find-ns '{ns})] (binding [*ns* n] (when-let [m (resolve '{sym})] (when (and (var? m) (instance? clojure.lang.MultiFn @m)) (remove-method @m (eval (read-string \"{escaped}\")))))))\n"
             ));
         }
         for ns in reload_order {
+            expr.push_str(&format!("      (vreset! cur '{ns})\n"));
             if changed_ns.contains(ns) || test_ns_set.contains(ns.as_str()) {
-                expr.push_str(&format!("  (require '{ns} :reload)\n"));
+                expr.push_str(&format!("      (require '{ns} :reload)\n"));
             } else {
                 // Reload intermediate/optional reverse dependents only if already loaded in the JVM;
                 // unloaded optional namespaces (e.g. CLJS-only helpers or Babashka scripts under src/test)
                 // hold no stale vars and may reference libraries absent from the JVM test classpath.
                 expr.push_str(&format!(
-                    "  (when (find-ns '{ns}) (require '{ns} :reload))\n"
+                    "      (when (find-ns '{ns}) (require '{ns} :reload))\n"
                 ));
             }
         }
-        expr.push_str("  :ok)");
-        let resp = client.eval(&expr, None, max_bytes)?;
+        expr.push_str(&format!(
+            "      {ok_lit})\n    (catch Throwable t\n      (str {err_prefix_lit} (when-let [ns-sym @cur] (str \"Namespace: \" ns-sym \"\\n\")) (fmt-ex t)))))"
+        ));
+        let resp = client.eval(&expr, None, test_wire_budget(max_bytes, 1))?;
+        if let Some(val) = resp.values.last().map(|v| unquote_clojure_string(v)) {
+            if val == RELOAD_OK_MARKER {
+                return Ok((t_reload.elapsed().as_millis() as u64, None));
+            }
+            if let Some(err) = val.strip_prefix(RELOAD_ERR_PREFIX) {
+                return Ok((
+                    t_reload.elapsed().as_millis() as u64,
+                    Some(err.trim().to_string()),
+                ));
+            }
+        }
         if resp.ex.is_some() || resp.root_ex.is_some() {
-            let msg = format!(
-                "{}\n{}",
-                resp.ex.unwrap_or_default(),
-                if resp.stderr.is_empty() {
-                    resp.stdout
-                } else {
-                    resp.stderr
-                }
-            )
-            .trim()
-            .to_string();
-            return Ok((t_reload.elapsed().as_millis() as u64, Some(msg)));
+            return Ok((
+                t_reload.elapsed().as_millis() as u64,
+                Some(fallback_error_output(&resp)),
+            ));
         }
     }
     Ok((t_reload.elapsed().as_millis() as u64, None))
@@ -2065,9 +2161,11 @@ fn reload_via_nrepl(
 /// `max_bytes` instead.
 fn run_one_test_fn_expr(max_bytes: usize) -> String {
     let require_fresh = require_fresh_expr("tns");
+    let fmt_ex = format_throwable_fn_expr(max_bytes);
     format!(
         "(fn [tns] \
            (let [sw (java.io.StringWriter.) \
+                 fmt-ex {fmt_ex} \
                  res (try \
                        {require_fresh} \
                        (binding [clojure.test/*test-out* sw] \
@@ -2075,7 +2173,7 @@ fn run_one_test_fn_expr(max_bytes: usize) -> String {
                            (assoc r :status (if (and (zero? (:fail r 0)) (zero? (:error r 0))) \"ok\" \"failed\")))) \
                        (catch Throwable t \
                          {{:test 0 :pass 0 :fail 0 :error 1 :status \"exception\" \
-                           :exception (str (.getName (class t)) \": \" (.getMessage t))}})) \
+                           :exception (fmt-ex t)}})) \
                  out-str (str sw) \
                  out-str (if-let [ex (:exception res)] \
                            (if (seq out-str) (str out-str \"\\n\" ex) ex) \
@@ -2246,6 +2344,7 @@ fn run_tests_parallel(
         return Ok(Vec::new());
     }
     let run_one = run_one_test_fn_expr(max_bytes);
+    let fmt_ex = format_throwable_fn_expr(max_bytes);
     let require_fresh = require_fresh_expr("tns");
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -2264,12 +2363,13 @@ fn run_tests_parallel(
            (require 'clojure.test 'clojure.string) \
            (let [nss [{ns_vec}] \
                  run-one {run_one} \
+                 fmt-ex {fmt_ex} \
                  load-errs (into {{}} \
                              (keep (fn [tns] \
                                      (when-not (find-ns tns) \
                                        (try {require_fresh} nil \
                                          (catch Throwable t \
-                                           [tns (str \"exception\\t0\\t0\\t0\\t1\\n\" (.getName (class t)) \": \" (.getMessage t))])))) \
+                                           [tns (str \"exception\\t0\\t0\\t0\\t1\\n\" (fmt-ex t))])))) \
                              nss))] \
              (let [pool (java.util.concurrent.Executors/newFixedThreadPool {threads})] \
                (try \
@@ -2448,9 +2548,11 @@ fn run_test_vars(
         .collect::<Vec<_>>()
         .join(" ");
     let require_fresh = require_fresh_expr(&format!("'{tns}"));
+    let fmt_ex = format_throwable_fn_expr(max_bytes);
     let expr = format!(
         "(do (require 'clojure.test) \
            (let [sw (java.io.StringWriter.) \
+                 fmt-ex {fmt_ex} \
                  res (try \
                        (require 'clojure.string) \
                        {require_fresh} \
@@ -2467,7 +2569,7 @@ fn run_test_vars(
                              (assoc r :status (if (and (zero? (:fail r 0)) (zero? (:error r 0))) \"ok\" \"failed\"))))) \
                        (catch Throwable t \
                          {{:test 0 :pass 0 :fail 0 :error 1 :status \"exception\" \
-                           :exception (str (.getName (class t)) \": \" (.getMessage t))}})) \
+                           :exception (fmt-ex t)}})) \
                  out-str (str sw) \
                  out-str (if-let [ex (:exception res)] (if (seq out-str) (str out-str \"\\n\" ex) ex) out-str) \
                  out-str (if (> (count out-str) {max_bytes}) (str (subs out-str 0 {max_bytes}) \"\\n... [truncated]\") out-str)] \
@@ -2481,4 +2583,378 @@ fn run_test_vars(
     Ok(vec![parsed.unwrap_or_else(|| {
         error_result(tns, fallback_error_output(&resp))
     })])
+}
+
+/// Clojure-side capture limit before Rust strips ANSI codes and trims stack traces.
+/// Giving trimming extra headroom prevents noisy framework stack frames from crowding out
+/// later failures or `Caused by:` causes before Rust enforces `max_bytes`.
+fn raw_test_output_cap(max_bytes: usize, full_trace: bool) -> usize {
+    if full_trace {
+        max_bytes
+    } else {
+        max_bytes.saturating_mul(4).clamp(max_bytes, 262_144)
+    }
+}
+
+/// Remove ANSI/VT escape sequences (CSI color/SGR codes, OSC, DCS, charset, and 2-byte ESC).
+pub fn strip_ansi(s: &str) -> String {
+    if !s.contains('\x1b') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        if i + 1 >= bytes.len() {
+            break;
+        }
+        match bytes[i + 1] {
+            // CSI: ESC [ <params 0x30..=0x3F>* <interm 0x20..=0x2F>* <final 0x40..=0x7E>
+            b'[' => {
+                i += 2;
+                while i < bytes.len() && (0x30..=0x3F).contains(&bytes[i]) {
+                    i += 1;
+                }
+                while i < bytes.len() && (0x20..=0x2F).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
+                    i += 1;
+                }
+            }
+            // OSC: ESC ] ... (BEL | ESC \)
+            b']' => {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            // DCS / SOS / PM / APC: terminated by ST (ESC \)
+            b'P' | b'X' | b'^' | b'_' => {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            // Character set designation: ESC ( X, etc.
+            b'(' | b')' | b'*' | b'+' => {
+                i = (i + 3).min(bytes.len());
+            }
+            _ => {
+                i += 2;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+enum FrameLine {
+    NotFrame,
+    MoreOmitted,
+    Frame(String),
+}
+
+fn is_frame_target_token(tok: &str) -> bool {
+    if tok.is_empty() || tok.ends_with(':') {
+        return false;
+    }
+    let first = tok.as_bytes()[0];
+    if matches!(first, b'(' | b'[' | b'{' | b'"' | b':' | b'\'' | b';') {
+        return false;
+    }
+    !tok.bytes().any(|b| b.is_ascii_whitespace())
+        && (tok.contains('.') || tok.contains('$') || tok.contains('/'))
+}
+
+fn is_frame_source(loc: &str) -> bool {
+    let loc = loc.trim();
+    if matches!(
+        loc,
+        "Native Method" | "Unknown Source" | "NO_SOURCE_FILE" | "REPL Input"
+    ) {
+        return true;
+    }
+    if let Some((file, line)) = loc.rsplit_once(':') {
+        let line = line.trim();
+        let digits = line.strip_prefix('-').unwrap_or(line);
+        if !file.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    [".java", ".clj", ".cljc", ".cljs", ".kt", ".scala"]
+        .iter()
+        .any(|ext| loc.ends_with(ext))
+}
+
+fn is_pretty_frame_source(right: &str) -> bool {
+    let mut s = right.trim();
+    // Strip optional trailing repetition notes such as `(repeats 2 times)` or `[repeated 2 times]`
+    if let Some((head, tail)) = s.rsplit_once(" (repeat")
+        && tail.ends_with(')')
+    {
+        s = head.trim_end();
+    } else if let Some((head, tail)) = s.rsplit_once(" [repeat")
+        && tail.ends_with(']')
+    {
+        s = head.trim_end();
+    }
+    if matches!(
+        s,
+        "REPL Input"
+            | "NO_SOURCE_FILE"
+            | "(Unknown Source)"
+            | "Unknown Source"
+            | "Native Method"
+            | "(Native Method)"
+    ) {
+        return true;
+    }
+    if let Some((file, line)) = s.rsplit_once(':') {
+        let file = file.trim();
+        let line = line.trim();
+        let has_ext = [
+            ".clj", ".cljc", ".cljs", ".java", ".kt", ".scala", ".groovy",
+        ]
+        .iter()
+        .any(|ext| file.ends_with(ext));
+        if has_ext
+            && !file.bytes().any(|b| b.is_ascii_whitespace())
+            && !line.is_empty()
+            && line.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    !s.bytes().any(|b| b.is_ascii_whitespace())
+        && [
+            ".clj", ".cljc", ".cljs", ".java", ".kt", ".scala", ".groovy",
+        ]
+        .iter()
+        .any(|ext| s.ends_with(ext))
+}
+
+fn classify_frame_line(line: &str) -> FrameLine {
+    let plain = strip_ansi(line);
+    let trimmed = plain.trim_start();
+    let indent = plain.len() - trimmed.len();
+    if trimmed.is_empty() {
+        return FrameLine::NotFrame;
+    }
+    if indent > 0 {
+        // Java `... 42 more`
+        if let Some(rest) = trimmed.strip_prefix("... ")
+            && let Some(num) = rest.strip_suffix(" more")
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            return FrameLine::MoreOmitted;
+        }
+        // Java (`\tat pkg.Cls.m(File.java:1)`) and clojure.stacktrace (` at pkg.Cls.m (File.java:1)`)
+        if let Some(rest) = trimmed.strip_prefix("at ") {
+            let rest = rest.trim_start();
+            if let Some((target_part, loc_part)) = rest.split_once('(') {
+                let target = target_part.trim_end();
+                if is_frame_target_token(target) && loc_part.contains(')') {
+                    return FrameLine::Frame(target.to_string());
+                }
+            }
+        }
+        // clojure.stacktrace continuation (`    pkg.Cls$fn.invoke (file.clj:12)`)
+        if indent >= 2
+            && let Some((target_part, loc_rest)) = trimmed.split_once(" (")
+            && let Some(loc) = loc_rest.trim_end().strip_suffix(')')
+            && is_frame_target_token(target_part)
+            && is_frame_source(loc)
+        {
+            return FrameLine::Frame(target_part.to_string());
+        }
+    }
+    // io.aviso/pretty & clj-commons/pretty column-aligned frames (`  ns/fn   file.clj:  12`).
+    // The widest frame in a right-aligned pretty trace can have 0 leading spaces (with >=2 spaces
+    // separating the symbol column from the file:line column).
+    if let Some(ws_idx) = trimmed.find(|c: char| c.is_ascii_whitespace()) {
+        let target = &trimmed[..ws_idx];
+        let after_target = &trimmed[ws_idx..];
+        let right = after_target.trim_start();
+        let gap = after_target.len() - right.len();
+        let right = right.trim_end();
+        let is_eval_target = target
+            .strip_prefix("eval")
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+        if (indent > 0 || gap >= 2)
+            && (is_frame_target_token(target) || (is_eval_target && right == "REPL Input"))
+            && is_pretty_frame_source(right)
+        {
+            return FrameLine::Frame(target.to_string());
+        }
+    }
+    FrameLine::NotFrame
+}
+
+fn is_project_frame(target: &str, project_ns_lookup: &BTreeSet<String>) -> bool {
+    if project_ns_lookup.is_empty() {
+        return false;
+    }
+    // Exclude nREPL eval wrapper classes (`user$eval1234...`) even when the repo defines `user`.
+    if let Some(rest) = target.strip_prefix("user$eval")
+        && rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    if let Some((ns_part, _)) = target.split_once('/')
+        && project_ns_lookup.contains(ns_part)
+    {
+        return true;
+    }
+    if let Some((ns_part, _)) = target.split_once('$')
+        && project_ns_lookup.contains(ns_part)
+    {
+        return true;
+    }
+    if let Some((class_name, _method)) = target.rsplit_once('.') {
+        if project_ns_lookup.contains(class_name) {
+            return true;
+        }
+        if let Some((pkg, _simple)) = class_name.rsplit_once('.')
+            && project_ns_lookup.contains(pkg)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Trim JVM/Clojure stack traces to frames belonging to `project_namespaces` while preserving
+/// every exception header, `Caused by:` chain, assertion diff, and non-trace output.
+/// When a stack-frame block has no project frames, keep up to the top 3 frames.
+pub fn trim_stack_traces(text: &str, project_namespaces: &BTreeSet<String>) -> String {
+    let mut lookup = BTreeSet::new();
+    for ns in project_namespaces {
+        lookup.insert(ns.clone());
+        lookup.insert(ns.replace('-', "_"));
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut block: Vec<(&str, Option<String>)> = Vec::new();
+
+    let flush_block = |block: &mut Vec<(&str, Option<String>)>, out: &mut Vec<String>| {
+        if block.is_empty() {
+            return;
+        }
+        let mut project_lines: Vec<&str> = Vec::new();
+        let mut non_project_count = 0usize;
+        let mut real_frames: Vec<&str> = Vec::new();
+        let mut more_count = 0usize;
+
+        for (line, target_opt) in block.drain(..) {
+            match target_opt {
+                Some(ref target) => {
+                    real_frames.push(line);
+                    if is_project_frame(target, &lookup) {
+                        project_lines.push(line);
+                    } else {
+                        non_project_count += 1;
+                    }
+                }
+                None => {
+                    more_count += 1;
+                }
+            }
+        }
+
+        if !project_lines.is_empty() {
+            for line in project_lines {
+                out.push(line.to_string());
+            }
+            let omitted = non_project_count + more_count;
+            if omitted > 0 {
+                let noun = if omitted == 1 { "frame" } else { "frames" };
+                out.push(format!(
+                    "    ... ({omitted} non-project {noun} omitted; pass --full-trace to show all)"
+                ));
+            }
+        } else {
+            const FALLBACK_KEEP: usize = 3;
+            let keep = real_frames.len().min(FALLBACK_KEEP);
+            for line in &real_frames[..keep] {
+                out.push((*line).to_string());
+            }
+            let omitted = real_frames.len().saturating_sub(keep) + more_count;
+            if omitted > 0 {
+                let noun = if omitted == 1 { "frame" } else { "frames" };
+                out.push(format!(
+                    "    ... ({omitted} {noun} omitted; pass --full-trace to show all)"
+                ));
+            }
+        }
+    };
+
+    for line in text.lines() {
+        match classify_frame_line(line) {
+            FrameLine::NotFrame => {
+                flush_block(&mut block, &mut out);
+                out.push(line.to_string());
+            }
+            FrameLine::MoreOmitted => block.push((line, None)),
+            FrameLine::Frame(target) => block.push((line, Some(target))),
+        }
+    }
+    flush_block(&mut block, &mut out);
+
+    let mut joined = out.join("\n");
+    if text.ends_with('\n') && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+fn truncate_output(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n... [truncated]", &s[..end])
+}
+
+fn postprocess_test_results(
+    results: &mut [TestNsResult],
+    project_namespaces: &BTreeSet<String>,
+    should_strip_ansi: bool,
+    full_trace: bool,
+    max_bytes: usize,
+) {
+    for r in results.iter_mut() {
+        if r.output.is_empty() {
+            continue;
+        }
+        let mut s = if should_strip_ansi {
+            strip_ansi(&r.output)
+        } else {
+            r.output.clone()
+        };
+        if !full_trace {
+            s = trim_stack_traces(&s, project_namespaces);
+        }
+        r.output = truncate_output(&s, max_bytes);
+    }
 }

@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -68,6 +68,19 @@ pub struct Cli {
 
     #[arg(long, global = true, default_value_t = false, hide = true)]
     pub no_debug: bool,
+
+    /// Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+    #[arg(long, global = true, default_value_t = false, overrides_with = "color")]
+    pub no_color: bool,
+
+    /// Preserve ANSI color codes even when stdout is not a terminal
+    #[arg(
+        long,
+        global = true,
+        default_value_t = false,
+        overrides_with = "no_color"
+    )]
+    pub color: bool,
 
     #[command(subcommand)]
     pub command: TopCommand,
@@ -197,6 +210,10 @@ pub struct RunChangedArgs {
     /// Keep running indirect tests even when a direct test fails
     #[arg(long, default_value_t = false)]
     pub no_fail_fast: bool,
+
+    /// Print full untrimmed stack traces instead of trimming to project frames
+    #[arg(long, default_value_t = false)]
+    pub full_trace: bool,
 }
 
 #[derive(Debug, Args)]
@@ -254,6 +271,10 @@ pub struct RunNamespacesArgs {
 
     #[arg(long, default_value_t = 16384)]
     pub max_bytes: usize,
+
+    /// Print full untrimmed stack traces instead of trimming to project frames
+    #[arg(long, default_value_t = false)]
+    pub full_trace: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -339,6 +360,10 @@ pub struct EvalCodeArgs {
 
     #[arg(long, default_value_t = 16384)]
     pub max_bytes: usize,
+
+    /// Print full untrimmed stack traces instead of trimming to project frames
+    #[arg(long, default_value_t = false)]
+    pub full_trace: bool,
 }
 
 #[derive(Debug, Args)]
@@ -451,9 +476,23 @@ fn resolve_project_dirs(command: &mut TopCommand) {
     *dir = resolve_default_project_dir(dir);
 }
 
+fn should_keep_color(color: bool, no_color: bool) -> bool {
+    if no_color {
+        return false;
+    }
+    if color {
+        return true;
+    }
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    std::io::stdout().is_terminal()
+}
+
 fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
     resolve_project_dirs(&mut cli.command);
     let output = cli.output;
+    let strip_ansi = !should_keep_color(cli.color, cli.no_color);
     match cli.command {
         TopCommand::Test { subcommand } => match subcommand {
             TestSubcommand::RunChanged(args) => {
@@ -476,6 +515,8 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
                         ScopeArg::Direct => TestScope::Direct,
                     },
                     fail_fast: !args.no_fail_fast,
+                    strip_ansi,
+                    full_trace: args.full_trace,
                 })
                 .map_err(|e| (EXIT_HOST_ERROR, e))?;
                 print_run_changed(&report, output);
@@ -501,6 +542,8 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
                     max_length: args.max_length,
                     max_depth: args.max_depth,
                     max_bytes: args.max_bytes,
+                    strip_ansi,
+                    full_trace: args.full_trace,
                 })
                 .map_err(|e| (EXIT_HOST_ERROR, e))?;
                 print_run_changed(&report, output);
@@ -526,6 +569,7 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
                     max_length: args.max_length,
                     max_depth: args.max_depth,
                     max_bytes: args.max_bytes,
+                    strip_ansi,
                 })
                 .map_err(|e| (EXIT_HOST_ERROR, e))?;
                 print_eval(&report, output);

@@ -4782,3 +4782,355 @@ fn end_to_end_live_run_namespaces_reloads_changed_source_deps_and_force_reload()
     );
     assert_eq!(j["TotalPass"], 2, "{j}");
 }
+
+#[test]
+fn ansi_stripping_and_stack_trace_trimming() {
+    use cljember::runner::{strip_ansi, trim_stack_traces};
+
+    // 1. ANSI stripping covers SGR colors, 256-color, OSC, and preserves UTF-8.
+    let colored = "\x1b[33m  clojure.test/test-var\x1b[0m  \x1b[37mtest.clj: 717\x1b[0m\n\x1b[1;31mエラー\x1b[0m \x1b]8;;https://example.com\x07link\x1b]8;;\x07\x1b[38;5;242m!\x1b[0m";
+    assert_eq!(
+        strip_ansi(colored),
+        "  clojure.test/test-var  test.clj: 717\nエラー link!"
+    );
+    assert_eq!(strip_ansi("plain text"), "plain text");
+
+    let project_ns: BTreeSet<String> = ["my.app.orders", "my.app.orders-test", "my.app.util"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+    // 2. Standard clojure.stacktrace format with Caused by chain.
+    let clj_trace = "\
+Testing my.app.orders-test
+
+ERROR in (create-order-test) (orders_test.clj:42)
+expected: (= 200 (orders/create! {}))
+  actual: clojure.lang.ArityException: Wrong number of args (4) passed to: my.app.orders/update!
+ at clojure.lang.AFn.throwArity (AFn.java:429)
+    clojure.lang.AFn.invoke (AFn.java:48)
+    my.app.orders$create_BANG_.invokeStatic (orders.clj:15)
+    my.app.orders_test$fn__12345.invokeStatic (orders_test.clj:42)
+    my.app.orders_test/fn (orders_test.clj:40)
+    clojure.test$test_var$fn__9856.invoke (test.clj:717)
+    user$eval2428$fn__2429.invoke (NO_SOURCE_FILE:1)
+    nrepl.middleware.interruptible_eval$evaluator.invoke (interruptible_eval.clj:106)
+    java.lang.Thread.run (Thread.java:1583)
+Caused by: java.lang.IllegalArgumentException: bad input
+ at my.app.util$parse.invokeStatic (util.clj:8)
+    clojure.lang.RestFn.invoke (RestFn.java:410)
+    clojure.core$apply.invokeStatic (core.clj:667)
+
+Ran 1 tests containing 1 assertions.
+0 failures, 1 errors.
+";
+    let trimmed = trim_stack_traces(clj_trace, &project_ns);
+    assert!(trimmed.contains("ERROR in (create-order-test)"));
+    assert!(trimmed.contains("Wrong number of args (4) passed to: my.app.orders/update!"));
+    assert!(trimmed.contains("my.app.orders$create_BANG_.invokeStatic (orders.clj:15)"));
+    assert!(trimmed.contains("my.app.orders_test$fn__12345.invokeStatic (orders_test.clj:42)"));
+    assert!(trimmed.contains("my.app.orders_test/fn (orders_test.clj:40)"));
+    assert!(trimmed.contains("Caused by: java.lang.IllegalArgumentException: bad input"));
+    assert!(trimmed.contains("my.app.util$parse.invokeStatic (util.clj:8)"));
+    assert!(trimmed.contains("Ran 1 tests containing 1 assertions."));
+    assert!(!trimmed.contains("clojure.test$test_var"), "{trimmed}");
+    assert!(!trimmed.contains("nrepl.middleware"), "{trimmed}");
+    assert!(!trimmed.contains("user$eval2428"), "{trimmed}");
+    assert!(!trimmed.contains("java.lang.Thread.run"), "{trimmed}");
+    assert!(
+        trimmed.contains("6 non-project frames omitted; pass --full-trace to show all"),
+        "{trimmed}"
+    );
+    assert!(
+        trimmed.contains("2 non-project frames omitted; pass --full-trace to show all"),
+        "{trimmed}"
+    );
+
+    // 3. io.aviso/pretty / clj-commons/pretty column-aligned format (including ANSI codes
+    //    and a 0-indent widest frame).
+    let pretty_trace = "\
+java.lang.IllegalArgumentException: bad order
+  \x1b[37m         clojure.lang.AFn.invoke          AFn.java:  48\x1b[0m
+  \x1b[33m           my.app.orders/create!        orders.clj:  15\x1b[0m
+  \x1b[33m        my.app.orders-test/fn      orders_test.clj:  42\x1b[0m
+  \x1b[37m           clojure.test/test-var          test.clj: 717\x1b[0m
+\x1b[37mnrepl.middleware.interruptible-eval/evaluator/run/fn  interruptible_eval.clj: 106\x1b[0m
+  \x1b[37m nrepl.middleware.session/loop       session.clj: 230\x1b[0m
+";
+    let trimmed_pretty = trim_stack_traces(&strip_ansi(pretty_trace), &project_ns);
+    assert!(trimmed_pretty.contains("java.lang.IllegalArgumentException: bad order"));
+    assert!(trimmed_pretty.contains("my.app.orders/create!"));
+    assert!(trimmed_pretty.contains("my.app.orders-test/fn"));
+    assert!(
+        !trimmed_pretty.contains("clojure.test/test-var"),
+        "{trimmed_pretty}"
+    );
+    assert!(
+        !trimmed_pretty.contains("nrepl.middleware"),
+        "{trimmed_pretty}"
+    );
+    assert!(
+        trimmed_pretty.contains("4 non-project frames omitted; pass --full-trace to show all"),
+        "{trimmed_pretty}"
+    );
+
+    // 4. Java printStackTrace format with `... N more` and zero project frames fallback.
+    let java_trace = "\
+java.lang.RuntimeException: third-party boom
+\tat lib.a.Foo.one(Foo.java:1)
+\tat lib.a.Foo.two(Foo.java:2)
+\tat lib.a.Foo.three(Foo.java:3)
+\tat lib.a.Foo.four(Foo.java:4)
+\t... 12 more
+";
+    let trimmed_java = trim_stack_traces(java_trace, &project_ns);
+    assert!(trimmed_java.contains("lib.a.Foo.one"));
+    assert!(trimmed_java.contains("lib.a.Foo.three"));
+    assert!(!trimmed_java.contains("lib.a.Foo.four"), "{trimmed_java}");
+    assert!(
+        trimmed_java.contains("2 frames omitted; pass --full-trace to show all"),
+        "{trimmed_java}"
+    );
+
+    // 5. Ordinary FAIL assertions are never altered.
+    let fail_only =
+        "FAIL in (eq-test) (orders_test.clj:10)\nexpected: (= 1 2)\n  actual: (not (= 1 2))\n";
+    assert_eq!(trim_stack_traces(fail_only, &project_ns), fail_only);
+}
+
+#[test]
+fn end_to_end_live_ansi_stripping_stack_trace_trimming_and_compile_errors() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let _guard = StopGuard {
+        bin,
+        runtime: runtime.path(),
+        pdir,
+    };
+    let run_raw = |args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(bin);
+        cmd.env("XDG_RUNTIME_DIR", runtime.path())
+            .env_remove("NO_COLOR")
+            .args(args)
+            .arg("--project-dir")
+            .arg(pdir);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    fs::create_dir_all(root.join("src/my/app")).unwrap();
+    fs::create_dir_all(root.join("test/my/app")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/my/app/util.clj"),
+        "(ns my.app.util)\n(defn parse [x] (throw (IllegalArgumentException. (str \"bad order: \" x))))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/my/app/orders.clj"),
+        "(ns my.app.orders (:require [my.app.util :as util]))\n(defn create! [x]\n  (try (util/parse x)\n    (catch Exception e (throw (IllegalStateException. \"create failed\" e)))))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/my/app/orders_test.clj"),
+        "(ns my.app.orders-test\n  (:require [clojure.test :refer [deftest is with-test-out]]\n            [my.app.orders :as orders]))\n\n(deftest boom-test\n  (with-test-out\n    (println \"\\u001b[33mcolored-line\\u001b[0m\"))\n  (is (= 1 (orders/create! 99))))\n",
+    )
+    .unwrap();
+    init_git_repo(root);
+
+    // 1. Default piped output (non-TTY): strips ANSI and trims stack traces to project frames + cause.
+    for fmt in ["table", "text", "json"] {
+        let (code, stdout, stderr) = run_raw(
+            &[
+                "test",
+                "run-namespaces",
+                "--namespaces",
+                "my.app.orders-test",
+                "--output",
+                fmt,
+                "--timeout-ms",
+                "120000",
+            ],
+            &[],
+        );
+        assert_eq!(
+            code,
+            Some(254),
+            "fmt={fmt}\nstdout={stdout}\nstderr={stderr}"
+        );
+        assert!(
+            !stdout.contains('\x1b'),
+            "piped {fmt} output must not contain ANSI escapes:\n{stdout}"
+        );
+        assert!(stdout.contains("colored-line"), "fmt={fmt}:\n{stdout}");
+        assert!(stdout.contains("create failed"), "fmt={fmt}:\n{stdout}");
+        assert!(
+            stdout.contains("Caused by: java.lang.IllegalArgumentException: bad order: 99"),
+            "fmt={fmt}:\n{stdout}"
+        );
+        assert!(stdout.contains("my.app.orders"), "fmt={fmt}:\n{stdout}");
+        assert!(stdout.contains("my.app.util"), "fmt={fmt}:\n{stdout}");
+        assert!(
+            !stdout.contains("clojure.test$test_var"),
+            "framework frames must be trimmed by default in {fmt}:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("nrepl.middleware"),
+            "nREPL frames must be trimmed by default in {fmt}:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("non-project frames omitted; pass --full-trace to show all"),
+            "fmt={fmt}:\n{stdout}"
+        );
+    }
+
+    // 2. --color preserves ANSI when piped; --no-color and NO_COLOR strip it.
+    let (code, stdout, _) = run_raw(
+        &[
+            "test",
+            "run-namespaces",
+            "--namespaces",
+            "my.app.orders-test",
+            "--output",
+            "table",
+            "--color",
+        ],
+        &[],
+    );
+    assert_eq!(code, Some(254));
+    assert!(
+        stdout.contains("\x1b[33mcolored-line\x1b[0m"),
+        "--color must preserve ANSI:\n{stdout}"
+    );
+    let (code, stdout, _) = run_raw(
+        &[
+            "test",
+            "run-namespaces",
+            "--namespaces",
+            "my.app.orders-test",
+            "--output",
+            "table",
+            "--no-color",
+        ],
+        &[],
+    );
+    assert_eq!(code, Some(254));
+    assert!(
+        !stdout.contains('\x1b'),
+        "--no-color must strip ANSI:\n{stdout}"
+    );
+
+    // 3. --full-trace restores full untrimmed stack traces.
+    let (code, stdout, _) = run_raw(
+        &[
+            "test",
+            "run-namespaces",
+            "--namespaces",
+            "my.app.orders-test",
+            "--output",
+            "table",
+            "--full-trace",
+        ],
+        &[],
+    );
+    assert_eq!(code, Some(254));
+    assert!(
+        stdout.contains("clojure.test$test_var"),
+        "--full-trace must include clojure.test frames:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("omitted; pass --full-trace"),
+        "--full-trace must not omit frames:\n{stdout}"
+    );
+
+    // 4. Reload compile error (unknown var prom/deref on line 6): every output mode must print
+    //    the file, line, and root-cause message (`No such var: prom/deref`).
+    fs::write(
+        root.join("test/my/app/orders_test.clj"),
+        "(ns my.app.orders-test\n  (:require [clojure.test :refer [deftest is]]\n            [clojure.string :as prom]))\n\n(deftest bad-var-test\n  (is (= 1 (prom/deref :x))))\n",
+    )
+    .unwrap();
+    for fmt in ["table", "text", "json"] {
+        let (code, stdout, stderr) = run_raw(
+            &[
+                "test",
+                "run-namespaces",
+                "--namespaces",
+                "my.app.orders-test",
+                "--output",
+                fmt,
+            ],
+            &[],
+        );
+        assert_eq!(
+            code,
+            Some(254),
+            "fmt={fmt}\nstdout={stdout}\nstderr={stderr}"
+        );
+        assert!(stdout.contains("COMPILE_ERROR"), "fmt={fmt}:\n{stdout}");
+        assert!(
+            stdout.contains("orders_test.clj:6:"),
+            "compile error must show file and line in {fmt}:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("No such var: prom/deref"),
+            "compile error must show root cause in {fmt}:\n{stdout}"
+        );
+    }
+
+    // 5. Never-loaded namespace compile error (hits run-one catch): must also include file,
+    //    line, and root-cause message in every output mode.
+    fs::write(
+        root.join("test/my/app/broken_test.clj"),
+        "(ns my.app.broken-test\n  (:require [clojure.test :refer [deftest is]]\n            [clojure.string :as prom]))\n\n(deftest broken-var-test\n  (is (= 1 (prom/deref :x))))\n",
+    )
+    .unwrap();
+    for fmt in ["table", "text", "json"] {
+        let (code, stdout, stderr) = run_raw(
+            &[
+                "test",
+                "run-namespaces",
+                "--namespaces",
+                "my.app.broken-test",
+                "--output",
+                fmt,
+            ],
+            &[],
+        );
+        assert_eq!(
+            code,
+            Some(254),
+            "fmt={fmt}\nstdout={stdout}\nstderr={stderr}"
+        );
+        assert!(
+            stdout.contains("broken_test.clj:6:"),
+            "unloaded compile error must show file and line in {fmt}:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("No such var: prom/deref"),
+            "unloaded compile error must show root cause in {fmt}:\n{stdout}"
+        );
+    }
+}
