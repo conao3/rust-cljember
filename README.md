@@ -269,7 +269,7 @@ Use the project’s own full check before merging. Keep existing cold-start meas
 
 ## Commands
 
-All commands follow AWS-CLI grammar (`cljember [global-opts] <command> <subcommand> [--param value ...]`), support `--output json|text|table` (default `json`), `file://` arguments (including `file:///dev/stdin`), `--debug`, `--version`, and `help` at any level.
+All commands follow AWS-CLI grammar (`cljember [global-opts] <command> <subcommand> [--param value ...]`), support `--output json|text|table` (default `json`), `--no-color` / `--color` (ANSI codes are stripped automatically when stdout is not a terminal or `NO_COLOR` is set), `file://` arguments (including `file:///dev/stdin`), `--debug`, `--version`, and `help` at any level.
 
 Exit codes: `0` success, `252` CLI syntax error, `254` test/compile/lint/cycle failure, `255` host or transport error.
 
@@ -280,8 +280,8 @@ Exit codes: `0` success, `252` CLI syntax error, `254` test/compile/lint/cycle f
 | `repl` | `eval-code` | Auto-reload changed namespaces in topological order and evaluate Clojure code on the warm nREPL with bounded output |
 | `repl` | `list-sessions` | List managed background nREPL sessions |
 | `repl` | `stop-session` | Stop a managed background nREPL session |
-| `test` | `run-changed` | Reload changed namespaces and reverse dependents, run smart direct tests (`--scope smart\|direct\|affected`) and `clj-kondo` |
-| `test` | `run-namespaces` | Run explicit `--namespaces`, single `--vars <ns/test>`, or `--all` JVM test namespaces in parallel |
+| `test` | `run-changed` | Reload changed namespaces and reverse dependents, run smart direct tests (`--scope smart\|direct\|affected`, `--full-trace`) and `clj-kondo` |
+| `test` | `run-namespaces` | Reload changed source dependencies in dependency order and run explicit `--namespaces`, `--vars <ns/test>`, or `--all` in parallel (`--force-reload`, `--full-trace`) |
 | `agent` | `init-config` | Emit 0-MCP-token agent instructions and hooks (`--target claude\|codex\|gemini`) |
 | `agent` | `hook-pre-bash` | Claude Code `PreToolUse(Bash)` hook blocking cold Clojure test runners |
 | `agent` | `hook-post-edit` | Claude Code `PostToolUse(Write\|Edit\|Bash)` Tree-sitter syntax/delimiter checker |
