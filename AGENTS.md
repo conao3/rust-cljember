@@ -33,5 +33,5 @@ commits, and documentation in English. Default branch is `master`.
   `make check` builds the Lean proofs with `--wfail` and runs leankeel on
   `lean/LeanRustGen/Embed` using `leankeel.toml`.
 - Run `nix develop --command make audit` after changing any Lean function or theorem.
-  The audit uses leanassay revision `bec28b8c18267608db23af7d22b989170011a2d2`.
+  The audit uses leanassay revision `da091b2d76c449ecb2894de1e7f9650c5a2edb0f`.
 - Enable the pre-commit hook with `git config core.hooksPath .githooks`.

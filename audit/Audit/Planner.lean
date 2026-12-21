@@ -1,4 +1,4 @@
-import Assay
+import Leanassay
 import LeanRustGen.Embed.cljember.h04cbbc25b021b395.generated
 
 open generated

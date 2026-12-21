@@ -10,6 +10,6 @@ name = "cljember"
 path = "../lean"
 
 [[require]]
-name = "assay"
+name = "leanassay"
 git = "https://github.com/conao3/lean-leanassay"
-rev = "bec28b8c18267608db23af7d22b989170011a2d2"
+rev = "da091b2d76c449ecb2894de1e7f9650c5a2edb0f"
