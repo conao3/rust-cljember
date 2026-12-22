@@ -5179,3 +5179,393 @@ fn deps_edn_utf8_and_literals() {
     assert!(parse_edn(r#"{:a "\u12GZ"}"#).is_err());
     assert!(parse_edn("{:a 1}}").is_err());
 }
+
+fn bencode_dict(entries: &[(&str, Value)]) -> Vec<u8> {
+    let mut m = BTreeMap::new();
+    for (k, v) in entries {
+        m.insert((*k).to_string(), v.clone());
+    }
+    let mut out = Vec::new();
+    Value::Dict(m).encode(&mut out);
+    out
+}
+
+#[test]
+fn bencode_limits_and_timeout() {
+    use cljember::bencode::NreplClient;
+    use std::io::{BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    // 1. Oversized byte-string prefix and 1,000-level nesting must fail cleanly without OOM or stack overflow.
+    assert!(
+        decode_from_reader(&mut Cursor::new(b"999999999999:abc".to_vec())).is_err(),
+        "999999999999: must be rejected without allocating"
+    );
+    let mut deep = vec![b'l'; 1000];
+    deep.extend(std::iter::repeat_n(b'e', 1000));
+    let mut cur = Cursor::new(deep);
+    assert!(
+        decode_from_reader(&mut cur).is_err(),
+        "1000-level bencode list must exceed nesting limit"
+    );
+
+    // 2. Unterminated long integer / length tokens must fail cleanly.
+    let mut huge_int = vec![b'i'];
+    huge_int.extend(std::iter::repeat_n(b'9', 200));
+    assert!(decode_from_reader(&mut Cursor::new(huge_int)).is_err());
+
+    let huge_len_tok = vec![b'9'; 200];
+    assert!(decode_from_reader(&mut Cursor::new(huge_len_tok)).is_err());
+
+    // 3. Mid-frame timeout must trigger an interrupt over a separate TCP connection.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_ops: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_ops);
+
+    let server = std::thread::spawn(move || {
+        // Connection 1: handle `clone`, then stall mid-frame on `eval`.
+        let (mut conn1, _) = listener.accept().unwrap();
+        conn1
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut r1 = BufReader::new(conn1.try_clone().unwrap());
+        let req1 = decode_from_reader(&mut r1).unwrap();
+        assert_eq!(req1.get_str("op"), Some("clone"));
+        let id1 = req1.get_str("id").unwrap().to_string();
+        let resp1 = bencode_dict(&[
+            ("id", Value::str_val(id1)),
+            ("new-session", Value::str_val("sess-1")),
+            ("status", Value::List(vec![Value::str_val("done")])),
+        ]);
+        conn1.write_all(&resp1).unwrap();
+        conn1.flush().unwrap();
+
+        let req2 = decode_from_reader(&mut r1).unwrap();
+        assert_eq!(req2.get_str("op"), Some("eval"));
+        let id2 = req2.get_str("id").unwrap().to_string();
+        // Send a partial Bencode dictionary frame and stall so timeout occurs mid-frame.
+        write!(conn1, "d2:id{}:{}", id2.len(), id2).unwrap();
+        conn1.flush().unwrap();
+
+        // Accept follow-up separate TCP connections for `interrupt` (and `close` on Drop).
+        listener.set_nonblocking(false).unwrap();
+        for _ in 0..2 {
+            if let Ok((mut conn_aux, _)) = listener.accept() {
+                let _ = conn_aux.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut r_aux = BufReader::new(conn_aux.try_clone().unwrap());
+                if let Ok(req_aux) = decode_from_reader(&mut r_aux) {
+                    if let Some(op) = req_aux.get_str("op") {
+                        seen_clone.lock().unwrap().push(op.to_string());
+                    }
+                    if let Some(aux_id) = req_aux.get_str("id") {
+                        let done = bencode_dict(&[
+                            ("id", Value::str_val(aux_id)),
+                            ("status", Value::List(vec![Value::str_val("done")])),
+                        ]);
+                        let _ = conn_aux.write_all(&done);
+                        let _ = conn_aux.flush();
+                    }
+                }
+            }
+        }
+        drop(conn1);
+    });
+
+    {
+        let mut client = NreplClient::connect(port, Duration::from_millis(300)).unwrap();
+        let err = client.eval("(+ 1 2)", None, 1024).unwrap_err();
+        assert!(err.contains("bencode"), "expected bencode timeout: {err}");
+    }
+    server.join().unwrap();
+    let ops = seen_ops.lock().unwrap().clone();
+    assert!(
+        ops.iter().any(|op| op == "interrupt"),
+        "expected separate-connection interrupt on mid-frame timeout, got: {ops:?}"
+    );
+}
+
+#[test]
+fn nrepl_status_fail_closed() {
+    use cljember::bencode::NreplClient;
+    use std::io::{BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    // 1. Mock nREPL server testing:
+    //    (a) `eval-code --ns no.such.ns` receiving `namespace-not-found` -> exit 254 EVAL_ERROR
+    //    (b) `max_bytes` value truncation preserving prefix instead of dropping value
+    //    (c) `test run-changed` reload receiving bare `done` without OK marker -> Err (exit 255)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            while let Ok(req) = decode_from_reader(&mut reader) {
+                let op = req.get_str("op").unwrap_or("");
+                let id = req.get_str("id").unwrap_or("").to_string();
+                match op {
+                    "describe" => {
+                        let resp = bencode_dict(&[
+                            ("id", Value::str_val(&id)),
+                            ("ops", Value::Dict(BTreeMap::new())),
+                            ("status", Value::List(vec![Value::str_val("done")])),
+                        ]);
+                        if stream.write_all(&resp).is_err() {
+                            break;
+                        }
+                    }
+                    "clone" => {
+                        let resp = bencode_dict(&[
+                            ("id", Value::str_val(&id)),
+                            ("new-session", Value::str_val("mock-sess")),
+                            ("status", Value::List(vec![Value::str_val("done")])),
+                        ]);
+                        if stream.write_all(&resp).is_err() {
+                            break;
+                        }
+                    }
+                    "close" => {
+                        let resp = bencode_dict(&[
+                            ("id", Value::str_val(&id)),
+                            ("status", Value::List(vec![Value::str_val("done")])),
+                        ]);
+                        let _ = stream.write_all(&resp);
+                        break;
+                    }
+                    "eval" => {
+                        let code = req.get_str("code").unwrap_or("");
+                        let ns = req.get_str("ns");
+                        let resp = if code.contains("__cljember-preload") {
+                            bencode_dict(&[
+                                ("id", Value::str_val(&id)),
+                                ("value", Value::str_val("\"none\"")),
+                                ("status", Value::List(vec![Value::str_val("done")])),
+                            ])
+                        } else if ns == Some("no.such.ns") {
+                            bencode_dict(&[
+                                ("id", Value::str_val(&id)),
+                                (
+                                    "status",
+                                    Value::List(vec![
+                                        Value::str_val("namespace-not-found"),
+                                        Value::str_val("error"),
+                                        Value::str_val("done"),
+                                    ]),
+                                ),
+                            ])
+                        } else if code.contains("LARGE_VALUE") {
+                            let big = format!("\"{}\"", "x".repeat(200));
+                            bencode_dict(&[
+                                ("id", Value::str_val(&id)),
+                                ("value", Value::str_val(big)),
+                                ("status", Value::List(vec![Value::str_val("done")])),
+                            ])
+                        } else if code == "STOP_SERVER" {
+                            let done = bencode_dict(&[
+                                ("id", Value::str_val(&id)),
+                                ("status", Value::List(vec![Value::str_val("done")])),
+                            ]);
+                            let _ = stream.write_all(&done);
+                            return;
+                        } else {
+                            // Reload or generic eval: return bare `done` with NO marker!
+                            bencode_dict(&[
+                                ("id", Value::str_val(&id)),
+                                ("status", Value::List(vec![Value::str_val("done")])),
+                            ])
+                        };
+                        if stream.write_all(&resp).is_err() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::write(root.join("deps.edn"), "{:paths [\"src\"]}\n").unwrap();
+    fs::write(root.join("src/demo/a.clj"), "(ns demo.a)\n(defn f [] 1)\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let port_str = port.to_string();
+
+    // (a) namespace-not-found -> exit 254, EVAL_ERROR
+    let out = Command::new(bin)
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--ns",
+            "no.such.ns",
+            "--code",
+            "(+ 1 2)",
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(254),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["Status"], "EVAL_ERROR");
+    assert!(j["Exception"].as_str().unwrap_or("").contains("no.such.ns"));
+
+    // (b) max_bytes truncation preserves value prefix
+    let mut client = NreplClient::connect(port, Duration::from_secs(2)).unwrap();
+    let trunc_resp = client.eval("LARGE_VALUE", None, 32).unwrap();
+    assert!(trunc_resp.truncated);
+    assert!(
+        !trunc_resp.values.is_empty(),
+        "oversized value must retain prefix"
+    );
+    assert_eq!(trunc_resp.values[0].len(), 32);
+
+    // (c) reload receiving bare `done` without OK marker -> fail-closed Err (exit 255)
+    let reload_out = Command::new(bin)
+        .args([
+            "test",
+            "run-changed",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--paths",
+            "src/demo/a.clj",
+            "--no-lint",
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        reload_out.status.code(),
+        Some(255),
+        "bare done without reload marker must fail closed: stdout={} stderr={}",
+        String::from_utf8_lossy(&reload_out.stdout),
+        String::from_utf8_lossy(&reload_out.stderr)
+    );
+
+    let _ = client.eval("STOP_SERVER", None, 64);
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn end_to_end_live_eval_code_read_cond() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let _guard = StopGuard {
+        bin,
+        runtime: runtime.path(),
+        pdir,
+    };
+
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"] :deps {org.clojure/clojure {:mvn/version "1.12.0"}}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("src/demo/core.cljc"), "(ns demo.core)\n").unwrap();
+
+    // 1. Reader conditional in eval-code
+    let out = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            pdir,
+            "--code",
+            "#?(:clj 42 :cljs 0)",
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "eval-code read-cond failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["Status"], "OK");
+    assert_eq!(j["Values"], serde_json::json!(["42"]));
+
+    // 2. Non-existent --ns returns exit 254 EVAL_ERROR (never silent OK)
+    let bad_ns = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            pdir,
+            "--ns",
+            "no.such.ns",
+            "--code",
+            "(+ 1 2)",
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad_ns.status.code(),
+        Some(254),
+        "{:?}",
+        String::from_utf8_lossy(&bad_ns.stdout)
+    );
+    let jb: serde_json::Value = serde_json::from_slice(&bad_ns.stdout).unwrap();
+    assert_eq!(jb["Status"], "EVAL_ERROR");
+
+    // 3. Oversized eval value retains prefix and sets Truncated = true
+    let big = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            pdir,
+            "--code",
+            "(apply str (repeat 200 \"z\"))",
+            "--max-bytes",
+            "40",
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(big.status.success());
+    let jbig: serde_json::Value = serde_json::from_slice(&big.stdout).unwrap();
+    assert_eq!(jbig["Status"], "OK");
+    assert_eq!(jbig["Truncated"], true);
+    let v0 = jbig["Values"][0].as_str().expect("truncated value prefix");
+    assert!(v0.starts_with("\"zzzz") && v0.len() <= 40, "got {v0:?}");
+}

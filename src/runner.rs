@@ -658,22 +658,40 @@ fn execute_eval_once(opts: &EvalOptions) -> Result<EvalReport, String> {
         "(let [rdr (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. {code_lit})) \
                eof (Object.)] \
            (loop [last-v nil] \
-             (let [form (clojure.core/read {{:eof eof}} rdr)] \
+             (let [form (clojure.core/read {{:eof eof :read-cond :allow :features #{{:clj}}}} rdr)] \
                (if (identical? form eof) \
                  (binding [*print-length* {} *print-level* {}] (pr-str last-v)) \
                  (recur (clojure.core/eval form))))))",
         opts.max_length, opts.max_depth
     );
     let mut resp = client.eval(&wrapped, opts.ns.as_deref(), opts.max_bytes)?;
+    let was_truncated = resp.truncated;
     resp.values = resp
         .values
         .into_iter()
-        .map(|v| unquote_clojure_string(&v))
+        .map(|v| {
+            if was_truncated && v.starts_with('"') && (!v.ends_with('"') || v.len() == 1) {
+                unquote_clojure_prefix(&v[1..])
+            } else {
+                unquote_clojure_string(&v)
+            }
+        })
         .collect();
     if let Some(st) = &state_opt {
         touch_activity(&st.touch_path);
     }
-    let status = if resp.ex.is_some() {
+    let has_error_status = resp.status.iter().any(|s| {
+        matches!(
+            s.as_str(),
+            "error"
+                | "eval-error"
+                | "namespace-not-found"
+                | "unknown-session"
+                | "session-closed"
+                | "interrupted"
+        )
+    });
+    let status = if resp.ex.is_some() || resp.root_ex.is_some() || has_error_status {
         "EVAL_ERROR"
     } else {
         "OK"
@@ -688,10 +706,27 @@ fn execute_eval_once(opts: &EvalOptions) -> Result<EvalReport, String> {
     } else {
         resp.stderr
     };
-    let exception = resp
+    let mut exception = resp
         .ex
         .or(resp.root_ex)
         .map(|e| if opts.strip_ansi { strip_ansi(&e) } else { e });
+    if status == "EVAL_ERROR" && exception.is_none() {
+        let msg = if resp.status.contains("namespace-not-found") {
+            format!(
+                "Namespace `{}` was not found in the warm JVM.",
+                opts.ns.as_deref().unwrap_or("<unknown>")
+            )
+        } else if resp.status.contains("interrupted") {
+            "Evaluation was interrupted.".to_string()
+        } else if resp.status.contains("unknown-session") || resp.status.contains("session-closed")
+        {
+            "nREPL session was closed or not found.".to_string()
+        } else {
+            let list: Vec<&str> = resp.status.iter().map(String::as_str).collect();
+            format!("nREPL evaluation failed with status [{}].", list.join(", "))
+        };
+        exception = Some(msg);
+    }
     Ok(EvalReport {
         status: status.to_string(),
         session,
@@ -2149,6 +2184,10 @@ fn reload_via_nrepl(
                 Some(fallback_error_output(&resp)),
             ));
         }
+        return Err(format!(
+            "nREPL reload did not return completion marker (status: {:?})",
+            resp.status
+        ));
     }
     Ok((t_reload.elapsed().as_millis() as u64, None))
 }
@@ -2424,6 +2463,14 @@ pub fn unquote_clojure_string(s: &str) -> String {
     let Some(inner) = s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) else {
         return s.to_string();
     };
+    unquote_clojure_inner(inner, false)
+}
+
+fn unquote_clojure_prefix(inner: &str) -> String {
+    unquote_clojure_inner(inner, true)
+}
+
+fn unquote_clojure_inner(inner: &str, drop_incomplete_tail: bool) -> String {
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
@@ -2451,7 +2498,7 @@ pub fn unquote_clojure_string(s: &str) -> String {
                     && let Some(ch) = char::from_u32(code)
                 {
                     out.push(ch);
-                } else {
+                } else if !drop_incomplete_tail {
                     out.push_str("\\u");
                     out.push_str(&hex);
                 }
@@ -2460,7 +2507,11 @@ pub fn unquote_clojure_string(s: &str) -> String {
                 out.push('\\');
                 out.push(other);
             }
-            None => out.push('\\'),
+            None => {
+                if !drop_incomplete_tail {
+                    out.push('\\');
+                }
+            }
         }
     }
     out

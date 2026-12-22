@@ -1,7 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
+
+/// Maximum byte-string payload accepted from a Bencode peer (64 MiB).
+pub const MAX_BENCODE_STRING_LEN: usize = 64 * 1024 * 1024;
+/// Maximum ASCII digits/characters in an integer or byte-string length prefix.
+pub const MAX_BENCODE_TOKEN_LEN: usize = 32;
+/// Maximum nested list/dictionary depth accepted by the Bencode decoder.
+pub const MAX_BENCODE_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
@@ -87,88 +94,159 @@ fn is_timeout_io(e: &std::io::Error) -> bool {
 }
 
 pub fn decode_from_reader<R: BufRead>(r: &mut R) -> Result<Value, String> {
-    decode_from_reader_inner(r).map_err(|e| e.msg)
+    decode_from_reader_inner(r, 0).map_err(|e| e.msg)
 }
 
-fn decode_from_reader_inner<R: BufRead>(r: &mut R) -> Result<Value, DecodeError> {
+fn decode_from_reader_inner<R: BufRead>(r: &mut R, depth: usize) -> Result<Value, DecodeError> {
     let mut prefix = [0u8; 1];
     r.read_exact(&mut prefix).map_err(|e| DecodeError {
         timed_out: is_timeout_io(&e),
         msg: format!("bencode read error: {e}"),
     })?;
-    decode_with_first(prefix[0], r).map_err(|msg| DecodeError {
-        msg,
+    decode_with_first(prefix[0], r, depth)
+}
+
+fn read_until_bounded<R: BufRead>(
+    r: &mut R,
+    delim: u8,
+    max_len: usize,
+    buf: &mut Vec<u8>,
+    what: &str,
+) -> Result<(), DecodeError> {
+    let mut byte = [0u8; 1];
+    for _ in 0..=max_len {
+        r.read_exact(&mut byte).map_err(|e| DecodeError {
+            timed_out: is_timeout_io(&e),
+            msg: format!("bencode {what} read error: {e}"),
+        })?;
+        if byte[0] == delim {
+            return Ok(());
+        }
+        buf.push(byte[0]);
+    }
+    Err(DecodeError {
         timed_out: false,
+        msg: format!("bencode {what} token exceeds {max_len} bytes"),
     })
 }
 
-fn decode_with_first<R: BufRead>(first: u8, r: &mut R) -> Result<Value, String> {
+fn decode_with_first<R: BufRead>(first: u8, r: &mut R, depth: usize) -> Result<Value, DecodeError> {
     match first {
         b'i' => {
             let mut buf = Vec::new();
-            r.read_until(b'e', &mut buf)
-                .map_err(|e| format!("bencode int read error: {e}"))?;
-            if buf.last() != Some(&b'e') {
-                return Err("unterminated bencode int".to_string());
-            }
-            buf.pop();
-            let s = std::str::from_utf8(&buf).map_err(|e| format!("invalid utf8 in int: {e}"))?;
-            let n = s
-                .parse::<i64>()
-                .map_err(|e| format!("invalid bencode int '{s}': {e}"))?;
+            read_until_bounded(r, b'e', MAX_BENCODE_TOKEN_LEN, &mut buf, "int")?;
+            let s = std::str::from_utf8(&buf).map_err(|e| DecodeError {
+                timed_out: false,
+                msg: format!("invalid utf8 in int: {e}"),
+            })?;
+            let n = s.parse::<i64>().map_err(|e| DecodeError {
+                timed_out: false,
+                msg: format!("invalid bencode int '{s}': {e}"),
+            })?;
             Ok(Value::Int(n))
         }
         b'l' => {
+            if depth >= MAX_BENCODE_DEPTH {
+                return Err(DecodeError {
+                    timed_out: false,
+                    msg: format!("bencode nesting depth exceeds limit ({MAX_BENCODE_DEPTH})"),
+                });
+            }
             let mut items = Vec::new();
             loop {
                 let mut b = [0u8; 1];
-                r.read_exact(&mut b)
-                    .map_err(|e| format!("bencode list read error: {e}"))?;
+                r.read_exact(&mut b).map_err(|e| DecodeError {
+                    timed_out: is_timeout_io(&e),
+                    msg: format!("bencode list read error: {e}"),
+                })?;
                 if b[0] == b'e' {
                     break;
                 }
-                items.push(decode_with_first(b[0], r)?);
+                items.push(decode_with_first(b[0], r, depth + 1)?);
             }
             Ok(Value::List(items))
         }
         b'd' => {
+            if depth >= MAX_BENCODE_DEPTH {
+                return Err(DecodeError {
+                    timed_out: false,
+                    msg: format!("bencode nesting depth exceeds limit ({MAX_BENCODE_DEPTH})"),
+                });
+            }
             let mut map = BTreeMap::new();
             loop {
                 let mut b = [0u8; 1];
-                r.read_exact(&mut b)
-                    .map_err(|e| format!("bencode dict read error: {e}"))?;
+                r.read_exact(&mut b).map_err(|e| DecodeError {
+                    timed_out: is_timeout_io(&e),
+                    msg: format!("bencode dict read error: {e}"),
+                })?;
                 if b[0] == b'e' {
                     break;
                 }
-                let key_val = decode_with_first(b[0], r)?;
+                let key_val = decode_with_first(b[0], r, depth + 1)?;
                 let key = match key_val {
                     Value::Bytes(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                    _ => return Err("bencode dict key must be bytes".to_string()),
+                    _ => {
+                        return Err(DecodeError {
+                            timed_out: false,
+                            msg: "bencode dict key must be bytes".to_string(),
+                        });
+                    }
                 };
-                let val = decode_from_reader(r)?;
+                let val = decode_from_reader_inner(r, depth + 1)?;
                 map.insert(key, val);
             }
             Ok(Value::Dict(map))
         }
         b'0'..=b'9' => {
             let mut len_buf = vec![first];
-            r.read_until(b':', &mut len_buf)
-                .map_err(|e| format!("bencode byte-string len error: {e}"))?;
-            if len_buf.last() != Some(&b':') {
-                return Err("unterminated bencode byte-string length".to_string());
+            read_until_bounded(
+                r,
+                b':',
+                MAX_BENCODE_TOKEN_LEN,
+                &mut len_buf,
+                "byte-string len",
+            )?;
+            let len_str = std::str::from_utf8(&len_buf).map_err(|e| DecodeError {
+                timed_out: false,
+                msg: format!("invalid utf8 in len: {e}"),
+            })?;
+            let len = len_str.parse::<usize>().map_err(|e| DecodeError {
+                timed_out: false,
+                msg: format!("invalid bencode length '{len_str}': {e}"),
+            })?;
+            if len > MAX_BENCODE_STRING_LEN {
+                return Err(DecodeError {
+                    timed_out: false,
+                    msg: format!(
+                        "bencode byte-string length {len} exceeds limit ({MAX_BENCODE_STRING_LEN})"
+                    ),
+                });
             }
-            len_buf.pop();
-            let len_str =
-                std::str::from_utf8(&len_buf).map_err(|e| format!("invalid utf8 in len: {e}"))?;
-            let len = len_str
-                .parse::<usize>()
-                .map_err(|e| format!("invalid bencode length '{len_str}': {e}"))?;
-            let mut data = vec![0u8; len];
-            r.read_exact(&mut data)
-                .map_err(|e| format!("bencode byte-string data error: {e}"))?;
+            let mut data = Vec::with_capacity(len.min(64 * 1024));
+            let mut remaining = len;
+            let mut chunk = [0u8; 8192];
+            while remaining > 0 {
+                let want = remaining.min(chunk.len());
+                let n = r.read(&mut chunk[..want]).map_err(|e| DecodeError {
+                    timed_out: is_timeout_io(&e),
+                    msg: format!("bencode byte-string data error: {e}"),
+                })?;
+                if n == 0 {
+                    return Err(DecodeError {
+                        timed_out: false,
+                        msg: "unexpected EOF in bencode byte-string".to_string(),
+                    });
+                }
+                data.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
             Ok(Value::Bytes(data))
         }
-        other => Err(format!("unexpected bencode prefix byte: 0x{other:02x}")),
+        other => Err(DecodeError {
+            timed_out: false,
+            msg: format!("unexpected bencode prefix byte: 0x{other:02x}"),
+        }),
     }
 }
 
@@ -180,14 +258,45 @@ pub struct EvalResponse {
     pub ns: Option<String>,
     pub ex: Option<String>,
     pub root_ex: Option<String>,
+    pub status: BTreeSet<String>,
     pub truncated: bool,
 }
 
 pub struct NreplClient {
+    port: u16,
     reader: BufReader<TcpStream>,
     writer: TcpStream,
     session: Option<String>,
     next_id: u64,
+    poisoned: bool,
+}
+
+fn send_control_on_fresh_conn(
+    port: u16,
+    msg: BTreeMap<String, Value>,
+    id: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("failed to connect control nREPL socket on 127.0.0.1:{port}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut buf = Vec::new();
+    Value::Dict(msg).encode(&mut buf);
+    stream
+        .write_all(&buf)
+        .map_err(|e| format!("nREPL control write error: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("nREPL control flush error: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    while let Ok(resp) = decode_from_reader_inner(&mut reader, 0) {
+        if resp.get_str("id") == Some(id) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 impl NreplClient {
@@ -205,10 +314,12 @@ impl NreplClient {
             .try_clone()
             .map_err(|e| format!("failed to clone nREPL socket: {e}"))?;
         Ok(Self {
+            port,
             reader: BufReader::new(stream),
             writer,
             session: None,
             next_id: 1,
+            poisoned: false,
         })
     }
 
@@ -229,22 +340,34 @@ impl NreplClient {
     fn send(&mut self, msg: BTreeMap<String, Value>) -> Result<(), String> {
         let mut buf = Vec::new();
         Value::Dict(msg).encode(&mut buf);
-        self.writer
+        if let Err(e) = self
+            .writer
             .write_all(&buf)
-            .map_err(|e| format!("nREPL write error: {e}"))?;
-        self.writer
-            .flush()
-            .map_err(|e| format!("nREPL flush error: {e}"))
+            .and_then(|()| self.writer.flush())
+        {
+            self.poisoned = true;
+            return Err(format!("nREPL write error: {e}"));
+        }
+        Ok(())
     }
 
     pub fn describe(&mut self) -> Result<Value, String> {
+        if self.poisoned {
+            return Err("nREPL socket poisoned by prior error".to_string());
+        }
         let id = self.alloc_id();
         let mut msg = BTreeMap::new();
         msg.insert("op".to_string(), Value::str_val("describe"));
         msg.insert("id".to_string(), Value::str_val(id.clone()));
         self.send(msg)?;
         loop {
-            let resp = decode_from_reader(&mut self.reader)?;
+            let resp = match decode_from_reader_inner(&mut self.reader, 0) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e.msg);
+                }
+            };
             if resp.get_str("id") == Some(id.as_str()) {
                 return Ok(resp);
             }
@@ -252,13 +375,22 @@ impl NreplClient {
     }
 
     pub fn clone_session(&mut self) -> Result<String, String> {
+        if self.poisoned {
+            return Err("nREPL socket poisoned by prior error".to_string());
+        }
         let id = self.alloc_id();
         let mut msg = BTreeMap::new();
         msg.insert("op".to_string(), Value::str_val("clone"));
         msg.insert("id".to_string(), Value::str_val(id.clone()));
         self.send(msg)?;
         loop {
-            let resp = decode_from_reader(&mut self.reader)?;
+            let resp = match decode_from_reader_inner(&mut self.reader, 0) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e.msg);
+                }
+            };
             if resp.get_str("id") == Some(id.as_str()) {
                 if let Some(new_sess) = resp.get_str("new-session") {
                     let s = new_sess.to_string();
@@ -280,19 +412,7 @@ impl NreplClient {
         msg.insert("id".to_string(), Value::str_val(id.clone()));
         msg.insert("session".to_string(), Value::str_val(sess));
         msg.insert("interrupt-id".to_string(), Value::str_val(interrupt_id));
-        self.send(msg)?;
-        let prev_timeout = self.reader.get_ref().read_timeout().ok().flatten();
-        let _ = self
-            .reader
-            .get_ref()
-            .set_read_timeout(Some(Duration::from_secs(2)));
-        while let Ok(resp) = decode_from_reader(&mut self.reader) {
-            if resp.get_str("id") == Some(id.as_str()) {
-                break;
-            }
-        }
-        let _ = self.reader.get_ref().set_read_timeout(prev_timeout);
-        Ok(())
+        send_control_on_fresh_conn(self.port, msg, &id, Duration::from_secs(2))
     }
 
     pub fn close_session(&mut self) -> Result<(), String> {
@@ -304,13 +424,16 @@ impl NreplClient {
         msg.insert("op".to_string(), Value::str_val("close"));
         msg.insert("id".to_string(), Value::str_val(id.clone()));
         msg.insert("session".to_string(), Value::str_val(sess));
+        if self.poisoned {
+            return send_control_on_fresh_conn(self.port, msg, &id, Duration::from_secs(1));
+        }
         self.send(msg)?;
         let prev_timeout = self.reader.get_ref().read_timeout().ok().flatten();
         let _ = self
             .reader
             .get_ref()
             .set_read_timeout(Some(Duration::from_secs(1)));
-        while let Ok(resp) = decode_from_reader(&mut self.reader) {
+        while let Ok(resp) = decode_from_reader_inner(&mut self.reader, 0) {
             if resp.get_str("id") == Some(id.as_str()) {
                 break;
             }
@@ -325,6 +448,9 @@ impl NreplClient {
         ns: Option<&str>,
         max_bytes: usize,
     ) -> Result<EvalResponse, String> {
+        if self.poisoned {
+            return Err("nREPL socket poisoned by prior error".to_string());
+        }
         if self.session.is_none() {
             self.clone_session()?;
         }
@@ -347,12 +473,14 @@ impl NreplClient {
         let mut out_ns = None;
         let mut ex = None;
         let mut root_ex = None;
+        let mut status_set = BTreeSet::new();
         let mut truncated = false;
 
         loop {
-            let resp = match decode_from_reader_inner(&mut self.reader) {
+            let resp = match decode_from_reader_inner(&mut self.reader, 0) {
                 Ok(r) => r,
                 Err(err) => {
+                    self.poisoned = true;
                     if err.timed_out {
                         let _ = self.interrupt(&id);
                     }
@@ -363,10 +491,23 @@ impl NreplClient {
                 continue;
             }
             if let Some(v) = resp.get_str("value") {
-                if values.iter().map(|s: &String| s.len()).sum::<usize>() + v.len() <= max_bytes {
-                    values.push(v.to_string());
-                } else {
+                let used: usize = values.iter().map(|s: &String| s.len()).sum();
+                if used >= max_bytes {
                     truncated = true;
+                } else {
+                    let remaining = max_bytes - used;
+                    if v.len() <= remaining {
+                        values.push(v.to_string());
+                    } else {
+                        let mut end = remaining;
+                        while end > 0 && !v.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        if end > 0 {
+                            values.push(v[..end].to_string());
+                        }
+                        truncated = true;
+                    }
                 }
             }
             if let Some(out) = resp.get_str("out") {
@@ -389,17 +530,16 @@ impl NreplClient {
                 .and_then(|d| d.get("status"))
                 .and_then(Value::as_list)
             {
-                let done = status.iter().any(|s| {
+                for s in status.iter().filter_map(Value::as_str) {
+                    status_set.insert(s.to_string());
+                }
+                if status.iter().any(|s| {
                     matches!(
                         s.as_str(),
-                        Some("done") | Some("eval-error") | Some("interrupted")
+                        Some("done") | Some("session-closed") | Some("unknown-session")
                     )
-                });
-                if status.iter().any(|s| s.as_str() == Some("done")) {
+                }) {
                     break;
-                }
-                if done && ex.is_some() && !status.iter().any(|s| s.as_str() == Some("done")) {
-                    continue;
                 }
             }
         }
@@ -411,6 +551,7 @@ impl NreplClient {
             ns: out_ns,
             ex,
             root_ex,
+            status: status_set,
             truncated,
         })
     }
