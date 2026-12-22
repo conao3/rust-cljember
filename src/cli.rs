@@ -606,10 +606,12 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
             }
             ReplSubcommand::StopSession(args) => {
                 let stopped = stop_session(&args.project_dir).map_err(|e| (EXIT_HOST_ERROR, e))?;
+                let canon_dir = fs::canonicalize(&args.project_dir)
+                    .unwrap_or_else(|_| args.project_dir.clone());
                 let report = StopSessionReport {
                     status: "OK".to_string(),
                     stopped,
-                    project_dir: args.project_dir.to_string_lossy().into_owned(),
+                    project_dir: canon_dir.to_string_lossy().into_owned(),
                 };
                 match output {
                     OutputFormat::Json => {

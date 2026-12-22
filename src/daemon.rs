@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,6 +15,8 @@ use sha2::{Digest, Sha256};
 use crate::bencode::NreplClient;
 use crate::deps_edn::{ProjectConfig, jvm_boot_flags};
 use crate::ns_graph::{DefInfo, ProjectNsGraph};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredDef {
@@ -151,15 +154,36 @@ pub(crate) fn read_to_string_nofollow(path: &Path) -> std::io::Result<String> {
     Ok(out)
 }
 
-fn write_private_nofollow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Atomically write `bytes` to `path` with mode `0600` using a unique `create_new` temporary file
+/// in the same directory and `fs::rename`.
+pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to overwrite symlink",
+        ));
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("state");
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{base}.{pid}.{seq}.tmp"));
     let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .write(true)
         .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)
+        .open(&tmp_path)?;
+    let res = file
+        .write_all(bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| fs::rename(&tmp_path, path));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
 }
 
 pub fn runtime_dir() -> Result<PathBuf, String> {
@@ -174,6 +198,7 @@ pub fn runtime_dir() -> Result<PathBuf, String> {
                 .create(&base)
                 .map_err(|e| format!("failed to create runtime dir {}: {e}", base.display()))?;
         }
+        verify_private_dir(&base, false)?;
         let dir = base.join("cljember");
         ensure_private_dir(&dir, false)?;
         Ok(dir)
@@ -205,37 +230,58 @@ pub fn project_hash(project_dir: &Path) -> Result<(PathBuf, String), String> {
     Ok((canon, hex[..16].to_string()))
 }
 
+fn hash_bytes_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn hash_optional_file(hasher: &mut Sha256, label: &str, path: &Path) {
+    hash_bytes_prefixed(hasher, label.as_bytes());
+    if path.is_file()
+        && let Ok(bytes) = fs::read(path)
+    {
+        hasher.update([1]);
+        hash_bytes_prefixed(hasher, &bytes);
+    } else {
+        hasher.update([0]);
+    }
+}
+
 pub fn compute_manifest_hash(project_dir: &Path, config: &ProjectConfig) -> String {
     let mut hasher = Sha256::new();
     for rel in ["deps.edn", "tests.edn", ".cljember.edn"] {
-        let p = project_dir.join(rel);
-        hasher.update(rel.as_bytes());
-        if let Ok(bytes) = fs::read(&p) {
-            hasher.update(&bytes);
-        }
+        hash_optional_file(&mut hasher, rel, &project_dir.join(rel));
     }
+    hasher.update((config.local_roots.len() as u64).to_le_bytes());
     for root in &config.local_roots {
         let manifest = project_dir.join(root).join("deps.edn");
-        hasher.update((root.len() as u64).to_le_bytes());
-        hasher.update(root.as_bytes());
-        if manifest.is_file()
-            && let Ok(bytes) = fs::read(&manifest)
-        {
-            hasher.update([1]);
-            hasher.update((bytes.len() as u64).to_le_bytes());
-            hasher.update(&bytes);
-        } else {
-            hasher.update([0]);
-        }
+        hash_optional_file(&mut hasher, root, &manifest);
     }
+    hasher.update((config.aliases.len() as u64).to_le_bytes());
     for a in &config.aliases {
-        hasher.update(a.as_bytes());
-        hasher.update(b"|");
+        hash_bytes_prefixed(&mut hasher, a.as_bytes());
     }
+    hasher.update((config.extra_env.len() as u64).to_le_bytes());
     for (k, v) in &config.extra_env {
-        hasher.update(k.as_bytes());
-        hasher.update(b"=");
-        hasher.update(v.as_bytes());
+        hash_bytes_prefixed(&mut hasher, k.as_bytes());
+        hash_bytes_prefixed(&mut hasher, v.as_bytes());
+    }
+    let boot_flags = jvm_boot_flags();
+    hasher.update((boot_flags.len() as u64).to_le_bytes());
+    for flag in &boot_flags {
+        hash_bytes_prefixed(&mut hasher, flag.as_bytes());
+    }
+    if let Ok(clj_cfg) = std::env::var("CLJ_CONFIG")
+        && !clj_cfg.is_empty()
+    {
+        hasher.update([1]);
+        hash_optional_file(
+            &mut hasher,
+            "CLJ_CONFIG",
+            &Path::new(&clj_cfg).join("deps.edn"),
+        );
+    } else {
+        hasher.update([0]);
     }
     hex_digest(&hasher.finalize())
 }
@@ -377,14 +423,45 @@ pub fn process_start_time(pid: u32) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-pub fn is_managed_daemon_alive(st: &ManagedSessionState) -> bool {
+fn process_start_time_with_retry(pid: u32) -> Option<String> {
+    for attempt in 0..5 {
+        if let Some(st) = process_start_time(pid) {
+            return Some(st);
+        }
+        if !is_pid_alive(pid) {
+            return None;
+        }
+        if attempt < 4 {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    None
+}
+
+pub fn is_managed_daemon_alive_with(
+    st: &ManagedSessionState,
+    mut start_time_fn: impl FnMut(u32) -> Option<String>,
+    mut probe_fn: impl FnMut(u16) -> bool,
+) -> bool {
     if !is_pid_alive(st.pid) {
         return false;
     }
-    let Some(expected) = st.pid_start_time.as_deref() else {
-        return false;
-    };
-    process_start_time(st.pid).as_deref() == Some(expected)
+    match (st.pid_start_time.as_deref(), start_time_fn(st.pid)) {
+        (Some(expected), Some(actual)) => actual == expected,
+        (None, _) | (Some(_), None) => {
+            if st.port > 0 {
+                probe_fn(st.port)
+            } else {
+                Path::new(&st.log_path).is_file()
+            }
+        }
+    }
+}
+
+pub fn is_managed_daemon_alive(st: &ManagedSessionState) -> bool {
+    is_managed_daemon_alive_with(st, process_start_time_with_retry, |port| {
+        probe_nrepl(port, Duration::from_millis(500))
+    })
 }
 
 pub fn kill_pid(pid: u32) {
@@ -416,65 +493,172 @@ fn probe_nrepl(port: u16, timeout: Duration) -> bool {
     client.describe().is_ok()
 }
 
+fn hydrate_state_paths(rdir: &Path, hash: &str, st: &mut ManagedSessionState) {
+    st.log_path = rdir
+        .join(format!("{hash}.log"))
+        .to_string_lossy()
+        .into_owned();
+    st.touch_path = rdir
+        .join(format!("{hash}.touch"))
+        .to_string_lossy()
+        .into_owned();
+}
+
 pub fn load_state(project_dir: &Path) -> Result<(PathBuf, Option<ManagedSessionState>), String> {
     let (_, hash) = project_hash(project_dir)?;
     let rdir = runtime_dir()?;
     let state_path = rdir.join(format!("{hash}.json"));
-    let Ok(text) = read_to_string_nofollow(&state_path) else {
-        return Ok((state_path, None));
-    };
-    let mut parsed = serde_json::from_str::<ManagedSessionState>(&text).ok();
-    if let Some(st) = parsed.as_mut() {
-        st.log_path = rdir
-            .join(format!("{hash}.log"))
-            .to_string_lossy()
-            .into_owned();
-        st.touch_path = rdir
-            .join(format!("{hash}.touch"))
-            .to_string_lossy()
-            .into_owned();
+    let mut last_err = String::new();
+    for attempt in 0..5 {
+        match read_to_string_nofollow(&state_path) {
+            Ok(text) => match serde_json::from_str::<ManagedSessionState>(&text) {
+                Ok(mut st) => {
+                    hydrate_state_paths(&rdir, &hash, &mut st);
+                    return Ok((state_path, Some(st)));
+                }
+                Err(e) => {
+                    last_err = format!(
+                        "failed to parse session state {}: {e}",
+                        state_path.display()
+                    );
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((state_path, None));
+            }
+            Err(e) => {
+                return Err(format!("failed to read {}: {e}", state_path.display()));
+            }
+        }
+        if attempt < 4 {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
-    Ok((state_path, parsed))
+    Err(last_err)
 }
 
 pub fn save_state(state_path: &Path, state: &ManagedSessionState) -> Result<(), String> {
     let json = serde_json::to_string_pretty(state)
         .map_err(|e| format!("failed to serialize session state: {e}"))?;
-    write_private_nofollow(state_path, json.as_bytes())
+    atomic_write_private(state_path, json.as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", state_path.display()))
 }
 
+/// Save `state` under the project lock only if `{hash}.json` still belongs to the same live PID,
+/// preventing a completed command from resurrecting or overwriting a stopped/replaced session.
+pub fn save_state_if_current(
+    project_dir: &Path,
+    state_path: &Path,
+    state: &ManagedSessionState,
+) -> Result<bool, String> {
+    let (_, hash) = project_hash(project_dir)?;
+    let rdir = runtime_dir()?;
+    let _lock = lock_project(&rdir, &hash)?;
+    let Some(curr) = load_state(project_dir)?.1 else {
+        return Ok(false);
+    };
+    if curr.pid != state.pid || !is_managed_daemon_alive(state) {
+        return Ok(false);
+    }
+    touch_activity(&state.touch_path);
+    save_state(state_path, state)?;
+    Ok(true)
+}
+
 pub fn touch_activity(touch_path: &str) {
-    let _ = write_private_nofollow(Path::new(touch_path), now_ms().to_string().as_bytes());
+    let _ = atomic_write_private(Path::new(touch_path), now_ms().to_string().as_bytes());
 }
 
 /// Exclusive per-project advisory lock (`flock`) serializing the check-and-spawn critical
 /// section so concurrent `warm-up` / `run-changed` invocations never boot duplicate JVMs.
-/// The lock is released when the guard (file descriptor) is dropped.
 struct ProjectLock {
     _file: File,
 }
 
+/// Exclusive per-project command-execution lock (`{hash}.exec.lock`) serializing workspace sync,
+/// reload, test/eval execution, state update, and `stop-session` against a managed daemon.
+pub struct ProjectExecLock {
+    _file: File,
+}
+
+fn open_flock(lock_path: &Path) -> Result<File, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    for _ in 0..8 {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(lock_path)
+            .map_err(|e| format!("failed to open lock {}: {e}", lock_path.display()))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(format!(
+                "failed to lock {}: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let fd_meta = file
+            .metadata()
+            .map_err(|e| format!("failed to stat locked fd {}: {e}", lock_path.display()))?;
+        if let Ok(path_meta) = fs::symlink_metadata(lock_path)
+            && fd_meta.dev() == path_meta.dev()
+            && fd_meta.ino() == path_meta.ino()
+        {
+            return Ok(file);
+        }
+    }
+    Err(format!(
+        "failed to acquire stable lock {}",
+        lock_path.display()
+    ))
+}
+
 fn lock_project(rdir: &Path, hash: &str) -> Result<ProjectLock, String> {
     let lock_path = rdir.join(format!("{hash}.lock"));
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(&lock_path)
-        .map_err(|e| format!("failed to open lock {}: {e}", lock_path.display()))?;
-    use std::os::fd::AsRawFd;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err(format!(
-            "failed to lock {}: {}",
-            lock_path.display(),
-            std::io::Error::last_os_error()
-        ));
+    Ok(ProjectLock {
+        _file: open_flock(&lock_path)?,
+    })
+}
+
+pub fn lock_project_exec(project_dir: &Path) -> Result<ProjectExecLock, String> {
+    let (_, hash) = project_hash(project_dir)?;
+    let rdir = runtime_dir()?;
+    lock_project_exec_in(&rdir, &hash)
+}
+
+fn lock_project_exec_in(rdir: &Path, hash: &str) -> Result<ProjectExecLock, String> {
+    let lock_path = rdir.join(format!("{hash}.exec.lock"));
+    Ok(ProjectExecLock {
+        _file: open_flock(&lock_path)?,
+    })
+}
+
+/// Remove runtime files associated with `hash` once the managed daemon is confirmed stopped.
+fn cleanup_project_runtime_files(rdir: &Path, hash: &str, remove_locks: bool) {
+    for suffix in ["json", "touch", "log", "context.txt"] {
+        let _ = fs::remove_file(rdir.join(format!("{hash}.{suffix}")));
     }
-    Ok(ProjectLock { _file: file })
+    let graph_prefix = format!("{hash}.graph-v");
+    let tmp_prefix = format!(".{hash}.");
+    if let Ok(entries) = fs::read_dir(rdir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && (name.starts_with(&graph_prefix)
+                    || (name.starts_with(&tmp_prefix) && name.ends_with(".tmp")))
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    if remove_locks {
+        let _ = fs::remove_file(rdir.join(format!("{hash}.exec.lock")));
+        let _ = fs::remove_file(rdir.join(format!("{hash}.lock")));
+    }
 }
 
 /// Extract the nREPL port announced by the managed daemon boot expression.
@@ -496,6 +680,25 @@ pub fn parse_port_from_log(content: &str) -> Option<u16> {
         }
     }
     None
+}
+
+fn read_log_head_and_tail_for_port(path: &Path) -> Option<u16> {
+    const HEAD_CAP: usize = 64 * 1024;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let mut head = Vec::with_capacity(4096);
+    (&mut file)
+        .take(HEAD_CAP as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    if let Some(p) = parse_port_from_log(&String::from_utf8_lossy(&head)) {
+        return Some(p);
+    }
+    let tail = read_log_tail(path, 16 * 1024);
+    parse_port_from_log(&tail)
 }
 
 /// Poll a booting daemon's log until it announces a reachable nREPL port.
@@ -520,8 +723,7 @@ fn wait_for_daemon_port(
                 "managed nREPL daemon (pid {pid}) exited while booting. Log:\n{log_tail}"
             ));
         }
-        if let Ok(content) = fs::read_to_string(log_path)
-            && let Some(p) = parse_port_from_log(&content)
+        if let Some(p) = read_log_head_and_tail_for_port(log_path)
             && probe_nrepl(p, Duration::from_secs(2))
         {
             return Ok(p);
@@ -590,6 +792,10 @@ fn spawn_daemon(
         .to_string_lossy()
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
+    let log_escaped = log_path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     let ttl_ms = idle_ttl_sec.saturating_mul(1000);
     let preload = preload_expr(&crate::code_intel::hub_namespaces(canon, config, 2));
     let boot_expr = format!(
@@ -597,18 +803,37 @@ fn spawn_daemon(
          (let [s (nrepl.server/start-server :bind \"127.0.0.1\" :port 0) \
                tf (java.io.File. \"{touch_escaped}\") \
                sf (java.io.File. \"{state_escaped}\") \
-               ttl {ttl_ms}] \
+               lf (java.io.File. \"{log_escaped}\") \
+               ttl {ttl_ms} \
+               sleep-ms (if (pos? ttl) (min 15000 (max 500 (quot ttl 2))) 15000) \
+               my-pid (try \
+                        (str (clojure.lang.Reflector/invokeInstanceMethod \
+                               (clojure.lang.Reflector/invokeStaticMethod \"java.lang.ProcessHandle\" \"current\" (object-array 0)) \
+                               \"pid\" (object-array 0))) \
+                        (catch Throwable _ \
+                          (re-find #\"^\\d+\" (.getName (java.lang.management.ManagementFactory/getRuntimeMXBean)))))] \
            (println (str \"nREPL server started on port \" (:port s))) \
            (flush) \
            {preload} \
-           (loop [] \
-             (Thread/sleep 15000) \
-             (when (and (pos? ttl) (.exists tf) (> (- (System/currentTimeMillis) (.lastModified tf)) ttl)) \
-               (nrepl.server/stop-server s) \
-               (.delete sf) \
-               (.delete tf) \
-               (System/exit 0)) \
-             (recur)))"
+           (loop [missing 0] \
+             (Thread/sleep sleep-ms) \
+             (let [tf-ok (.exists tf) \
+                   sf-ok (.exists sf) \
+                   next-missing (if (and tf-ok sf-ok) 0 (inc missing)) \
+                   idle-expired (and (pos? ttl) tf-ok (> (- (System/currentTimeMillis) (.lastModified tf)) ttl))] \
+               (when (or (>= next-missing 2) idle-expired) \
+                 (try (nrepl.server/stop-server s) (catch Throwable _)) \
+                 (when (try \
+                         (and (.exists sf) \
+                              my-pid \
+                              (boolean (re-find (re-pattern (str \"\\\"pid\\\"\\\\s*:\\\\s*\" my-pid \"\\\\b\")) \
+                                                (slurp sf)))) \
+                         (catch Throwable _ false)) \
+                   (.delete sf) \
+                   (.delete tf) \
+                   (.delete lf)) \
+                 (System/exit 0)) \
+               (recur next-missing))))"
     );
 
     let sdeps = format!(
@@ -657,7 +882,7 @@ fn spawn_daemon(
         .spawn()
         .map_err(|e| format!("failed to spawn clojure nREPL daemon: {e}"))?;
     let pid = child.id();
-    let pid_start_time = process_start_time(pid);
+    let pid_start_time = process_start_time_with_retry(pid);
 
     let state = ManagedSessionState {
         project_dir: canon.to_string_lossy().into_owned(),
@@ -695,12 +920,22 @@ enum ManagedStatus {
 
 fn classify_managed(
     canon: &Path,
+    rdir: &Path,
+    hash: &str,
     state_path: &Path,
     config: &ProjectConfig,
     manifest_hash: &str,
     fresh_session: bool,
 ) -> Result<ManagedStatus, String> {
-    let Some(st) = load_state(canon)?.1 else {
+    let loaded = match load_state(canon) {
+        Ok((_, st)) => st,
+        Err(_) if fresh_session => {
+            cleanup_project_runtime_files(rdir, hash, false);
+            return Ok(ManagedStatus::Absent);
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(st) = loaded else {
         return Ok(ManagedStatus::Absent);
     };
     let alive = is_managed_daemon_alive(&st);
@@ -717,6 +952,8 @@ fn classify_managed(
         kill_pid(st.pid);
     }
     let _ = fs::remove_file(state_path);
+    let _ = fs::remove_file(&st.touch_path);
+    let _ = fs::remove_file(&st.log_path);
     Ok(ManagedStatus::Absent)
 }
 
@@ -755,7 +992,6 @@ pub fn ensure_session(
 
     // 2. Existing .nrepl-port in project directory (unless --fresh-session)
     if !fresh_session && let Some(port) = discover_dot_nrepl_port(&canon) {
-        let existing_state = load_state(&canon)?.1;
         return Ok((
             SessionSummary {
                 kind: "discovered".to_string(),
@@ -766,7 +1002,7 @@ pub fn ensure_session(
                 startup_ms: 0,
                 project_dir: project_dir_str,
             },
-            existing_state,
+            None,
             state_path,
         ));
     }
@@ -776,41 +1012,48 @@ pub fn ensure_session(
 
     // 3. Under the project lock: reuse a ready daemon, attach to a booting one, or spawn.
     let lock = lock_project(&rdir, &hash)?;
-    let (mut child, mut st, cold_started) =
-        match classify_managed(&canon, &state_path, config, &manifest_hash, fresh_session)? {
-            ManagedStatus::Ready(mut st) => {
-                drop(lock);
-                st.last_used_ms = now_ms();
-                touch_activity(&st.touch_path);
-                let _ = save_state(&state_path, &st);
-                return Ok((
-                    SessionSummary {
-                        kind: "managed".to_string(),
-                        port: st.port,
-                        pid: Some(st.pid),
-                        aliases: st.aliases.clone(),
-                        cold_started: false,
-                        startup_ms: 0,
-                        project_dir: project_dir_str,
-                    },
-                    Some(st),
-                    state_path,
-                ));
-            }
-            ManagedStatus::Booting(st) => (None, st, false),
-            ManagedStatus::Absent => {
-                let (child, st) = spawn_daemon(
-                    &canon,
-                    &hash,
-                    &rdir,
-                    &state_path,
-                    config,
-                    manifest_hash,
-                    idle_ttl_sec,
-                )?;
-                (Some(child), st, true)
-            }
-        };
+    let (mut child, mut st, cold_started) = match classify_managed(
+        &canon,
+        &rdir,
+        &hash,
+        &state_path,
+        config,
+        &manifest_hash,
+        fresh_session,
+    )? {
+        ManagedStatus::Ready(mut st) => {
+            st.last_used_ms = now_ms();
+            touch_activity(&st.touch_path);
+            let _ = save_state(&state_path, &st);
+            drop(lock);
+            return Ok((
+                SessionSummary {
+                    kind: "managed".to_string(),
+                    port: st.port,
+                    pid: Some(st.pid),
+                    aliases: st.aliases.clone(),
+                    cold_started: false,
+                    startup_ms: 0,
+                    project_dir: project_dir_str,
+                },
+                Some(st),
+                state_path,
+            ));
+        }
+        ManagedStatus::Booting(st) => (None, st, false),
+        ManagedStatus::Absent => {
+            let (child, st) = spawn_daemon(
+                &canon,
+                &hash,
+                &rdir,
+                &state_path,
+                config,
+                manifest_hash,
+                idle_ttl_sec,
+            )?;
+            (Some(child), st, true)
+        }
+    };
     drop(lock);
 
     // 4. Wait (outside the lock) for the booting daemon to announce its port, then attach.
@@ -818,21 +1061,31 @@ pub fn ensure_session(
     let port = match wait_for_daemon_port(st.pid, &log_path, child.as_mut(), startup_timeout) {
         Ok(p) => p,
         Err(e) => {
+            let _lock = lock_project(&rdir, &hash)?;
             if is_managed_daemon_alive(&st) {
                 kill_pid(st.pid);
             }
-            let _ = fs::remove_file(&state_path);
+            if load_state(&canon)
+                .ok()
+                .and_then(|(_, cur)| cur)
+                .is_some_and(|cur| cur.pid == st.pid)
+            {
+                let _ = fs::remove_file(&state_path);
+                let _ = fs::remove_file(&st.touch_path);
+            }
             return Err(e);
         }
     };
 
     let _lock = lock_project(&rdir, &hash)?;
-    // Another attaching process may already have recorded the port (and AST snapshots).
-    if let Some(latest) = load_state(&canon)?.1
-        && latest.pid == st.pid
-    {
-        st = latest;
+    // Verify the booting daemon was not stopped or replaced while we waited for its port.
+    let Some(latest) = load_state(&canon)?.1 else {
+        return Err("managed nREPL session was stopped while booting".to_string());
+    };
+    if latest.pid != st.pid || !is_managed_daemon_alive(&latest) {
+        return Err("managed nREPL session was replaced while booting".to_string());
     }
+    st = latest;
     st.port = port;
     st.last_used_ms = now_ms();
     touch_activity(&st.touch_path);
@@ -915,7 +1168,15 @@ pub fn warm_up(
 
     let manifest_hash = compute_manifest_hash(&canon, config);
     let _lock = lock_project(&rdir, &hash)?;
-    let (action, st) = match classify_managed(&canon, &state_path, config, &manifest_hash, false)? {
+    let (action, st) = match classify_managed(
+        &canon,
+        &rdir,
+        &hash,
+        &state_path,
+        config,
+        &manifest_hash,
+        false,
+    )? {
         ManagedStatus::Ready(st) => {
             touch_activity(&st.touch_path);
             ("reused", st)
@@ -947,19 +1208,39 @@ pub fn warm_up(
     })
 }
 
-fn read_log_tail(path: &Path, max_chars: usize) -> String {
-    let Ok(s) = fs::read_to_string(path) else {
+/// Read at most the trailing `max_bytes` bytes of `path` using `Seek` so large daemon logs are
+/// never loaded into memory in full.
+pub fn read_log_tail(path: &Path, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    else {
         return String::new();
     };
-    if s.len() <= max_chars {
-        s
-    } else {
-        let mut start = s.len() - max_chars;
-        while start < s.len() && !s.is_char_boundary(start) {
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let offset = len.saturating_sub(max_bytes as u64);
+    if offset > 0 && file.seek(SeekFrom::Start(offset)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity((len - offset).min(max_bytes as u64) as usize);
+    if (&mut file)
+        .take(max_bytes as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return String::new();
+    }
+    let mut start = 0;
+    if offset > 0 {
+        while start < buf.len() && start < 4 && (buf[start] & 0b1100_0000) == 0b1000_0000 {
             start += 1;
         }
-        s[start..].to_string()
     }
+    String::from_utf8_lossy(&buf[start..]).into_owned()
 }
 
 pub fn list_sessions() -> Result<Vec<SessionSummary>, String> {
@@ -972,11 +1253,14 @@ pub fn list_sessions() -> Result<Vec<SessionSummary>, String> {
         if p.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
+        let Some(hash) = p.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
+            continue;
+        };
         if let Ok(txt) = read_to_string_nofollow(&p)
-            && let Ok(st) = serde_json::from_str::<ManagedSessionState>(&txt)
+            && let Ok(mut st) = serde_json::from_str::<ManagedSessionState>(&txt)
         {
-            let alive = is_managed_daemon_alive(&st);
-            if alive && (st.port == 0 || probe_nrepl(st.port, Duration::from_millis(500))) {
+            hydrate_state_paths(&rdir, &hash, &mut st);
+            if is_managed_daemon_alive(&st) {
                 out.push(SessionSummary {
                     kind: "managed".to_string(),
                     port: st.port,
@@ -986,8 +1270,20 @@ pub fn list_sessions() -> Result<Vec<SessionSummary>, String> {
                     startup_ms: 0,
                     project_dir: st.project_dir,
                 });
-            } else {
-                let _ = fs::remove_file(&p);
+            } else if let Ok(_lock) = lock_project(&rdir, &hash) {
+                let still_dead = match read_to_string_nofollow(&p)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<ManagedSessionState>(&t).ok())
+                {
+                    Some(mut latest) => {
+                        hydrate_state_paths(&rdir, &hash, &mut latest);
+                        !is_managed_daemon_alive(&latest)
+                    }
+                    None => true,
+                };
+                if still_dead {
+                    cleanup_project_runtime_files(&rdir, &hash, true);
+                }
             }
         }
     }
@@ -996,15 +1292,30 @@ pub fn list_sessions() -> Result<Vec<SessionSummary>, String> {
 }
 
 pub fn stop_session(project_dir: &Path) -> Result<bool, String> {
-    let (state_path, state_opt) = load_state(project_dir)?;
-    let Some(st) = state_opt else {
-        return Ok(false);
+    let (_, hash) = project_hash(project_dir)?;
+    let rdir = runtime_dir()?;
+    let _exec_lock = lock_project_exec_in(&rdir, &hash)?;
+    let _lock = lock_project(&rdir, &hash)?;
+    let state_path = rdir.join(format!("{hash}.json"));
+    let state_opt = match read_to_string_nofollow(&state_path) {
+        Ok(txt) => serde_json::from_str::<ManagedSessionState>(&txt)
+            .ok()
+            .map(|mut st| {
+                hydrate_state_paths(&rdir, &hash, &mut st);
+                st
+            }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("failed to read {}: {e}", state_path.display())),
     };
-    let was_alive = is_managed_daemon_alive(&st);
-    if was_alive {
-        kill_pid(st.pid);
-    }
-    let _ = fs::remove_file(&state_path);
-    let _ = fs::remove_file(&st.touch_path);
+    let was_alive = if let Some(st) = &state_opt {
+        let alive = is_managed_daemon_alive(st);
+        if alive {
+            kill_pid(st.pid);
+        }
+        alive
+    } else {
+        false
+    };
+    cleanup_project_runtime_files(&rdir, &hash, true);
     Ok(was_alive)
 }

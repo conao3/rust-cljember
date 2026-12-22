@@ -709,7 +709,7 @@ pub fn build_repo_context(
         .zip(crate::daemon::runtime_dir().ok())
         .map(|((_, h), dir)| dir.join(format!("{h}.context.txt")));
     if let Some(cp) = &cache_path
-        && let Ok(cached) = fs::read_to_string(cp)
+        && let Ok(cached) = crate::daemon::read_to_string_nofollow(cp)
         && let Some(body) = cached.strip_prefix(&format!("{key}\n"))
     {
         return Ok(body.to_string());
@@ -719,10 +719,7 @@ pub fn build_repo_context(
     };
     let out = render_repo_context(project_dir, cfg, &intel, max_chars);
     if let Some(cp) = &cache_path {
-        let tmp = cp.with_extension("txt.tmp");
-        if fs::write(&tmp, format!("{key}\n{out}")).is_ok() {
-            let _ = fs::rename(&tmp, cp);
-        }
+        let _ = crate::daemon::atomic_write_private(cp, format!("{key}\n{out}").as_bytes());
     }
     Ok(out)
 }

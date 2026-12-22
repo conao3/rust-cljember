@@ -21,6 +21,8 @@ use cljember::planner::{PlanError, plan_reload};
 use cljember::runner::{TestScope, partition_direct_tests, select_scoped_tests};
 use tempfile::TempDir;
 
+static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn bencode_roundtrip() {
     let mut dict = BTreeMap::new();
@@ -4035,6 +4037,7 @@ fn runtime_dir_rejects_foreign_or_world_writable_dir() {
         }
     }
 
+    let _env_lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let uid = unsafe { libc::getuid() };
     let fallback_base = PathBuf::from(format!("/tmp/cljember-runtime-{uid}"));
     let _cleanup = RestoreEnvAndCleanup {
@@ -5568,4 +5571,618 @@ fn end_to_end_live_eval_code_read_cond() {
     assert_eq!(jbig["Truncated"], true);
     let v0 = jbig["Values"][0].as_str().expect("truncated value prefix");
     assert!(v0.starts_with("\"zzzz") && v0.len() <= 40, "got {v0:?}");
+}
+
+#[test]
+fn concurrent_session_attach() {
+    use cljember::daemon::{
+        ManagedSessionState, ensure_session, load_state, project_hash, save_state, stop_session,
+    };
+    use std::io::{BufReader, Write};
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let _env_lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("deps.edn"), "{:paths [\"src\"]}\n").unwrap();
+
+    let runtime = TempDir::new().unwrap();
+    // Point XDG_RUNTIME_DIR to an isolated directory for this test.
+    struct EnvGuard(Option<std::ffi::OsString>);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => unsafe { std::env::set_var("XDG_RUNTIME_DIR", v) },
+                None => unsafe { std::env::remove_var("XDG_RUNTIME_DIR") },
+            }
+        }
+    }
+    let _env_guard = EnvGuard(std::env::var_os("XDG_RUNTIME_DIR"));
+    unsafe { std::env::set_var("XDG_RUNTIME_DIR", runtime.path()) };
+
+    let rdir = cljember::daemon::runtime_dir().unwrap();
+    let (canon, hash) = project_hash(root).unwrap();
+    let state_path = rdir.join(format!("{hash}.json"));
+
+    // 1. Corrupt JSON in state file must be distinguished from an absent state file.
+    fs::write(&state_path, "{corrupt-json").unwrap();
+    assert!(
+        load_state(root).is_err(),
+        "corrupt state JSON must return Err rather than None"
+    );
+    fs::remove_file(&state_path).unwrap();
+    assert!(load_state(root).unwrap().1.is_none());
+
+    // 2. Concurrent atomic save_state and load_state must never observe partial/unparseable JSON.
+    let sample_state = ManagedSessionState {
+        project_dir: canon.to_string_lossy().into_owned(),
+        pid: std::process::id(),
+        pid_start_time: cljember::daemon::process_start_time(std::process::id()),
+        port: 12345,
+        aliases: vec!["test".to_string()],
+        manifest_hash: "abc123".to_string(),
+        started_at_ms: 100,
+        last_used_ms: 100,
+        idle_ttl_sec: 1800,
+        log_path: rdir
+            .join(format!("{hash}.log"))
+            .to_string_lossy()
+            .into_owned(),
+        touch_path: rdir
+            .join(format!("{hash}.touch"))
+            .to_string_lossy()
+            .into_owned(),
+        ast_snapshots: BTreeMap::new(),
+        git_head: Some("deadbeef".to_string()),
+        file_hashes: BTreeMap::from([("src/a.clj".to_string(), "h1".to_string())]),
+        dirty_test_ns: BTreeSet::new(),
+    };
+    save_state(&state_path, &sample_state).unwrap();
+
+    let barrier = Arc::new(Barrier::new(8));
+    std::thread::scope(|scope| {
+        for w in 0..4u64 {
+            let b = Arc::clone(&barrier);
+            let sp = state_path.clone();
+            let mut st = sample_state.clone();
+            scope.spawn(move || {
+                b.wait();
+                for iter in 0..40u64 {
+                    st.last_used_ms = w * 1000 + iter;
+                    save_state(&sp, &st).unwrap();
+                }
+            });
+        }
+        for _ in 0..4 {
+            let b = Arc::clone(&barrier);
+            scope.spawn(move || {
+                b.wait();
+                for _ in 0..40 {
+                    let loaded = load_state(root).expect("concurrent load_state must not fail");
+                    assert!(
+                        loaded.1.is_some(),
+                        "concurrent load_state must never see empty/truncated file"
+                    );
+                }
+            });
+        }
+    });
+    fs::remove_file(&state_path).unwrap();
+
+    // 3. 6 concurrent ensure_session calls from cold state must spawn exactly 1 daemon process.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_server = Arc::clone(&stop_flag);
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_server.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut r = BufReader::new(stream.try_clone().unwrap());
+                    if let Ok(req) = decode_from_reader(&mut r)
+                        && let Some(id) = req.get_str("id")
+                    {
+                        let resp = bencode_dict(&[
+                            ("id", Value::str_val(id)),
+                            ("ops", Value::Dict(BTreeMap::new())),
+                            ("status", Value::List(vec![Value::str_val("done")])),
+                        ]);
+                        let _ = stream.write_all(&resp);
+                        let _ = stream.flush();
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+
+    let fake_bin_dir = TempDir::new().unwrap();
+    let spawn_log = fake_bin_dir.path().join("spawns.log");
+    let fake_clj = fake_bin_dir.path().join("clojure");
+    fs::write(
+        &fake_clj,
+        format!(
+            "#!/bin/sh\necho $$ >> \"{}\"\necho \"nREPL server started on port {mock_port}\"\nexec sleep 30\n",
+            spawn_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_clj, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    struct PathGuard(std::ffi::OsString);
+    impl Drop for PathGuard {
+        fn drop(&mut self) {
+            unsafe { std::env::set_var("PATH", &self.0) };
+        }
+    }
+    let _path_guard = PathGuard(orig_path.clone());
+    let mut new_path = std::ffi::OsString::from(fake_bin_dir.path().as_os_str());
+    new_path.push(":");
+    new_path.push(&orig_path);
+    unsafe { std::env::set_var("PATH", &new_path) };
+
+    let cfg = resolve_project_config(root, &[], &[]).unwrap();
+    let attach_barrier = Arc::new(Barrier::new(6));
+    let pids: Vec<u32> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let b = Arc::clone(&attach_barrier);
+                let cfg_ref = &cfg;
+                scope.spawn(move || {
+                    b.wait();
+                    let (summary, _, _) =
+                        ensure_session(root, cfg_ref, None, false, 1800, Duration::from_secs(10))
+                            .unwrap();
+                    assert_eq!(summary.port, mock_port);
+                    summary.pid.unwrap()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for p in &pids {
+        assert_eq!(*p, pids[0], "all concurrent callers must converge on 1 PID");
+    }
+    let spawns = fs::read_to_string(&spawn_log).unwrap();
+    assert_eq!(
+        spawns.lines().count(),
+        1,
+        "clojure must be spawned exactly once, got:\n{spawns}"
+    );
+
+    assert!(stop_session(root).unwrap());
+    assert!(!state_path.exists(), "stop_session must remove state file");
+    // A late save_state_if_current for the stopped PID must never resurrect state or touch files.
+    assert!(
+        !cljember::daemon::save_state_if_current(root, &state_path, &sample_state).unwrap(),
+        "save_state_if_current must reject stale/stopped session state"
+    );
+    assert!(
+        !state_path.exists(),
+        "stopped state file must not resurrect"
+    );
+    stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    server.join().unwrap();
+}
+
+#[test]
+fn daemon_lifecycle_cleanup() {
+    use cljember::code_intel::build_repo_context;
+    use cljember::daemon::{
+        ManagedSessionState, ensure_session, list_sessions, process_start_time, project_hash,
+        save_state, stop_session,
+    };
+    use std::io::{BufReader, Write};
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime};
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0.id() as libc::pid_t, libc::SIGCONT);
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let _env_lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::write(root.join("deps.edn"), "{:paths [\"src\"]}\n").unwrap();
+    fs::write(
+        root.join("src/demo/core.clj"),
+        "(ns demo.core)\n(defn f [] 1)\n",
+    )
+    .unwrap();
+
+    let runtime = TempDir::new().unwrap();
+    struct EnvGuard(Option<std::ffi::OsString>);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => unsafe { std::env::set_var("XDG_RUNTIME_DIR", v) },
+                None => unsafe { std::env::remove_var("XDG_RUNTIME_DIR") },
+            }
+        }
+    }
+    let _env_guard = EnvGuard(std::env::var_os("XDG_RUNTIME_DIR"));
+    unsafe { std::env::set_var("XDG_RUNTIME_DIR", runtime.path()) };
+
+    let rdir = cljember::daemon::runtime_dir().unwrap();
+    let (canon, hash) = project_hash(root).unwrap();
+    let cfg = resolve_project_config(root, &[], &[]).unwrap();
+
+    // 1. build_repo_context cache must be written with mode 0600.
+    let ctx = build_repo_context(root, &cfg, 4000).unwrap();
+    assert!(ctx.contains("demo.core"));
+    let ctx_path = rdir.join(format!("{hash}.context.txt"));
+    assert!(ctx_path.exists());
+    let ctx_mode = fs::symlink_metadata(&ctx_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(ctx_mode, 0o600, ".context.txt must have 0600 permissions");
+
+    // 2. `.nrepl-port` discovered session must return None state and never touch managed files.
+    let mut dummy = ChildGuard(Command::new("sleep").arg("60").spawn().unwrap());
+    let dummy_pid = dummy.0.id();
+    let state_path = rdir.join(format!("{hash}.json"));
+    let touch_path = rdir.join(format!("{hash}.touch"));
+    let log_path = rdir.join(format!("{hash}.log"));
+    let graph_path = rdir.join(format!("{hash}.graph-v3"));
+    fs::write(&touch_path, "12345").unwrap();
+    fs::write(&log_path, "managed log").unwrap();
+    fs::write(&graph_path, "{}").unwrap();
+
+    // Bind an unresponsive TCP socket for the paused managed daemon.
+    let paused_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let paused_port = paused_listener.local_addr().unwrap().port();
+
+    let managed_st = ManagedSessionState {
+        project_dir: canon.to_string_lossy().into_owned(),
+        pid: dummy_pid,
+        pid_start_time: process_start_time(dummy_pid),
+        port: paused_port,
+        aliases: Vec::new(),
+        manifest_hash: "mhash".to_string(),
+        started_at_ms: 100,
+        last_used_ms: 100,
+        idle_ttl_sec: 1800,
+        log_path: log_path.to_string_lossy().into_owned(),
+        touch_path: touch_path.to_string_lossy().into_owned(),
+        ast_snapshots: BTreeMap::new(),
+        git_head: None,
+        file_hashes: BTreeMap::new(),
+        dirty_test_ns: BTreeSet::new(),
+    };
+    save_state(&state_path, &managed_st).unwrap();
+    let old_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fs::File::open(&touch_path)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    fs::File::open(&state_path)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    // Start a separate mock nREPL for `.nrepl-port`.
+    let disc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let disc_port = disc_listener.local_addr().unwrap().port();
+    let disc_server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = disc_listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            if let Ok(req) = decode_from_reader(&mut r)
+                && let Some(id) = req.get_str("id")
+            {
+                let resp = bencode_dict(&[
+                    ("id", Value::str_val(id)),
+                    ("ops", Value::Dict(BTreeMap::new())),
+                    ("status", Value::List(vec![Value::str_val("done")])),
+                ]);
+                let _ = stream.write_all(&resp);
+                let _ = stream.flush();
+            }
+        }
+    });
+    fs::write(root.join(".nrepl-port"), disc_port.to_string()).unwrap();
+    let (disc_summary, disc_state, _) =
+        ensure_session(root, &cfg, None, false, 1800, Duration::from_secs(5)).unwrap();
+    disc_server.join().unwrap();
+    fs::remove_file(root.join(".nrepl-port")).unwrap();
+
+    assert_eq!(disc_summary.kind, "discovered");
+    assert!(
+        disc_state.is_none(),
+        "discovered session must not borrow managed state"
+    );
+    assert_eq!(
+        fs::metadata(&touch_path).unwrap().modified().unwrap(),
+        old_time
+    );
+    assert_eq!(
+        fs::metadata(&state_path).unwrap().modified().unwrap(),
+        old_time
+    );
+
+    // 3. SIGSTOPped / unresponsive live daemon must NEVER have its .json deleted by list-sessions.
+    unsafe {
+        libc::kill(dummy_pid as libc::pid_t, libc::SIGSTOP);
+    }
+    let listed = list_sessions().unwrap();
+    unsafe {
+        libc::kill(dummy_pid as libc::pid_t, libc::SIGCONT);
+    }
+    assert!(
+        state_path.exists(),
+        "list_sessions must not delete .json of a live SIGSTOPped daemon"
+    );
+    assert!(
+        listed.iter().any(|s| s.pid == Some(dummy_pid)),
+        "live SIGSTOPped daemon must remain listed: {listed:?}"
+    );
+
+    // 4. stop_session kills the live daemon and cleans up .json, .touch, .log, .context.txt, .graph-v*.
+    assert!(stop_session(root).unwrap());
+    let _ = dummy.0.wait();
+    for p in [&state_path, &touch_path, &log_path, &ctx_path, &graph_path] {
+        assert!(
+            !p.exists(),
+            "stop_session must clean up {}, but it still exists",
+            p.display()
+        );
+    }
+
+    // 5. Dead daemon artifacts must be cleaned up together by list_sessions.
+    let mut dead_st = managed_st.clone();
+    dead_st.pid = 999_999_991;
+    dead_st.pid_start_time = Some("dead-token".to_string());
+    save_state(&state_path, &dead_st).unwrap();
+    fs::write(&touch_path, "1").unwrap();
+    fs::write(&log_path, "dead log").unwrap();
+    fs::write(&ctx_path, "dead ctx").unwrap();
+    fs::write(&graph_path, "{}").unwrap();
+    let after_dead = list_sessions().unwrap();
+    assert!(!after_dead.iter().any(|s| s.pid == Some(999_999_991)));
+    for p in [&state_path, &touch_path, &log_path, &ctx_path, &graph_path] {
+        assert!(
+            !p.exists(),
+            "list_sessions must clean up dead session file {}",
+            p.display()
+        );
+    }
+    drop(paused_listener);
+}
+
+#[test]
+fn daemon_and_scan_boundaries() {
+    use cljember::daemon::{compute_manifest_hash, read_log_tail};
+    use std::io::{BufReader, Seek, SeekFrom, Write};
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let _env_lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::write(root.join("deps.edn"), "{:paths [\"src\"]}\n").unwrap();
+    fs::write(
+        root.join("src/demo/ok.clj"),
+        "(ns demo.ok)\n(defn f [] 1)\n",
+    )
+    .unwrap();
+
+    let cfg = resolve_project_config(root, &[], &[]).unwrap();
+
+    // 1. CLJEMBER_FAST_BOOT=1 and CLJ_CONFIG/deps.edn must affect compute_manifest_hash.
+    struct RestoreVar(&'static str, Option<std::ffi::OsString>);
+    impl Drop for RestoreVar {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => unsafe { std::env::set_var(self.0, v) },
+                None => unsafe { std::env::remove_var(self.0) },
+            }
+        }
+    }
+    let _g_fast = RestoreVar("CLJEMBER_FAST_BOOT", std::env::var_os("CLJEMBER_FAST_BOOT"));
+    let _g_clj = RestoreVar("CLJ_CONFIG", std::env::var_os("CLJ_CONFIG"));
+    unsafe {
+        std::env::remove_var("CLJEMBER_FAST_BOOT");
+        std::env::remove_var("CLJ_CONFIG");
+    }
+    let base_hash = compute_manifest_hash(root, &cfg);
+    unsafe { std::env::set_var("CLJEMBER_FAST_BOOT", "1") };
+    let fast_hash = compute_manifest_hash(root, &cfg);
+    assert_ne!(
+        base_hash, fast_hash,
+        "CLJEMBER_FAST_BOOT=1 must change compute_manifest_hash"
+    );
+    unsafe { std::env::remove_var("CLJEMBER_FAST_BOOT") };
+
+    let clj_cfg_dir = TempDir::new().unwrap();
+    fs::write(
+        clj_cfg_dir.path().join("deps.edn"),
+        "{:aliases {:user {:jvm-opts [\"-Xmx1g\"]}}}\n",
+    )
+    .unwrap();
+    unsafe { std::env::set_var("CLJ_CONFIG", clj_cfg_dir.path()) };
+    let clj_cfg_hash = compute_manifest_hash(root, &cfg);
+    assert_ne!(
+        base_hash, clj_cfg_hash,
+        "CLJ_CONFIG/deps.edn must change compute_manifest_hash"
+    );
+    unsafe { std::env::remove_var("CLJ_CONFIG") };
+
+    // 2. 50 MB sparse/dummy log: read_log_tail seeks only the tail quickly without reading 50 MB.
+    let big_log = td.path().join("huge.log");
+    {
+        let mut f = fs::File::create(&big_log).unwrap();
+        f.seek(SeekFrom::Start(50 * 1024 * 1024)).unwrap();
+        f.write_all("日本語テール行\nFINAL_LOG_LINE\n".as_bytes())
+            .unwrap();
+    }
+    let t0 = Instant::now();
+    let tail = read_log_tail(&big_log, 64);
+    assert!(
+        t0.elapsed() < Duration::from_millis(200),
+        "50 MB read_log_tail took {:?}",
+        t0.elapsed()
+    );
+    assert!(tail.contains("FINAL_LOG_LINE"), "tail={tail:?}");
+
+    // 3. XDG_RUNTIME_DIR parent directory must reject symlinks and world-writable permissions.
+    let _g_xdg = RestoreVar("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR"));
+    let real_xdg = TempDir::new().unwrap();
+    let sym_parent = TempDir::new().unwrap();
+    let sym_xdg = sym_parent.path().join("xdg-link");
+    std::os::unix::fs::symlink(real_xdg.path(), &sym_xdg).unwrap();
+    unsafe { std::env::set_var("XDG_RUNTIME_DIR", &sym_xdg) };
+    assert!(
+        cljember::daemon::runtime_dir().is_err(),
+        "symlink XDG_RUNTIME_DIR must be rejected"
+    );
+
+    let world_xdg = TempDir::new().unwrap();
+    fs::set_permissions(world_xdg.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    unsafe { std::env::set_var("XDG_RUNTIME_DIR", world_xdg.path()) };
+    assert!(
+        cljember::daemon::runtime_dir().is_err(),
+        "world-writable XDG_RUNTIME_DIR must be rejected"
+    );
+    drop(_g_xdg);
+
+    // 4. StopSessionReport.project_dir must be canonicalized even when invoked with `.`.
+    let runtime = TempDir::new().unwrap();
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let stop_out = Command::new(bin)
+        .current_dir(root)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args([
+            "repl",
+            "stop-session",
+            "--project-dir",
+            ".",
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+    let stop_json: serde_json::Value = serde_json::from_slice(&stop_out.stdout).unwrap();
+    assert_eq!(
+        stop_json["ProjectDir"].as_str(),
+        Some(fs::canonicalize(root).unwrap().to_string_lossy().as_ref()),
+        "StopSessionReport.ProjectDir must be canonicalized: {stop_json}"
+    );
+
+    // 5. await_preload wait_ms must stay strictly below a short --timeout-ms (e.g. 1200 ms).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_preload_expr = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_expr_clone = std::sync::Arc::clone(&seen_preload_expr);
+    let server = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            while let Ok(req) = decode_from_reader(&mut r) {
+                let op = req.get_str("op").unwrap_or("");
+                let id = req.get_str("id").unwrap_or("").to_string();
+                match op {
+                    "describe" => {
+                        let resp = bencode_dict(&[
+                            ("id", Value::str_val(&id)),
+                            ("ops", Value::Dict(BTreeMap::new())),
+                            ("status", Value::List(vec![Value::str_val("done")])),
+                        ]);
+                        let _ = stream.write_all(&resp);
+                    }
+                    "clone" => {
+                        let resp = bencode_dict(&[
+                            ("id", Value::str_val(&id)),
+                            ("new-session", Value::str_val("s")),
+                            ("status", Value::List(vec![Value::str_val("done")])),
+                        ]);
+                        let _ = stream.write_all(&resp);
+                    }
+                    "eval" => {
+                        let code = req.get_str("code").unwrap_or("");
+                        if code.contains("__cljember-preload") {
+                            *seen_expr_clone.lock().unwrap() = code.to_string();
+                            let resp = bencode_dict(&[
+                                ("id", Value::str_val(&id)),
+                                ("value", Value::str_val("\"timeout\"")),
+                                ("status", Value::List(vec![Value::str_val("done")])),
+                            ]);
+                            let _ = stream.write_all(&resp);
+                        } else {
+                            let resp = bencode_dict(&[
+                                ("id", Value::str_val(&id)),
+                                ("value", Value::str_val("\"2\"")),
+                                ("status", Value::List(vec![Value::str_val("done")])),
+                            ]);
+                            let _ = stream.write_all(&resp);
+                        }
+                    }
+                    "close" => {
+                        let resp = bencode_dict(&[
+                            ("id", Value::str_val(&id)),
+                            ("status", Value::List(vec![Value::str_val("done")])),
+                        ]);
+                        let _ = stream.write_all(&resp);
+                        return;
+                    }
+                    _ => break,
+                }
+                let _ = stream.flush();
+            }
+        }
+    });
+    let eval_out = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port.to_string(),
+            "--timeout-ms",
+            "1200",
+            "--code",
+            "(+ 1 1)",
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(eval_out.status.success());
+    let eval_j: serde_json::Value = serde_json::from_slice(&eval_out.stdout).unwrap();
+    assert!(
+        eval_j["Warnings"]
+            .to_string()
+            .contains("Background namespace preload still running"),
+        "{eval_j}"
+    );
+    let expr = seen_preload_expr.lock().unwrap().clone();
+    assert!(
+        expr.contains("(deref @v 700 "),
+        "expected wait_ms=700 (< 1200ms timeout), got: {expr}"
+    );
 }

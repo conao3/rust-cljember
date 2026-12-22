@@ -9,8 +9,8 @@ use crate::bencode::NreplClient;
 use crate::code_intel::{FailingTestSnippet, failing_test_snippets, scan_project};
 use crate::daemon::{
     ManagedSessionState, SessionSummary, StoredDef, TreeSyncDiff, current_git_head,
-    diff_workspace_hashes, ensure_session, save_state, should_recycle_on_tree_change, stop_session,
-    touch_activity,
+    diff_workspace_hashes, ensure_session, is_managed_daemon_alive, lock_project_exec,
+    save_state_if_current, should_recycle_on_tree_change, stop_session, touch_activity,
 };
 use crate::deps_edn::{ProjectConfig, resolve_project_config};
 use crate::ns_graph::{AstDiff, DefInfo, ProjectNsGraph, diff_defs, scan_project_graph};
@@ -473,7 +473,7 @@ fn open_eval_session(
         // Every loaded stale namespace (deferred tests included) was reloaded.
         st.dirty_test_ns.clear();
         record_sync(st, graph, sync.curr_hashes, sync.curr_head);
-        let _ = save_state(&state_path, st);
+        let _ = save_state_if_current(project_dir, &state_path, st);
     }
     Ok(EvalSession {
         session,
@@ -613,6 +613,11 @@ pub fn execute_eval(opts: &EvalOptions) -> Result<EvalReport, String> {
 
 fn execute_eval_once(opts: &EvalOptions) -> Result<EvalReport, String> {
     let t0 = Instant::now();
+    let _exec_lock = if opts.port_override.is_none() {
+        Some(lock_project_exec(&opts.project_dir)?)
+    } else {
+        None
+    };
     let EvalSession {
         session,
         state: state_opt,
@@ -630,7 +635,9 @@ fn execute_eval_once(opts: &EvalOptions) -> Result<EvalReport, String> {
         opts.max_bytes,
     )?;
     if let Some(err) = sync_error {
-        if let Some(st) = &state_opt {
+        if let Some(st) = &state_opt
+            && is_managed_daemon_alive(st)
+        {
             touch_activity(&st.touch_path);
         }
         let err = if opts.strip_ansi {
@@ -677,7 +684,9 @@ fn execute_eval_once(opts: &EvalOptions) -> Result<EvalReport, String> {
             }
         })
         .collect();
-    if let Some(st) = &state_opt {
+    if let Some(st) = &state_opt
+        && is_managed_daemon_alive(st)
+    {
         touch_activity(&st.touch_path);
     }
     let has_error_status = resp.status.iter().any(|s| {
@@ -762,6 +771,11 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
         &opts.explicit_aliases,
         &opts.exclude_namespaces,
     )?;
+    let _exec_lock = if opts.port_override.is_none() {
+        Some(lock_project_exec(&opts.project_dir)?)
+    } else {
+        None
+    };
     let graph = scan_project_graph(&opts.project_dir, &cfg.active_paths, &cfg.exclude_test_ns)?;
 
     let (mut changed_files, mut deleted_files) = if !opts.explicit_paths.is_empty() {
@@ -1015,8 +1029,7 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
                 None => update_snapshots(st, &graph),
             }
         }
-        touch_activity(&st.touch_path);
-        let _ = save_state(&state_path, st);
+        let _ = save_state_if_current(&opts.project_dir, &state_path, st);
     }
 
     let total_tests: u64 = test_results.iter().map(|r| r.tests).sum();
@@ -1082,6 +1095,11 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
         &opts.explicit_aliases,
         &opts.exclude_namespaces,
     )?;
+    let _exec_lock = if opts.port_override.is_none() {
+        Some(lock_project_exec(&opts.project_dir)?)
+    } else {
+        None
+    };
     let graph = scan_project_graph(&opts.project_dir, &cfg.active_paths, &cfg.exclude_test_ns);
     if opts.all && graph.is_err() {
         return Err(format!(
@@ -1224,12 +1242,11 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
     {
         st.dirty_test_ns = next_dirty_tests(&st.dirty_test_ns, &reload.deferred, closure, graph);
         record_sync(st, graph, sync.curr_hashes, sync.curr_head);
-        let _ = save_state(&state_path, st);
+    }
+    if let Some(st) = state_opt.as_ref() {
+        let _ = save_state_if_current(&opts.project_dir, &state_path, st);
     }
     attach_failing_test_sources(&opts.project_dir, &cfg, &mut test_results);
-    if let Some(st) = &state_opt {
-        touch_activity(&st.touch_path);
-    }
     let total_tests: u64 = test_results.iter().map(|r| r.tests).sum();
     let total_pass: u64 = test_results.iter().map(|r| r.pass).sum();
     let total_fail: u64 = test_results.iter().map(|r| r.fail).sum();
@@ -2524,7 +2541,13 @@ fn await_preload(
     timeout_ms: u64,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
-    let wait_ms = timeout_ms.saturating_sub(2000).max(5000);
+    let wait_ms = if timeout_ms <= 200 {
+        (timeout_ms / 2).max(1)
+    } else if timeout_ms <= 1000 {
+        timeout_ms.saturating_sub(200).max(100)
+    } else {
+        timeout_ms.saturating_sub(500).max(500)
+    };
     let expr = format!(
         "(if-let [v (resolve 'user/__cljember-preload)] \
            (if (identical? (deref @v {wait_ms} ::timeout) ::timeout) \"timeout\" \"ok\") \
