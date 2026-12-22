@@ -7805,3 +7805,1104 @@ fn cli_help_and_exit_codes() {
         "expected exit codes and environment variables in top-level --help:\n{top_help_str}"
     );
 }
+
+#[derive(Debug, Clone)]
+struct RecordedNreplReq {
+    op: String,
+    id: String,
+    session: Option<String>,
+    interrupt_id: Option<String>,
+    ns: Option<String>,
+    code: Option<String>,
+}
+
+enum MockEvalReply {
+    Frames(Vec<Vec<u8>>),
+    RawBytes(Vec<u8>),
+    StallAfterBytes { prefix: Vec<u8>, hold_ms: u64 },
+}
+
+type MockEvalHandler = dyn Fn(&RecordedNreplReq) -> Option<MockEvalReply> + Send + Sync + 'static;
+
+struct MockNreplServer {
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<RecordedNreplReq>>>,
+    accept_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockNreplServer {
+    fn start<F>(eval_handler: F) -> Self
+    where
+        F: Fn(&RecordedNreplReq) -> Option<MockEvalReply> + Send + Sync + 'static,
+    {
+        use std::io::{BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_accept = Arc::clone(&stop);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let reqs_accept = Arc::clone(&requests);
+        let handler: Arc<MockEvalHandler> = Arc::new(eval_handler);
+        let sess_seq = Arc::new(AtomicU64::new(1));
+
+        let accept_thread = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_accept.load(Ordering::SeqCst) {
+                    break;
+                }
+                let stop_conn = Arc::clone(&stop_accept);
+                let reqs_conn = Arc::clone(&reqs_accept);
+                let handler_conn = Arc::clone(&handler);
+                let seq_conn = Arc::clone(&sess_seq);
+                workers.push(std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let Ok(cloned) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(cloned);
+                    while !stop_conn.load(Ordering::SeqCst) {
+                        let Ok(req) = decode_from_reader(&mut reader) else {
+                            break;
+                        };
+                        let rec = RecordedNreplReq {
+                            op: req.get_str("op").unwrap_or("").to_string(),
+                            id: req.get_str("id").unwrap_or("").to_string(),
+                            session: req.get_str("session").map(str::to_string),
+                            interrupt_id: req.get_str("interrupt-id").map(str::to_string),
+                            ns: req.get_str("ns").map(str::to_string),
+                            code: req.get_str("code").map(str::to_string),
+                        };
+                        reqs_conn.lock().unwrap().push(rec.clone());
+                        match rec.op.as_str() {
+                            "describe" => {
+                                let resp = bencode_dict(&[
+                                    ("id", Value::str_val(&rec.id)),
+                                    ("ops", Value::Dict(BTreeMap::new())),
+                                    ("status", Value::List(vec![Value::str_val("done")])),
+                                ]);
+                                if stream.write_all(&resp).is_err() {
+                                    break;
+                                }
+                            }
+                            "clone" => {
+                                let n = seq_conn.fetch_add(1, Ordering::SeqCst);
+                                let sid = format!("mock-sess-{n}");
+                                let resp = bencode_dict(&[
+                                    ("id", Value::str_val(&rec.id)),
+                                    ("new-session", Value::str_val(&sid)),
+                                    ("status", Value::List(vec![Value::str_val("done")])),
+                                ]);
+                                if stream.write_all(&resp).is_err() {
+                                    break;
+                                }
+                            }
+                            "interrupt" | "close" => {
+                                let resp = bencode_dict(&[
+                                    ("id", Value::str_val(&rec.id)),
+                                    ("status", Value::List(vec![Value::str_val("done")])),
+                                ]);
+                                let _ = stream.write_all(&resp);
+                                let _ = stream.flush();
+                                if rec.op == "close" {
+                                    break;
+                                }
+                            }
+                            "eval" => {
+                                let code = rec.code.as_deref().unwrap_or("");
+                                if code.contains("__cljember-preload") {
+                                    let resp = bencode_dict(&[
+                                        ("id", Value::str_val(&rec.id)),
+                                        ("value", Value::str_val("\"none\"")),
+                                        ("status", Value::List(vec![Value::str_val("done")])),
+                                    ]);
+                                    if stream.write_all(&resp).is_err() {
+                                        break;
+                                    }
+                                } else if let Some(reply) = handler_conn(&rec) {
+                                    match reply {
+                                        MockEvalReply::Frames(frames) => {
+                                            let mut write_failed = false;
+                                            for frame in frames {
+                                                if stream.write_all(&frame).is_err() {
+                                                    write_failed = true;
+                                                    break;
+                                                }
+                                                let _ = stream.flush();
+                                            }
+                                            if write_failed {
+                                                break;
+                                            }
+                                        }
+                                        MockEvalReply::RawBytes(raw) => {
+                                            let _ = stream.write_all(&raw);
+                                            let _ = stream.flush();
+                                            break;
+                                        }
+                                        MockEvalReply::StallAfterBytes { prefix, hold_ms } => {
+                                            let _ = stream.write_all(&prefix);
+                                            let _ = stream.flush();
+                                            let steps = (hold_ms / 25).max(1);
+                                            for _ in 0..steps {
+                                                if stop_conn.load(Ordering::SeqCst) {
+                                                    break;
+                                                }
+                                                std::thread::sleep(Duration::from_millis(25));
+                                            }
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    let resp = bencode_dict(&[
+                                        ("id", Value::str_val(&rec.id)),
+                                        ("value", Value::str_val("\"nil\"")),
+                                        ("status", Value::List(vec![Value::str_val("done")])),
+                                    ]);
+                                    if stream.write_all(&resp).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => break,
+                        }
+                        let _ = stream.flush();
+                    }
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        Self {
+            port,
+            stop,
+            requests,
+            accept_thread: Some(accept_thread),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    fn requests(&self) -> Vec<RecordedNreplReq> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockNreplServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn mock_nrepl_protocol_and_fault_harness() {
+    use std::time::{Duration, Instant};
+
+    let mock = MockNreplServer::start(|req| {
+        let code = req.code.as_deref().unwrap_or("");
+        if req.ns.as_deref() == Some("missing.ns") {
+            return Some(MockEvalReply::Frames(vec![bencode_dict(&[
+                ("id", Value::str_val(&req.id)),
+                (
+                    "status",
+                    Value::List(vec![
+                        Value::str_val("namespace-not-found"),
+                        Value::str_val("error"),
+                        Value::str_val("done"),
+                    ]),
+                ),
+            ])]));
+        }
+        if code.contains("HANG_MID_FRAME") {
+            let partial = format!("d2:id{}:{}5:value", req.id.len(), req.id).into_bytes();
+            return Some(MockEvalReply::StallAfterBytes {
+                prefix: partial,
+                hold_ms: 1500,
+            });
+        }
+        if code.contains("HUGE_OUTPUT") {
+            let huge_out = "O".repeat(200);
+            let huge_err = "E".repeat(200);
+            let huge_val = format!("\"{}\"", "V".repeat(200));
+            return Some(MockEvalReply::Frames(vec![
+                bencode_dict(&[
+                    ("id", Value::str_val(&req.id)),
+                    ("out", Value::str_val(&huge_out)),
+                ]),
+                bencode_dict(&[
+                    ("id", Value::str_val(&req.id)),
+                    ("err", Value::str_val(&huge_err)),
+                ]),
+                bencode_dict(&[
+                    ("id", Value::str_val(&req.id)),
+                    ("value", Value::str_val(&huge_val)),
+                    ("ns", Value::str_val("demo.a")),
+                    ("status", Value::List(vec![Value::str_val("done")])),
+                ]),
+            ]));
+        }
+        if code.contains("CORRUPT_PREFIX") {
+            return Some(MockEvalReply::RawBytes(b"z_not_valid_bencode".to_vec()));
+        }
+        if code.contains("OVERSIZED_LEN") {
+            return Some(MockEvalReply::RawBytes(b"d5:value999999999999:xe".to_vec()));
+        }
+        if code.contains("NORMAL_ROUNDTRIP") {
+            return Some(MockEvalReply::Frames(vec![
+                bencode_dict(&[
+                    ("id", Value::str_val(&req.id)),
+                    ("out", Value::str_val("hello\n")),
+                ]),
+                bencode_dict(&[
+                    ("id", Value::str_val(&req.id)),
+                    ("err", Value::str_val("warn\n")),
+                ]),
+                bencode_dict(&[
+                    ("id", Value::str_val(&req.id)),
+                    ("value", Value::str_val("\"42\"")),
+                    ("ns", Value::str_val("demo.a")),
+                    ("status", Value::List(vec![Value::str_val("done")])),
+                ]),
+            ]));
+        }
+        None
+    });
+
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::write(root.join("deps.edn"), "{:paths [\"src\"]}\n").unwrap();
+    fs::write(root.join("src/demo/a.clj"), "(ns demo.a)\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let port_str = mock.port().to_string();
+
+    // 1. Normal protocol round-trip (multi-frame out/err/value + session close).
+    let ok_out = Command::new(bin)
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--code",
+            "(NORMAL_ROUNDTRIP)",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ok_out.status.code(), Some(0));
+    let j_ok: serde_json::Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(j_ok["Status"], "OK");
+    assert_eq!(j_ok["Values"], serde_json::json!(["42"]));
+    assert_eq!(j_ok["Stdout"], "hello\n");
+    assert_eq!(j_ok["Stderr"], "warn\n");
+    assert_eq!(j_ok["Ns"], "demo.a");
+    assert!(
+        mock.requests().iter().any(|r| r.op == "close"),
+        "expected session close op after normal eval"
+    );
+
+    // 2. `namespace-not-found` status without `ex` -> exit 254 EVAL_ERROR.
+    let ns_out = Command::new(bin)
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--ns",
+            "missing.ns",
+            "--code",
+            "(+ 1 2)",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ns_out.status.code(), Some(254));
+    let j_ns: serde_json::Value = serde_json::from_slice(&ns_out.stdout).unwrap();
+    assert_eq!(j_ns["Status"], "EVAL_ERROR");
+    assert!(
+        j_ns["Exception"]
+            .as_str()
+            .unwrap_or("")
+            .contains("missing.ns"),
+        "{j_ns}"
+    );
+
+    // 3. Mid-frame timeout triggers separate-connection `interrupt` with matching session & id.
+    let t0 = Instant::now();
+    let timeout_out = Command::new(bin)
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--timeout-ms",
+            "350",
+            "--code",
+            "(HANG_MID_FRAME)",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(timeout_out.status.code(), Some(255));
+    assert!(
+        t0.elapsed() < Duration::from_secs(4),
+        "mid-frame timeout must finish promptly without Drop stall: {:?}",
+        t0.elapsed()
+    );
+    let reqs = mock.requests();
+    let hung_eval = reqs
+        .iter()
+        .find(|r| {
+            r.op == "eval"
+                && r.code
+                    .as_deref()
+                    .is_some_and(|c| c.contains("HANG_MID_FRAME"))
+        })
+        .expect("recorded HANG_MID_FRAME eval");
+    assert!(
+        reqs.iter().any(|r| {
+            r.op == "interrupt"
+                && r.session == hung_eval.session
+                && r.interrupt_id.as_deref() == Some(hung_eval.id.as_str())
+        }),
+        "expected out-of-band interrupt matching session {:?} and id {}: {reqs:?}",
+        hung_eval.session,
+        hung_eval.id
+    );
+
+    // 4. Output truncation caps stdout, stderr, and values while setting Truncated = true.
+    let trunc_out = Command::new(bin)
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--max-bytes",
+            "40",
+            "--code",
+            "(HUGE_OUTPUT)",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(trunc_out.status.code(), Some(0));
+    let j_trunc: serde_json::Value = serde_json::from_slice(&trunc_out.stdout).unwrap();
+    assert_eq!(j_trunc["Truncated"], true, "{j_trunc}");
+    assert_eq!(j_trunc["Stdout"].as_str().unwrap().len(), 40);
+    assert_eq!(j_trunc["Stderr"].as_str().unwrap().len(), 40);
+    let first_val = j_trunc["Values"][0].as_str().unwrap();
+    assert!(!first_val.is_empty() && first_val.len() <= 40, "{j_trunc}");
+
+    // 5. Malformed Bencode frames (corrupt prefix and DoS oversized length) fail safely with exit 255.
+    for bad_marker in ["(CORRUPT_PREFIX)", "(OVERSIZED_LEN)"] {
+        let bad_out = Command::new(bin)
+            .args([
+                "repl",
+                "eval-code",
+                "--project-dir",
+                root.to_str().unwrap(),
+                "--port",
+                &port_str,
+                "--code",
+                bad_marker,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            bad_out.status.code(),
+            Some(255),
+            "expected host error 255 for {bad_marker}, stderr={}",
+            String::from_utf8_lossy(&bad_out.stderr)
+        );
+    }
+}
+
+#[test]
+fn mock_nrepl_public_paths_retry_kondo_sessions_and_file_param() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let serial_retry_should_pass = Arc::new(AtomicBool::new(true));
+    let retry_flag = Arc::clone(&serial_retry_should_pass);
+
+    let mock = MockNreplServer::start(move |req| {
+        let code = req.code.as_deref().unwrap_or("");
+        if code.contains("__CLJEMBER_RELOAD_OK__") {
+            return Some(MockEvalReply::Frames(vec![bencode_dict(&[
+                ("id", Value::str_val(&req.id)),
+                ("value", Value::str_val("\"__CLJEMBER_RELOAD_OK__\"")),
+                ("status", Value::List(vec![Value::str_val("done")])),
+            ])]));
+        }
+        if code.contains("newFixedThreadPool") {
+            // Parallel run of [demo.a-test demo.b-test]: a-test passes, b-test fails concurrently.
+            let combined = "ok\t1\t1\t0\t0\n\n<<<CLJEMBER-NS-RESULT>>>\nfailed\t1\t0\t1\t0\nFAIL in (b-test)\nexpected: 1\n  actual: 2";
+            let lit = serde_json::to_string(combined).unwrap();
+            return Some(MockEvalReply::Frames(vec![bencode_dict(&[
+                ("id", Value::str_val(&req.id)),
+                ("value", Value::str_val(&lit)),
+                ("status", Value::List(vec![Value::str_val("done")])),
+            ])]));
+        }
+        if code.contains("clojure.test/run-tests") {
+            let env = if retry_flag.load(Ordering::SeqCst) {
+                "ok\t1\t1\t0\t0\n"
+            } else {
+                "failed\t1\t0\t1\t0\nFAIL in (b-test)\npersistent failure"
+            };
+            let lit = serde_json::to_string(env).unwrap();
+            return Some(MockEvalReply::Frames(vec![bencode_dict(&[
+                ("id", Value::str_val(&req.id)),
+                ("value", Value::str_val(&lit)),
+                ("status", Value::List(vec![Value::str_val("done")])),
+            ])]));
+        }
+        if code.contains("FROM_SCRIPT_FILE") {
+            return Some(MockEvalReply::Frames(vec![bencode_dict(&[
+                ("id", Value::str_val(&req.id)),
+                ("value", Value::str_val("\":from-file-ok\"")),
+                ("status", Value::List(vec![Value::str_val("done")])),
+            ])]));
+        }
+        if code.contains("FROM_STDIN_PIPE") {
+            return Some(MockEvalReply::Frames(vec![bencode_dict(&[
+                ("id", Value::str_val(&req.id)),
+                ("value", Value::str_val("\":from-stdin-ok\"")),
+                ("status", Value::List(vec![Value::str_val("done")])),
+            ])]));
+        }
+        None
+    });
+
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let port_str = mock.port().to_string();
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"] :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/core.clj"),
+        "(ns demo.core)\n(defn f [] 1)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/a_test.clj"),
+        "(ns demo.a-test (:require [clojure.test :refer [deftest is]] [demo.core :as c]))\n(deftest a-test (is (= 1 (c/f))))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/b_test.clj"),
+        "(ns demo.b-test (:require [clojure.test :refer [deftest is]] [demo.core :as c]))\n(deftest b-test (is (= 1 (c/f))))\n",
+    )
+    .unwrap();
+
+    // Path 1: Parallel test failure rescued by serial retry (plus unrescued negative check).
+    let rescued = Command::new(bin)
+        .args([
+            "test",
+            "run-namespaces",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--namespaces",
+            "demo.a-test,demo.b-test",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(rescued.status.code(), Some(0));
+    let j_rescued: serde_json::Value = serde_json::from_slice(&rescued.stdout).unwrap();
+    assert_eq!(j_rescued["Status"], "OK", "{j_rescued}");
+    assert_eq!(j_rescued["TotalTests"], 2);
+    assert_eq!(j_rescued["TotalPass"], 2);
+    assert_eq!(j_rescued["TotalFail"], 0);
+    assert!(
+        j_rescued["Warnings"].as_array().unwrap().iter().any(|w| {
+            let s = w.as_str().unwrap_or("");
+            s.contains("demo.b-test") && s.contains("passed when re-run serially")
+        }),
+        "expected serial retry rescue warning: {j_rescued}"
+    );
+    // Verify serial retry only re-ran `demo.b-test`, not `demo.a-test`.
+    let serial_evals: Vec<String> = mock
+        .requests()
+        .into_iter()
+        .filter_map(|r| r.code)
+        .filter(|c| c.contains("clojure.test/run-tests") && !c.contains("newFixedThreadPool"))
+        .collect();
+    assert_eq!(serial_evals.len(), 1, "{serial_evals:?}");
+    assert!(serial_evals[0].contains("'demo.b-test") && !serial_evals[0].contains("'demo.a-test"));
+
+    serial_retry_should_pass.store(false, Ordering::SeqCst);
+    let unrescued = Command::new(bin)
+        .args([
+            "test",
+            "run-namespaces",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--namespaces",
+            "demo.a-test,demo.b-test",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(unrescued.status.code(), Some(254));
+    let j_unrescued: serde_json::Value = serde_json::from_slice(&unrescued.stdout).unwrap();
+    assert_eq!(j_unrescued["Status"], "TEST_FAILED", "{j_unrescued}");
+    serial_retry_should_pass.store(true, Ordering::SeqCst);
+
+    // Path 2: `clj-kondo` 4 branches (`LINT_FAILED`, `warn`, `skip`, malformed JSON fallback).
+    let kondo_dir = TempDir::new().unwrap();
+    let kondo_bin = kondo_dir.path().join("clj-kondo");
+    fs::write(
+        &kondo_bin,
+        r#"#!/bin/sh
+case "$KONDO_MODE" in
+  error)
+    echo '{"findings":[{"filename":"src/demo/core.clj","row":2,"col":1,"level":"error","message":"unresolved symbol x"}]}'
+    exit 3
+    ;;
+  warn)
+    echo '{"findings":[{"filename":"src/demo/core.clj","row":1,"col":1,"level":"warning","message":"unused binding y"}]}'
+    exit 2
+    ;;
+  malformed)
+    echo 'NOT_VALID_JSON'
+    echo 'clj-kondo internal failure: corrupt cache' >&2
+    exit 1
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&kondo_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Branch 2a: LINT_FAILED
+    let lint_err = Command::new(bin)
+        .env("PATH", kondo_dir.path())
+        .env("KONDO_MODE", "error")
+        .args([
+            "test",
+            "run-changed",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--paths",
+            "src/demo/core.clj",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(lint_err.status.code(), Some(254));
+    let j_le: serde_json::Value = serde_json::from_slice(&lint_err.stdout).unwrap();
+    assert_eq!(j_le["Status"], "LINT_FAILED", "{j_le}");
+    assert_eq!(j_le["Lint"]["Status"], "failed");
+    assert_eq!(j_le["Lint"]["Errors"], 1);
+    assert_eq!(
+        j_le["Lint"]["Findings"][0]["Message"],
+        "unresolved symbol x"
+    );
+
+    // Branch 2b: warn (overall Status remains OK)
+    let lint_warn = Command::new(bin)
+        .env("PATH", kondo_dir.path())
+        .env("KONDO_MODE", "warn")
+        .args([
+            "test",
+            "run-changed",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--paths",
+            "src/demo/core.clj",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(lint_warn.status.code(), Some(0));
+    let j_lw: serde_json::Value = serde_json::from_slice(&lint_warn.stdout).unwrap();
+    assert_eq!(j_lw["Status"], "OK", "{j_lw}");
+    assert_eq!(j_lw["Lint"]["Status"], "warn");
+    assert_eq!(j_lw["Lint"]["Warnings"], 1);
+    assert_eq!(j_lw["Lint"]["Errors"], 0);
+
+    // Branch 2c: skip (clj-kondo absent from PATH)
+    let empty_bin = TempDir::new().unwrap();
+    let lint_skip = Command::new(bin)
+        .env("PATH", empty_bin.path())
+        .args([
+            "test",
+            "run-changed",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--paths",
+            "src/demo/core.clj",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(lint_skip.status.code(), Some(0));
+    let j_ls: serde_json::Value = serde_json::from_slice(&lint_skip.stdout).unwrap();
+    assert_eq!(j_ls["Status"], "OK", "{j_ls}");
+    assert_eq!(j_ls["Lint"]["Status"], "skip");
+
+    // Branch 2d: malformed JSON fallback captures stderr as error finding and triggers LINT_FAILED
+    let lint_bad = Command::new(bin)
+        .env("PATH", kondo_dir.path())
+        .env("KONDO_MODE", "malformed")
+        .args([
+            "test",
+            "run-changed",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--paths",
+            "src/demo/core.clj",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(lint_bad.status.code(), Some(254));
+    let j_lb: serde_json::Value = serde_json::from_slice(&lint_bad.stdout).unwrap();
+    assert_eq!(j_lb["Status"], "LINT_FAILED", "{j_lb}");
+    assert_eq!(j_lb["Lint"]["Status"], "error");
+    assert_eq!(j_lb["Lint"]["Errors"], 1);
+    assert_eq!(
+        j_lb["Lint"]["Findings"][0]["Message"],
+        "clj-kondo internal failure: corrupt cache"
+    );
+
+    // Path 3: `repl list-sessions` (JSON + table, sorted active sessions + dead session pruning).
+    let runtime = TempDir::new().unwrap();
+    let fake_bin = TempDir::new().unwrap();
+    let clj_stub = fake_bin.path().join("clojure");
+    fs::write(
+        &clj_stub,
+        format!(
+            "#!/bin/sh\necho \"nREPL server started on port {}\"\nexec sleep 30\n",
+            mock.port()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&clj_stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let stub_path = format!("{}:{orig_path}", fake_bin.path().display());
+
+    let proj_a = td.path().join("ws_a");
+    let proj_b = td.path().join("ws_b");
+    for p in [&proj_a, &proj_b] {
+        fs::create_dir_all(p.join("src")).unwrap();
+        fs::write(
+            p.join("deps.edn"),
+            "{:paths [\"src\"] :aliases {:test {}}}\n",
+        )
+        .unwrap();
+    }
+    for (p, alias) in [(&proj_b, "test"), (&proj_a, "test")] {
+        let w = Command::new(bin)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env("PATH", &stub_path)
+            .args([
+                "repl",
+                "warm-up",
+                "--wait",
+                "--project-dir",
+                p.to_str().unwrap(),
+                "--aliases",
+                alias,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(w.status.code(), Some(0));
+    }
+
+    let rdir = runtime.path().join("cljember");
+    let dead_json = rdir.join("deadbeef00000000.json");
+    let dead_touch = rdir.join("deadbeef00000000.touch");
+    let dead_log = rdir.join("deadbeef00000000.log");
+    fs::write(
+        &dead_json,
+        serde_json::json!({
+            "project_dir": "/tmp/nonexistent-dead-project",
+            "pid": 999_999_999u32,
+            "pid_start_time": "1",
+            "port": 59999u16,
+            "aliases": ["test"],
+            "manifest_hash": "0",
+            "started_at_ms": 1u64,
+            "last_used_ms": 1u64,
+            "idle_ttl_sec": 1800u64,
+            "log_path": dead_log.to_str().unwrap(),
+            "touch_path": dead_touch.to_str().unwrap()
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(&dead_touch, "0").unwrap();
+    fs::write(&dead_log, "dead").unwrap();
+
+    let ls_json = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args(["repl", "list-sessions", "--output", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(ls_json.status.code(), Some(0));
+    let j_ls_sess: serde_json::Value = serde_json::from_slice(&ls_json.stdout).unwrap();
+    assert_eq!(j_ls_sess["Status"], "OK");
+    let sessions = j_ls_sess["Sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2, "{j_ls_sess}");
+    assert!(
+        sessions[0]["ProjectDir"]
+            .as_str()
+            .unwrap()
+            .ends_with("ws_a")
+            && sessions[1]["ProjectDir"]
+                .as_str()
+                .unwrap()
+                .ends_with("ws_b"),
+        "sessions must be sorted by ProjectDir: {j_ls_sess}"
+    );
+    assert!(
+        !dead_json.exists() && !dead_touch.exists() && !dead_log.exists(),
+        "list-sessions must prune dead session runtime files"
+    );
+
+    let ls_table = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args(["repl", "list-sessions", "--output", "table"])
+        .output()
+        .unwrap();
+    assert_eq!(ls_table.status.code(), Some(0));
+    let table_txt = String::from_utf8_lossy(&ls_table.stdout);
+    assert!(
+        table_txt.contains("Port\tPid\tAliases\tProjectDir")
+            && table_txt.contains("ws_a")
+            && table_txt.contains("ws_b"),
+        "{table_txt}"
+    );
+
+    for p in [&proj_a, &proj_b] {
+        let _ = Command::new(bin)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .args(["repl", "stop-session", "--project-dir", p.to_str().unwrap()])
+            .output();
+    }
+
+    // Path 4: `repl eval-code --code file://...` (file path, `/dev/stdin`, and missing file 252).
+    let script_path = td.path().join("eval_script.clj");
+    fs::write(&script_path, "(FROM_SCRIPT_FILE)\n").unwrap();
+    let file_arg = format!("file://{}", script_path.display());
+    let file_out = Command::new(bin)
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--code",
+            &file_arg,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(file_out.status.code(), Some(0));
+    let j_file: serde_json::Value = serde_json::from_slice(&file_out.stdout).unwrap();
+    assert_eq!(j_file["Values"], serde_json::json!([":from-file-ok"]));
+
+    let mut stdin_child = Command::new(bin)
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--code",
+            "file:///dev/stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    stdin_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"(FROM_STDIN_PIPE)\n")
+        .unwrap();
+    let stdin_out = stdin_child.wait_with_output().unwrap();
+    assert_eq!(stdin_out.status.code(), Some(0));
+    let j_stdin: serde_json::Value = serde_json::from_slice(&stdin_out.stdout).unwrap();
+    assert_eq!(j_stdin["Values"], serde_json::json!([":from-stdin-ok"]));
+
+    let missing_file = Command::new(bin)
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--code",
+            "file:///tmp/cljember-nonexistent-eval-999999.clj",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing_file.status.code(), Some(252));
+}
+
+#[test]
+fn end_to_end_live_public_paths_retry_file_sessions_and_ttl() {
+    use std::time::{Duration, Instant};
+
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let _guard = StopGuard {
+        bin,
+        runtime: runtime.path(),
+        pdir,
+    };
+
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+ :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+ :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/shared.clj"),
+        "(ns demo.shared)\n(def ^java.util.concurrent.atomic.AtomicInteger in-flight (java.util.concurrent.atomic.AtomicInteger. 0))\n",
+    )
+    .unwrap();
+    for (fname, ns_name, t_name) in [
+        ("race_a_test.clj", "demo.race-a-test", "race-a-test"),
+        ("race_b_test.clj", "demo.race-b-test", "race-b-test"),
+    ] {
+        fs::write(
+            root.join("test/demo").join(fname),
+            format!(
+                "(ns {ns_name}\n  (:require [clojure.test :refer [deftest is]]\n            [demo.shared :as shared]))\n\
+                 (deftest {t_name}\n  \
+                   (.incrementAndGet shared/in-flight)\n  \
+                   (try\n    \
+                     (let [overlapped (loop [i 0]\n                        \
+                                        (if (>= (.get shared/in-flight) 2)\n                          \
+                                          true\n                          \
+                                          (if (< i 25)\n                            \
+                                            (do (Thread/sleep 10) (recur (inc i)))\n                            \
+                                            false)))]\n      \
+                       (when overlapped (Thread/sleep 50))\n      \
+                       (is (not overlapped)))\n    \
+                     (finally\n      \
+                       (.decrementAndGet shared/in-flight))))\n"
+            ),
+        )
+        .unwrap();
+    }
+    let script_path = root.join("live_script.clj");
+    fs::write(
+        &script_path,
+        "(println \"live-file-ok\")\n#?(:clj (+ 19 23) :cljs 0)\n",
+    )
+    .unwrap();
+    init_git_repo(root);
+
+    // 1. Background `warm-up` (without `--wait`) with short `--idle-ttl-sec 2`.
+    //    Cold JVM boot (~2.5-4s) must NOT consume the post-boot idle TTL before a follow-up attaches.
+    let wu = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args([
+            "repl",
+            "warm-up",
+            "--project-dir",
+            pdir,
+            "--idle-ttl-sec",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wu.status.code(), Some(0));
+    let j_wu: serde_json::Value = serde_json::from_slice(&wu.stdout).unwrap();
+    let warm_pid = j_wu["Pid"].as_u64().expect("spawned pid") as u32;
+    let log_path = j_wu["LogPath"].as_str().expect("log path").to_string();
+
+    // Wait until the detached JVM logs its nREPL port, then wait 700ms (still well within 2s of boot).
+    let boot_deadline = Instant::now() + Duration::from_secs(20);
+    let mut booted = false;
+    while Instant::now() < boot_deadline {
+        if let Ok(log_txt) = fs::read_to_string(&log_path)
+            && parse_port_from_log(&log_txt).is_some()
+        {
+            booted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        booted,
+        "background warm-up daemon did not announce port in time"
+    );
+    std::thread::sleep(Duration::from_millis(700));
+
+    // 2. Attach via `repl eval-code --code file://...`: must reuse `warm_pid` (ColdStarted == false).
+    let file_uri = format!("file://{}", script_path.display());
+    let ev = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            pdir,
+            "--idle-ttl-sec",
+            "2",
+            "--code",
+            &file_uri,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ev.status.code(),
+        Some(0),
+        "eval-code file:// failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ev.stdout),
+        String::from_utf8_lossy(&ev.stderr)
+    );
+    let j_ev: serde_json::Value = serde_json::from_slice(&ev.stdout).unwrap();
+    assert_eq!(j_ev["Status"], "OK", "{j_ev}");
+    assert_eq!(j_ev["Values"], serde_json::json!(["42"]));
+    assert_eq!(j_ev["Stdout"], "live-file-ok\n");
+    assert_eq!(
+        j_ev["Session"]["ColdStarted"], false,
+        "warm-up daemon died prematurely during/after boot instead of honoring post-boot idle_ttl_sec: {j_ev}"
+    );
+    assert_eq!(j_ev["Session"]["Pid"].as_u64(), Some(u64::from(warm_pid)));
+
+    // 3. `repl list-sessions` reports the live session.
+    let ls = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args(["repl", "list-sessions", "--output", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(ls.status.code(), Some(0));
+    let j_ls: serde_json::Value = serde_json::from_slice(&ls.stdout).unwrap();
+    assert_eq!(j_ls["Sessions"].as_array().unwrap().len(), 1, "{j_ls}");
+    assert_eq!(
+        j_ls["Sessions"][0]["Pid"].as_u64(),
+        Some(u64::from(warm_pid))
+    );
+
+    // 4. Parallel failure rescued by serial retry on the live JVM.
+    let retry_out = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args([
+            "test",
+            "run-namespaces",
+            "--project-dir",
+            pdir,
+            "--idle-ttl-sec",
+            "2",
+            "--namespaces",
+            "demo.race-a-test,demo.race-b-test",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        retry_out.status.code(),
+        Some(0),
+        "live parallel->serial retry failed: {}",
+        String::from_utf8_lossy(&retry_out.stdout)
+    );
+    let j_retry: serde_json::Value = serde_json::from_slice(&retry_out.stdout).unwrap();
+    assert_eq!(j_retry["Status"], "OK", "{j_retry}");
+    assert_eq!(j_retry["TotalTests"], 2);
+    assert_eq!(j_retry["TotalPass"], 2);
+    assert_eq!(j_retry["TotalFail"], 0);
+    assert!(
+        j_retry["Warnings"].as_array().unwrap().iter().any(|w| w
+            .as_str()
+            .unwrap_or("")
+            .contains("passed when re-run serially")),
+        "expected serial retry warning on live JVM: {j_retry}"
+    );
+
+    // 5. `idle_ttl_sec` automatic shutdown: without further commands, `warm_pid` exits and cleans up.
+    let ttl_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < ttl_deadline && is_pid_alive(warm_pid) {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(
+        !is_pid_alive(warm_pid),
+        "managed daemon pid {warm_pid} did not auto-exit after idle_ttl_sec=2"
+    );
+
+    let rdir = runtime.path().join("cljember");
+    let remaining_json_or_touch: Vec<_> = fs::read_dir(&rdir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            matches!(
+                p.extension().and_then(|s| s.to_str()),
+                Some("json" | "touch" | "log")
+            )
+        })
+        .collect();
+    assert!(
+        remaining_json_or_touch.is_empty(),
+        "watchdog must remove .json/.touch/.log on idle_ttl_sec exit, left: {remaining_json_or_touch:?}"
+    );
+
+    let ls_after = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args(["repl", "list-sessions", "--output", "json"])
+        .output()
+        .unwrap();
+    let j_ls_after: serde_json::Value = serde_json::from_slice(&ls_after.stdout).unwrap();
+    assert_eq!(
+        j_ls_after["Sessions"],
+        serde_json::json!([]),
+        "{j_ls_after}"
+    );
+}
