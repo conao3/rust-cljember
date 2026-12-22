@@ -5134,3 +5134,48 @@ fn end_to_end_live_ansi_stripping_stack_trace_trimming_and_compile_errors() {
         );
     }
 }
+
+#[test]
+fn deps_edn_utf8_and_literals() {
+    use cljember::deps_edn::parse_edn;
+
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    fs::create_dir_all(root.join("src/日本語")).unwrap();
+    fs::create_dir_all(root.join("test/あ")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src/日本語" #?(:clj "src" :cljs "src-cljs") #?@(:cljs ["js"] :clj ["test/\u3042"])]
+            :deps {org.clojure/clojure {:mvn/version #?(:clj "1.12.0" :cljs "0.0.0")}}
+            :aliases {:other {:main-opts ["\"" \" \; \} \newline \space \u3042 \あ]}
+                      :test {:extra-paths [#?(:default "test/あ" :clj "ignored")]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join(".cljember.edn"),
+        r#"{:env {"GREETING" "こんにちは-\u3042" #?(:cljs "JS" :clj "MODE") #?(:clj "jvm")}}"#,
+    )
+    .unwrap();
+
+    let cfg = resolve_project_config(root, &[], &[]).unwrap();
+    assert!(
+        cfg.active_paths.contains(&"src/日本語".to_string()),
+        "UTF-8 path preserved: {:?}",
+        cfg.active_paths
+    );
+    assert!(
+        cfg.active_paths.contains(&"test/あ".to_string()),
+        "\\u3042 and #?@ splicing resolved: {:?}",
+        cfg.active_paths
+    );
+    assert_eq!(
+        cfg.extra_env.get("GREETING").map(String::as_str),
+        Some("こんにちは-あ")
+    );
+    assert_eq!(cfg.extra_env.get("MODE").map(String::as_str), Some("jvm"));
+
+    // Invalid string escape and trailing junk must return Err rather than corrupting or ignoring.
+    assert!(parse_edn(r#"{:a "\q"}"#).is_err());
+    assert!(parse_edn(r#"{:a "\u12GZ"}"#).is_err());
+    assert!(parse_edn("{:a 1}}").is_err());
+}

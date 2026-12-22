@@ -9,6 +9,7 @@ pub enum Edn {
     Bool(bool),
     Int(i64),
     Float(String),
+    Char(char),
     Str(String),
     Keyword(String),
     Symbol(String),
@@ -74,6 +75,11 @@ struct Parser<'a> {
     pos: usize,
 }
 
+enum ParsedItem {
+    One(Edn),
+    Splice(Vec<Edn>),
+}
+
 impl<'a> Parser<'a> {
     fn new(s: &'a str) -> Self {
         Self {
@@ -104,6 +110,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_one(&mut self) -> Result<Option<Edn>, String> {
+        match self.parse_item(false)? {
+            Some(ParsedItem::One(v)) => Ok(Some(v)),
+            Some(ParsedItem::Splice(_)) => {
+                Err("reader conditional splicing #?@ is not allowed at top level".to_string())
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn parse_item(&mut self, allow_splice: bool) -> Result<Option<ParsedItem>, String> {
         loop {
             self.skip_ws();
             let Some(b) = self.peek() else {
@@ -112,7 +128,9 @@ impl<'a> Parser<'a> {
             match b {
                 b'^' => {
                     self.pos += 1;
-                    let _meta = self.parse_one()?;
+                    let _meta = self
+                        .parse_one()?
+                        .ok_or_else(|| "unexpected EOF after metadata '^'".to_string())?;
                     continue;
                 }
                 b'#' => {
@@ -123,42 +141,86 @@ impl<'a> Parser<'a> {
                     match next {
                         b'_' => {
                             self.pos += 1;
-                            let _discarded = self.parse_one()?;
+                            let _discarded = self
+                                .parse_one()?
+                                .ok_or_else(|| "unexpected EOF after #_".to_string())?;
                             continue;
                         }
                         b'{' => {
                             self.pos += 1;
                             let items = self.parse_delimited(b'}')?;
-                            return Ok(Some(Edn::Set(items)));
+                            return Ok(Some(ParsedItem::One(Edn::Set(items))));
                         }
                         b'"' => {
                             let s = self.parse_string()?;
-                            return Ok(Some(Edn::Tagged(
+                            return Ok(Some(ParsedItem::One(Edn::Tagged(
                                 "regex".to_string(),
                                 Box::new(Edn::Str(s)),
-                            )));
+                            ))));
                         }
                         b'?' => {
                             self.pos += 1;
-                            if self.peek() == Some(b'@') {
+                            let is_splice = if self.peek() == Some(b'@') {
                                 self.pos += 1;
+                                true
+                            } else {
+                                false
+                            };
+                            if is_splice && !allow_splice {
+                                return Err(
+                                    "reader conditional splicing #?@ is not allowed outside a collection"
+                                        .to_string(),
+                                );
                             }
-                            let _cond = self.parse_one()?;
-                            continue;
+                            let cond_form = self
+                                .parse_one()?
+                                .ok_or_else(|| "missing list after #?".to_string())?;
+                            let Edn::List(branches) = cond_form else {
+                                return Err("reader conditional #? requires a list".to_string());
+                            };
+                            if !branches.len().is_multiple_of(2) {
+                                return Err(
+                                    "reader conditional #? requires an even number of forms"
+                                        .to_string(),
+                                );
+                            }
+                            let selected = branches
+                                .chunks(2)
+                                .find(|pair| {
+                                    matches!(pair[0].as_keyword(), Some("clj" | "default"))
+                                })
+                                .map(|pair| pair[1].clone());
+                            let Some(val) = selected else {
+                                continue;
+                            };
+                            if is_splice {
+                                match val {
+                                    Edn::Vec(xs) | Edn::List(xs) => {
+                                        return Ok(Some(ParsedItem::Splice(xs)));
+                                    }
+                                    _ => {
+                                        return Err(
+                                            "reader conditional splicing #?@ value must be a vector or list"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                            return Ok(Some(ParsedItem::One(val)));
                         }
                         _ => {
                             let tag = self.parse_atom_token();
                             let val = self
                                 .parse_one()?
                                 .ok_or_else(|| format!("missing form after tag #{tag}"))?;
-                            return Ok(Some(Edn::Tagged(tag, Box::new(val))));
+                            return Ok(Some(ParsedItem::One(Edn::Tagged(tag, Box::new(val)))));
                         }
                     }
                 }
                 b'{' => {
                     self.pos += 1;
                     let items = self.parse_delimited(b'}')?;
-                    if items.len() % 2 != 0 {
+                    if !items.len().is_multiple_of(2) {
                         return Err("odd number of forms in EDN map".to_string());
                     }
                     let mut pairs = Vec::with_capacity(items.len() / 2);
@@ -166,51 +228,59 @@ impl<'a> Parser<'a> {
                     while let (Some(k), Some(v)) = (it.next(), it.next()) {
                         pairs.push((k, v));
                     }
-                    return Ok(Some(Edn::Map(pairs)));
+                    return Ok(Some(ParsedItem::One(Edn::Map(pairs))));
                 }
                 b'[' => {
                     self.pos += 1;
                     let items = self.parse_delimited(b']')?;
-                    return Ok(Some(Edn::Vec(items)));
+                    return Ok(Some(ParsedItem::One(Edn::Vec(items))));
                 }
                 b'(' => {
                     self.pos += 1;
                     let items = self.parse_delimited(b')')?;
-                    return Ok(Some(Edn::List(items)));
+                    return Ok(Some(ParsedItem::One(Edn::List(items))));
                 }
                 b'"' => {
                     let s = self.parse_string()?;
-                    return Ok(Some(Edn::Str(s)));
+                    return Ok(Some(ParsedItem::One(Edn::Str(s))));
+                }
+                b'\\' => {
+                    let ch = self.parse_char()?;
+                    return Ok(Some(ParsedItem::One(Edn::Char(ch))));
                 }
                 b'\'' => {
                     self.pos += 1;
-                    return self.parse_one();
+                    let quoted = self
+                        .parse_one()?
+                        .ok_or_else(|| "unexpected EOF after quote".to_string())?;
+                    return Ok(Some(ParsedItem::One(quoted)));
                 }
                 b')' | b']' | b'}' => {
                     return Err(format!("unexpected closing delimiter '{}'", b as char));
                 }
                 _ => {
                     let tok = self.parse_atom_token();
-                    if tok == "nil" {
-                        return Ok(Some(Edn::Nil));
+                    let val = if tok == "nil" {
+                        Edn::Nil
                     } else if tok == "true" {
-                        return Ok(Some(Edn::Bool(true)));
+                        Edn::Bool(true)
                     } else if tok == "false" {
-                        return Ok(Some(Edn::Bool(false)));
+                        Edn::Bool(false)
                     } else if let Some(kw) = tok.strip_prefix(':') {
-                        return Ok(Some(Edn::Keyword(kw.to_string())));
+                        Edn::Keyword(kw.to_string())
                     } else if let Ok(i) = tok.parse::<i64>() {
-                        return Ok(Some(Edn::Int(i)));
+                        Edn::Int(i)
                     } else if tok
                         .chars()
                         .next()
                         .is_some_and(|c| c.is_ascii_digit() || c == '-')
                         && tok.contains('.')
                     {
-                        return Ok(Some(Edn::Float(tok)));
+                        Edn::Float(tok)
                     } else {
-                        return Ok(Some(Edn::Symbol(tok)));
-                    }
+                        Edn::Symbol(tok)
+                    };
+                    return Ok(Some(ParsedItem::One(val)));
                 }
             }
         }
@@ -230,19 +300,83 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 return Ok(items);
             }
-            if let Some(val) = self.parse_one()? {
-                items.push(val);
+            match self.parse_item(true)? {
+                Some(ParsedItem::One(val)) => items.push(val),
+                Some(ParsedItem::Splice(vals)) => items.extend(vals),
+                None => {
+                    return Err(format!(
+                        "unterminated delimiter expecting '{}'",
+                        close as char
+                    ));
+                }
             }
+        }
+    }
+
+    fn parse_char(&mut self) -> Result<char, String> {
+        self.pos += 1; // skip leading '\'
+        let rest = std::str::from_utf8(&self.src[self.pos..])
+            .map_err(|e| format!("invalid UTF-8 in EDN character literal: {e}"))?;
+        let Some(first_ch) = rest.chars().next() else {
+            return Err("unexpected EOF in EDN character literal".to_string());
+        };
+        if first_ch.is_whitespace() {
+            return Err("whitespace cannot follow '\\' in EDN character literal".to_string());
+        }
+        self.pos += first_ch.len_utf8();
+        if matches!(
+            first_ch,
+            '(' | ')' | '[' | ']' | '{' | '}' | '"' | ';' | ',' | '\\' | '\'' | '^' | '#' | '@'
+        ) {
+            return Ok(first_ch);
+        }
+        let tail = self.parse_atom_token();
+        if tail.is_empty() {
+            return Ok(first_ch);
+        }
+        let tok = format!("{first_ch}{tail}");
+        match tok.as_str() {
+            "newline" => Ok('\n'),
+            "space" => Ok(' '),
+            "tab" => Ok('\t'),
+            "backspace" => Ok('\u{0008}'),
+            "formfeed" => Ok('\u{000C}'),
+            "return" => Ok('\r'),
+            _ if tok.starts_with('u') => {
+                let hex = &tok[1..];
+                if hex.len() != 4 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(format!("invalid unicode character literal '\\{tok}'"));
+                }
+                let code = u32::from_str_radix(hex, 16)
+                    .map_err(|e| format!("invalid unicode character literal '\\{tok}': {e}"))?;
+                char::from_u32(code)
+                    .ok_or_else(|| format!("invalid unicode scalar in character literal '\\{tok}'"))
+            }
+            _ if tok.starts_with('o') => {
+                let oct = &tok[1..];
+                if !(1..=3).contains(&oct.len()) || !oct.chars().all(|c| matches!(c, '0'..='7')) {
+                    return Err(format!("invalid octal character literal '\\{tok}'"));
+                }
+                let code = u32::from_str_radix(oct, 8)
+                    .map_err(|e| format!("invalid octal character literal '\\{tok}': {e}"))?;
+                if code > 0o377 {
+                    return Err(format!("octal character literal out of range '\\{tok}'"));
+                }
+                char::from_u32(code)
+                    .ok_or_else(|| format!("invalid octal scalar in character literal '\\{tok}'"))
+            }
+            _ => Err(format!("unsupported EDN character literal '\\{tok}'")),
         }
     }
 
     fn parse_string(&mut self) -> Result<String, String> {
         self.pos += 1;
-        let mut out = String::new();
+        let mut buf = Vec::new();
         while let Some(b) = self.peek() {
             self.pos += 1;
             if b == b'"' {
-                return Ok(out);
+                return String::from_utf8(buf)
+                    .map_err(|e| format!("invalid UTF-8 in EDN string: {e}"));
             }
             if b == b'\\' {
                 let Some(esc) = self.peek() else {
@@ -250,15 +384,40 @@ impl<'a> Parser<'a> {
                 };
                 self.pos += 1;
                 match esc {
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    other => out.push(other as char),
+                    b'n' => buf.push(b'\n'),
+                    b'r' => buf.push(b'\r'),
+                    b't' => buf.push(b'\t'),
+                    b'b' => buf.push(0x08),
+                    b'f' => buf.push(0x0C),
+                    b'"' => buf.push(b'"'),
+                    b'\\' => buf.push(b'\\'),
+                    b'u' => {
+                        let Some(hex_bytes) = self.src.get(self.pos..self.pos + 4) else {
+                            return Err("incomplete \\uXXXX escape in EDN string".to_string());
+                        };
+                        if !hex_bytes.iter().all(u8::is_ascii_hexdigit) {
+                            return Err("invalid \\uXXXX escape in EDN string".to_string());
+                        }
+                        self.pos += 4;
+                        let hex_str = std::str::from_utf8(hex_bytes)
+                            .map_err(|e| format!("invalid \\uXXXX escape: {e}"))?;
+                        let code = u32::from_str_radix(hex_str, 16)
+                            .map_err(|e| format!("invalid \\uXXXX escape: {e}"))?;
+                        let ch = char::from_u32(code).ok_or_else(|| {
+                            format!("invalid unicode scalar \\u{hex_str} in EDN string")
+                        })?;
+                        let mut tmp = [0u8; 4];
+                        buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                    }
+                    other => {
+                        return Err(format!(
+                            "invalid escape '\\{}' in EDN string",
+                            other as char
+                        ));
+                    }
                 }
             } else {
-                out.push(b as char);
+                buf.push(b);
             }
         }
         Err("unterminated EDN string".to_string())
@@ -270,7 +429,7 @@ impl<'a> Parser<'a> {
             if b.is_ascii_whitespace()
                 || matches!(
                     b,
-                    b',' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b';'
+                    b',' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b';' | b'\\'
                 )
             {
                 break;
@@ -283,8 +442,13 @@ impl<'a> Parser<'a> {
 
 pub fn parse_edn(input: &str) -> Result<Edn, String> {
     let mut p = Parser::new(input);
-    p.parse_one()?
-        .ok_or_else(|| "empty EDN document".to_string())
+    let root = p
+        .parse_one()?
+        .ok_or_else(|| "empty EDN document".to_string())?;
+    if p.parse_one()?.is_some() {
+        return Err("unexpected trailing form in EDN document".to_string());
+    }
+    Ok(root)
 }
 
 #[derive(Debug, Clone, Default)]
