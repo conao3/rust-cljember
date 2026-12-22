@@ -966,7 +966,7 @@ fn print_run_changed(report: &RunChangedReport, output: OutputFormat) {
                 )
             };
             println!(
-                "Session: {} nREPL :{} (aliases: {}, {}) | Changed: {} ns | Reloaded: {} ns | Tests: {} ns{} ({} tests, {} pass, {} fail, {} error) | {} ms",
+                "Session: {} nREPL :{} (aliases: {}, {}) | Changed: {} ns | Reloaded: {} ns | Tests: {} ns{} ({}, {} pass, {} fail, {} error) | {} ms",
                 report.session.kind,
                 report.session.port,
                 alias_desc,
@@ -975,7 +975,7 @@ fn print_run_changed(report: &RunChangedReport, output: OutputFormat) {
                 report.reloaded_namespaces.len(),
                 report.test_results.len(),
                 skipped_desc,
-                report.total_tests,
+                format_test_count(report.total_tests),
                 report.total_pass,
                 report.total_fail,
                 report.total_error,
@@ -1002,10 +1002,10 @@ fn print_run_changed(report: &RunChangedReport, output: OutputFormat) {
                 "ok"
             };
             println!(
-                "test\t{}\t{}\t{} tests, {} pass, {} fail, {} error",
+                "test\t{}\t{}\t{}, {} pass, {} fail, {} error",
                 test_status,
                 report.test_duration_ms,
-                report.total_tests,
+                format_test_count(report.total_tests),
                 report.total_pass,
                 report.total_fail,
                 report.total_error
@@ -1023,8 +1023,13 @@ fn print_run_changed(report: &RunChangedReport, output: OutputFormat) {
                 if tr.status != "ok" {
                     if tr.output.is_empty() {
                         println!(
-                            "\nTest Failure ({} — status={}, {} tests, {} pass, {} fail, {} error):\n(no test output captured)",
-                            tr.namespace, tr.status, tr.tests, tr.pass, tr.fail, tr.error
+                            "\nTest Failure ({}: status={}, {}, {} pass, {} fail, {} error):\n(no test output captured)",
+                            tr.namespace,
+                            tr.status,
+                            format_test_count(tr.tests),
+                            tr.pass,
+                            tr.fail,
+                            tr.error
                         );
                     } else {
                         println!("\nTest Failure ({}):\n{}", tr.namespace, tr.output);
@@ -1053,6 +1058,15 @@ fn print_run_changed(report: &RunChangedReport, output: OutputFormat) {
                 println!("WARNING: {w}");
             }
         }
+    }
+}
+
+/// Format a test count with singular/plural agreement (`1 test` vs `N tests`).
+pub fn format_test_count(n: u64) -> String {
+    if n == 1 {
+        "1 test".to_string()
+    } else {
+        format!("{n} tests")
     }
 }
 

@@ -885,9 +885,11 @@ fn project_scan_path(project_root: &Path, path: &Path) -> Option<String> {
     }
 }
 
-/// JVM flags prepended to every `clojure` spawn. C1-only JIT (`TieredStopAtLevel=1`) cuts
-/// JVM boot and namespace-loading time substantially for short-lived test/REPL sessions.
-/// Set `CLJEMBER_FULL_JIT=1` to keep the full C2 tiered JIT.
+pub const NREPL_MVN_VERSION: &str = "1.3.1";
+
+/// JVM flags prepended to every `clojure` spawn. Full tiered JIT (C1 + C2) is enabled by
+/// default for warm steady-state throughput; set `CLJEMBER_FAST_BOOT=1` to opt into C1-only
+/// JIT (`-J-XX:TieredStopAtLevel=1`) for faster cold JVM startup.
 pub fn jvm_boot_flags() -> Vec<String> {
     if std::env::var("CLJEMBER_FAST_BOOT").as_deref() == Ok("1") {
         vec!["-J-XX:TieredStopAtLevel=1".to_string()]
@@ -896,8 +898,16 @@ pub fn jvm_boot_flags() -> Vec<String> {
     }
 }
 
-pub fn build_nrepl_spawn_args(aliases: &[String]) -> Vec<String> {
-    let sdeps = r#"{:aliases {:__cljember_nrepl {:extra-deps {nrepl/nrepl {:mvn/version "1.3.1"}} :main-opts ["-m" "nrepl.cmdline" "--port" "0"]}}}"#;
+/// Build the `clojure` CLI arguments (`[jvm_boot_flags..., "-Sdeps", <edn>, "-M:<aliases>:__cljember_nrepl"]`)
+/// that inject `nrepl/nrepl` and a trailing `:__cljember_nrepl` `:main-opts` vector so existing
+/// project test-runner aliases cannot hijack nREPL startup.
+pub fn build_nrepl_spawn_args_with_main_opts(
+    aliases: &[String],
+    main_opts_edn: &str,
+) -> Vec<String> {
+    let sdeps = format!(
+        "{{:aliases {{:__cljember_nrepl {{:extra-deps {{nrepl/nrepl {{:mvn/version \"{NREPL_MVN_VERSION}\"}}}} :main-opts {main_opts_edn}}}}}}}"
+    );
     let mut alias_flag = String::from("-M");
     for a in aliases {
         alias_flag.push(':');
@@ -905,8 +915,12 @@ pub fn build_nrepl_spawn_args(aliases: &[String]) -> Vec<String> {
     }
     alias_flag.push_str(":__cljember_nrepl");
     let mut args = jvm_boot_flags();
-    args.extend(["-Sdeps".to_string(), sdeps.to_string(), alias_flag]);
+    args.extend(["-Sdeps".to_string(), sdeps, alias_flag]);
     args
+}
+
+pub fn build_nrepl_spawn_args(aliases: &[String]) -> Vec<String> {
+    build_nrepl_spawn_args_with_main_opts(aliases, r#"["-m" "nrepl.cmdline" "--port" "0"]"#)
 }
 
 /// Nearest ancestor of `start` (itself included) holding a `deps.edn`, else the nearest one

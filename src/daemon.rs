@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::bencode::NreplClient;
-use crate::deps_edn::{ProjectConfig, jvm_boot_flags};
+use crate::deps_edn::{ProjectConfig, build_nrepl_spawn_args_with_main_opts, jvm_boot_flags};
 use crate::ns_graph::{DefInfo, ProjectNsGraph};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -814,6 +814,7 @@ fn spawn_daemon(
                           (re-find #\"^\\d+\" (.getName (java.lang.management.ManagementFactory/getRuntimeMXBean)))))] \
            (println (str \"nREPL server started on port \" (:port s))) \
            (flush) \
+           (when (.exists tf) (.setLastModified tf (System/currentTimeMillis))) \
            {preload} \
            (loop [missing 0] \
              (Thread/sleep sleep-ms) \
@@ -836,16 +837,11 @@ fn spawn_daemon(
                (recur next-missing))))"
     );
 
-    let sdeps = format!(
-        "{{:aliases {{:__cljember_nrepl {{:extra-deps {{nrepl/nrepl {{:mvn/version \"1.3.1\"}}}} :main-opts [\"-e\" {}]}}}}}}",
+    let main_opts_edn = format!(
+        "[\"-e\" {}]",
         serde_json::to_string(&boot_expr).map_err(|e| format!("boot expr encode error: {e}"))?
     );
-    let mut alias_flag = String::from("-M");
-    for a in &config.aliases {
-        alias_flag.push(':');
-        alias_flag.push_str(a.trim_start_matches(':'));
-    }
-    alias_flag.push_str(":__cljember_nrepl");
+    let spawn_args = build_nrepl_spawn_args_with_main_opts(&config.aliases, &main_opts_edn);
 
     let log_file = OpenOptions::new()
         .create(true)
@@ -861,10 +857,7 @@ fn spawn_daemon(
 
     let mut cmd = Command::new("clojure");
     cmd.current_dir(canon)
-        .args(jvm_boot_flags())
-        .arg("-Sdeps")
-        .arg(&sdeps)
-        .arg(&alias_flag)
+        .args(&spawn_args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));

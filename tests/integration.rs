@@ -8906,3 +8906,99 @@ fn end_to_end_live_public_paths_retry_file_sessions_and_ttl() {
         "{j_ls_after}"
     );
 }
+
+#[test]
+fn format_test_count() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let count_mode = Arc::new(AtomicU64::new(1));
+    let count_clone = Arc::clone(&count_mode);
+
+    let mock = MockNreplServer::start(move |req| {
+        let code = req.code.as_deref().unwrap_or("");
+        if code.contains("__CLJEMBER_RELOAD_OK__") {
+            return Some(MockEvalReply::Frames(vec![bencode_dict(&[
+                ("id", Value::str_val(&req.id)),
+                ("value", Value::str_val("\"__CLJEMBER_RELOAD_OK__\"")),
+                ("status", Value::List(vec![Value::str_val("done")])),
+            ])]));
+        }
+        if code.contains("clojure.test/run-tests") {
+            let n = count_clone.load(Ordering::SeqCst);
+            let env = format!("ok\t{n}\t{n}\t0\t0\n");
+            let lit = serde_json::to_string(&env).unwrap();
+            return Some(MockEvalReply::Frames(vec![bencode_dict(&[
+                ("id", Value::str_val(&req.id)),
+                ("value", Value::str_val(&lit)),
+                ("status", Value::List(vec![Value::str_val("done")])),
+            ])]));
+        }
+        None
+    });
+
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(root.join("deps.edn"), "{:paths [\"test\"]}\n").unwrap();
+    fs::write(
+        root.join("test/demo/one_test.clj"),
+        "(ns demo.one-test (:require [clojure.test :refer [deftest is]]))\n(deftest t (is true))\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let port_str = mock.port().to_string();
+
+    // 1 test -> singular `1 test,` (never `1 tests,`).
+    let out1 = Command::new(bin)
+        .args([
+            "test",
+            "run-namespaces",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            &port_str,
+            "--namespaces",
+            "demo.one-test",
+            "--output",
+            "table",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out1.status.code(), Some(0));
+    let txt1 = String::from_utf8_lossy(&out1.stdout);
+    assert!(
+        txt1.contains("(1 test, 1 pass, 0 fail, 0 error)")
+            && txt1.contains("\t1 test, 1 pass, 0 fail, 0 error")
+            && !txt1.contains("1 tests"),
+        "expected singular `1 test` in table output:\n{txt1}"
+    );
+
+    // 0 and 2 tests -> plural `0 tests,` / `2 tests,`.
+    for n in [0u64, 2u64] {
+        count_mode.store(n, Ordering::SeqCst);
+        let out_n = Command::new(bin)
+            .args([
+                "test",
+                "run-namespaces",
+                "--project-dir",
+                root.to_str().unwrap(),
+                "--port",
+                &port_str,
+                "--namespaces",
+                "demo.one-test",
+                "--output",
+                "table",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out_n.status.code(), Some(0));
+        let txt_n = String::from_utf8_lossy(&out_n.stdout);
+        let expected = format!("{n} tests, {n} pass, 0 fail, 0 error");
+        assert!(
+            txt_n.contains(&format!("({expected})")) && txt_n.contains(&format!("\t{expected}")),
+            "expected plural `{expected}` in table output:\n{txt_n}"
+        );
+    }
+}

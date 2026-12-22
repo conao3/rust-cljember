@@ -1,10 +1,10 @@
 # Clojurists Together Short-Term Funding Proposal ($2,000)
 
-> **Status**: Internal draft for review before external submission. Do not submit until reviewed and approved.
+> **Historical Draft Notice**: This document is an archived funding proposal draft written during the `v0.1`-`v0.4` prototype phase. Several proposed capabilities (such as `.cljember.edn` configuration overrides, protocol-change JVM recycling, and the `v0.6+` 3-command `code slice` surface) have since shipped or evolved. Refer to [`README.md`](../README.md) for current architecture, commands, and behavior.
 
 ## Project Name
 
-**`cljember`** — Zero-config warm nREPL and changed-namespace test verification CLI for Clojure AI coding agents
+**`cljember`**: Zero-config warm nREPL and changed-namespace test verification CLI for Clojure AI coding agents
 
 - Repository: https://github.com/conao3/rust-cljember (Apache-2.0, Rust + Lean 4 verified reload planner)
 - Benchmark harness & empirical results: [`bench/README.md`](../bench/README.md), [`bench/RESULTS.md`](../bench/RESULTS.md)
@@ -68,4 +68,4 @@ This grant will take `cljember` from a validated `deps.edn` v0.1 prototype to a 
 
 ## About the Maintainer
 
-Naoya Yamashita (`conao3`, https://github.com/conao3) — long-time open-source maintainer across Emacs Lisp, Rust, Nix, Lean 4, and Clojure tooling (`cljsound`, `lean-leanfran`, `lean-leanassay`, `rust-cljember`).
+Naoya Yamashita (`conao3`, https://github.com/conao3): long-time open-source maintainer across Emacs Lisp, Rust, Nix, Lean 4, and Clojure tooling (`cljsound`, `lean-leanfran`, `lean-leanassay`, `rust-cljember`).
