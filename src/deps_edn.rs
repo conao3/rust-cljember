@@ -144,6 +144,9 @@ impl<'a> Parser<'a> {
                             let _discarded = self
                                 .parse_one()?
                                 .ok_or_else(|| "unexpected EOF after #_".to_string())?;
+                            if allow_splice {
+                                return Ok(Some(ParsedItem::Splice(Vec::new())));
+                            }
                             continue;
                         }
                         b'{' => {
@@ -191,6 +194,9 @@ impl<'a> Parser<'a> {
                                 })
                                 .map(|pair| pair[1].clone());
                             let Some(val) = selected else {
+                                if allow_splice {
+                                    return Ok(Some(ParsedItem::Splice(Vec::new())));
+                                }
                                 continue;
                             };
                             if is_splice {
@@ -410,10 +416,13 @@ impl<'a> Parser<'a> {
                         buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
                     }
                     other => {
-                        return Err(format!(
-                            "invalid escape '\\{}' in EDN string",
-                            other as char
-                        ));
+                        if other.is_ascii_graphic() {
+                            return Err(format!(
+                                "invalid escape '\\{}' in EDN string",
+                                other as char
+                            ));
+                        }
+                        return Err(format!("invalid escape byte 0x{other:02x} in EDN string"));
                     }
                 }
             } else {

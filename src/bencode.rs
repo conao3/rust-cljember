@@ -228,10 +228,16 @@ fn decode_with_first<R: BufRead>(first: u8, r: &mut R, depth: usize) -> Result<V
             let mut chunk = [0u8; 8192];
             while remaining > 0 {
                 let want = remaining.min(chunk.len());
-                let n = r.read(&mut chunk[..want]).map_err(|e| DecodeError {
-                    timed_out: is_timeout_io(&e),
-                    msg: format!("bencode byte-string data error: {e}"),
-                })?;
+                let n = match r.read(&mut chunk[..want]) {
+                    Ok(n) => n,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(DecodeError {
+                            timed_out: is_timeout_io(&e),
+                            msg: format!("bencode byte-string data error: {e}"),
+                        });
+                    }
+                };
                 if n == 0 {
                     return Err(DecodeError {
                         timed_out: false,

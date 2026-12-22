@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -31,32 +29,37 @@ pub struct FileNsInfo {
 pub struct ProjectNsGraph {
     /// Hash the same bytes that produced the graph, even if a file changes during JVM startup.
     pub file_hashes: BTreeMap<String, String>,
+    /// SHA-256 of every readable `.clj`/`.cljc` file on disk, including files without `(ns ...)`.
+    pub existing_file_hashes: BTreeMap<String, String>,
+    /// Relative paths of readable `.clj`/`.cljc` files whose Tree-sitter tree has syntax errors.
+    pub syntax_error_files: BTreeSet<String>,
+    /// Best-effort namespace name extracted from broken `(ns <sym> ...` headers when `FileNsInfo` is `None`.
+    pub broken_ns_by_rel_path: BTreeMap<String, String>,
     pub files_by_ns: BTreeMap<String, FileNsInfo>,
     pub ns_by_rel_path: BTreeMap<String, String>,
     pub all_namespaces: BTreeSet<String>,
     pub deps: BTreeMap<String, BTreeSet<String>>,
     pub test_namespaces: BTreeSet<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedParse {
+    hash: String,
+    info: Option<FileNsInfo>,
+    #[serde(default)]
+    has_error: bool,
+    #[serde(default)]
+    broken_ns: Option<String>,
 }
 
 // Bump the cache version when namespace extraction semantics change. The file is a
 // disposable parse cache, never a record of what was successfully loaded into the JVM.
-type ParseCache = BTreeMap<String, (String, Option<FileNsInfo>)>;
+type ParseCache = BTreeMap<String, CachedParse>;
 
 fn write_cache(path: &Path, entries: &ParseCache) -> std::io::Result<()> {
-    let temp = path.with_extension(format!("graph-{}.tmp", std::process::id()));
     let bytes = serde_json::to_vec(entries)?;
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temp)?;
-    let result = file
-        .write_all(&bytes)
-        .and_then(|()| fs::rename(&temp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
+    crate::daemon::atomic_write_private(path, &bytes)
 }
 
 pub fn scan_project_graph(
@@ -65,7 +68,7 @@ pub fn scan_project_graph(
     exclude_test_ns: &BTreeSet<String>,
 ) -> Result<ProjectNsGraph, String> {
     let cache = project_hash(project_dir)
-        .and_then(|(_, id)| Ok(runtime_dir()?.join(format!("{id}.graph-v2"))))
+        .and_then(|(_, id)| Ok(runtime_dir()?.join(format!("{id}.graph-v3"))))
         .ok();
     let mut parser = clojure_parser()?;
     scan_with_cache(
@@ -73,7 +76,7 @@ pub fn scan_project_graph(
         active_paths,
         exclude_test_ns,
         cache.as_deref(),
-        |path, src| parse_with(&mut parser, path, src),
+        |path, src| parse_entry_with(&mut parser, path, src),
     )
 }
 
@@ -82,7 +85,7 @@ fn scan_with_cache(
     active_paths: &[String],
     exclude_test_ns: &BTreeSet<String>,
     cache_path: Option<&Path>,
-    mut parse: impl FnMut(&Path, &str) -> Result<Option<FileNsInfo>, String>,
+    mut parse: impl FnMut(&Path, &str) -> Result<(Option<FileNsInfo>, bool), String>,
 ) -> Result<ProjectNsGraph, String> {
     let mut graph = ProjectNsGraph::default();
     let mut files = Vec::new();
@@ -107,17 +110,52 @@ fn scan_with_cache(
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
-        let src = fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let digest = hex_digest(&Sha256::digest(src.as_bytes()));
-        let info = match previous.remove(&rel) {
-            Some((hash, info)) if hash == digest => info,
-            _ => {
-                dirty = true;
-                parse(&path, &src)?
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                graph
+                    .warnings
+                    .push(format!("Skipped unreadable Clojure source `{rel}`: {e}"));
+                continue;
             }
         };
-        current.insert(rel, (digest, info));
+        let src = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                graph
+                    .warnings
+                    .push(format!("Skipped non-UTF-8 Clojure source `{rel}`: {e}"));
+                continue;
+            }
+        };
+        let digest = hex_digest(&Sha256::digest(src.as_bytes()));
+        let entry = match previous.remove(&rel) {
+            Some(cached) if cached.hash == digest => cached,
+            _ => {
+                dirty = true;
+                let (info, has_error) = match parse(&path, &src) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        graph
+                            .warnings
+                            .push(format!("Skipped Clojure source `{rel}`: {e}"));
+                        continue;
+                    }
+                };
+                let broken_ns = if info.is_none() && has_error {
+                    extract_broken_ns_hint(&src)
+                } else {
+                    None
+                };
+                CachedParse {
+                    hash: digest,
+                    info,
+                    has_error,
+                    broken_ns,
+                }
+            }
+        };
+        current.insert(rel, entry);
     }
     if (dirty || !previous.is_empty())
         && let Some(path) = cache_path
@@ -126,10 +164,19 @@ fn scan_with_cache(
     }
 
     // Reapply classpath membership and test exclusions on every scan, including cache hits.
-    for (rel, (digest, info)) in current {
-        if let Some(mut info) = info {
+    for (rel, entry) in current {
+        graph
+            .existing_file_hashes
+            .insert(rel.clone(), entry.hash.clone());
+        if entry.has_error {
+            graph.syntax_error_files.insert(rel.clone());
+        }
+        if let Some(ns_hint) = entry.broken_ns {
+            graph.broken_ns_by_rel_path.insert(rel.clone(), ns_hint);
+        }
+        if let Some(mut info) = entry.info {
             info.path = project_dir.join(&rel);
-            graph.file_hashes.insert(rel.clone(), digest);
+            graph.file_hashes.insert(rel.clone(), entry.hash);
             graph.ns_by_rel_path.insert(rel, info.ns_name.clone());
             graph.all_namespaces.insert(info.ns_name.clone());
             if info.has_tests && !exclude_test_ns.contains(&info.ns_name) {
@@ -180,7 +227,12 @@ pub(crate) fn collect_clj_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()
 }
 
 pub fn parse_clojure_file(path: &Path, src: &str) -> Result<Option<FileNsInfo>, String> {
-    parse_with(&mut clojure_parser()?, path, src)
+    Ok(parse_entry_with(&mut clojure_parser()?, path, src)?.0)
+}
+
+#[cfg(test)]
+fn parse_clojure_entry(path: &Path, src: &str) -> Result<(Option<FileNsInfo>, bool), String> {
+    parse_entry_with(&mut clojure_parser()?, path, src)
 }
 
 fn clojure_parser() -> Result<Parser, String> {
@@ -191,11 +243,78 @@ fn clojure_parser() -> Result<Parser, String> {
     Ok(parser)
 }
 
-fn parse_with(parser: &mut Parser, path: &Path, src: &str) -> Result<Option<FileNsInfo>, String> {
+fn extract_broken_ns_hint(src: &str) -> Option<String> {
+    let mut rest = src;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if let Some(after_semi) = rest.strip_prefix(';') {
+            rest = after_semi.find('\n').map_or("", |i| &after_semi[i + 1..]);
+            continue;
+        }
+        break;
+    }
+    let after_open = rest.strip_prefix("(ns")?;
+    let mut chars = after_open.chars();
+    let first = chars.next()?;
+    if !first.is_whitespace() && first != ',' && first != '^' {
+        return None;
+    }
+    let mut tail = after_open;
+    loop {
+        tail = tail.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if let Some(after_meta) = tail.strip_prefix('^') {
+            if let Some(after_map) = after_meta.strip_prefix('{') {
+                let mut depth = 1usize;
+                let mut idx = 0usize;
+                for (i, ch) in after_map.char_indices() {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                idx = i + 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if idx == 0 {
+                    return None;
+                }
+                tail = &after_map[idx..];
+            } else {
+                tail = after_meta.trim_start_matches(|c: char| {
+                    !c.is_whitespace() && !matches!(c, ',' | '(' | ')' | '[' | ']' | '{' | '}')
+                });
+            }
+            continue;
+        }
+        break;
+    }
+    let sym: String = tail
+        .chars()
+        .take_while(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    ',' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | ';' | '\\'
+                )
+        })
+        .collect();
+    (!sym.is_empty()).then_some(sym)
+}
+
+fn parse_entry_with(
+    parser: &mut Parser,
+    path: &Path,
+    src: &str,
+) -> Result<(Option<FileNsInfo>, bool), String> {
     let tree = parser
         .parse(src, None)
         .ok_or_else(|| format!("failed to parse {}", path.display()))?;
     let root = tree.root_node();
+    let has_error = root.has_error();
 
     let mut ns_name: Option<String> = None;
     let mut requires = BTreeSet::new();
@@ -281,16 +400,19 @@ fn parse_with(parser: &mut Parser, path: &Path, src: &str) -> Result<Option<File
     }
 
     let Some(ns_name) = ns_name else {
-        return Ok(None);
+        return Ok((None, has_error));
     };
     requires.remove(&ns_name);
-    Ok(Some(FileNsInfo {
-        path: path.to_path_buf(),
-        ns_name,
-        requires,
-        has_tests,
-        defs,
-    }))
+    Ok((
+        Some(FileNsInfo {
+            path: path.to_path_buf(),
+            ns_name,
+            requires,
+            has_tests,
+            defs,
+        }),
+        has_error,
+    ))
 }
 
 fn definition_hash(form: Node, src: &str) -> String {
@@ -307,26 +429,12 @@ pub(crate) fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub(crate) fn unwrap_meta<'a>(mut node: Node<'a>) -> Node<'a> {
-    loop {
-        if (node.kind() == "meta_lit" || node.kind() == "old_meta_lit")
-            && let Some(val) = node.child_by_field_name("value")
-        {
-            node = val;
-            continue;
-        }
-        break;
-    }
-    node
-}
-
 pub(crate) fn symbol_text<'a>(node: Node<'a>, src: &'a str) -> Option<&'a str> {
-    let n = unwrap_meta(node);
-    if n.kind() == "sym_lit" {
-        let mut cursor = n.walk();
+    if node.kind() == "sym_lit" {
+        let mut cursor = node.walk();
         let mut start = None;
         let mut end = None;
-        for child in n.named_children(&mut cursor) {
+        for child in node.named_children(&mut cursor) {
             if matches!(
                 child.kind(),
                 "meta_lit" | "old_meta_lit" | "comment" | "dis_expr"
@@ -341,10 +449,10 @@ pub(crate) fn symbol_text<'a>(node: Node<'a>, src: &'a str) -> Option<&'a str> {
         if let (Some(s), Some(e)) = (start, end) {
             return Some(&src[s..e]);
         }
-        return Some(node_text(n, src));
+        return Some(node_text(node, src));
     }
-    if n.kind() == "quoting_lit"
-        && let Some(val) = n.child_by_field_name("value")
+    if node.kind() == "quoting_lit"
+        && let Some(val) = node.child_by_field_name("value")
     {
         return symbol_text(val, src);
     }
@@ -352,14 +460,17 @@ pub(crate) fn symbol_text<'a>(node: Node<'a>, src: &'a str) -> Option<&'a str> {
 }
 
 pub(crate) fn keyword_text<'a>(node: Node<'a>, src: &'a str) -> Option<&'a str> {
-    let n = unwrap_meta(node);
-    if n.kind() == "kwd_lit" {
-        return Some(node_text(n, src));
+    if node.kind() == "kwd_lit" {
+        return Some(node_text(node, src));
     }
     None
 }
 
-/// Child forms the JVM reader sees, excluding comments, discards, and metadata.
+/// Child forms the JVM reader sees, excluding comments, discards, and attached metadata prefixes.
+///
+/// In `tree-sitter-clojure`, `^meta form` attaches `meta_lit` / `old_meta_lit` as leading children
+/// of `form` (e.g. `list_lit`, `vec_lit`, `sym_lit`, `read_cond_lit`) rather than wrapping `form`;
+/// `meta_lit`'s own `"value"` field is the metadata expression itself, so it must be skipped here.
 pub(crate) fn clj_forms<'a>(container: Node<'a>, src: &'a str) -> Vec<Node<'a>> {
     let mut out = Vec::new();
     push_clj_forms(container, src, &mut out);
@@ -369,7 +480,6 @@ pub(crate) fn clj_forms<'a>(container: Node<'a>, src: &'a str) -> Vec<Node<'a>> 
 fn push_clj_forms<'a>(container: Node<'a>, src: &'a str, out: &mut Vec<Node<'a>>) {
     let mut cursor = container.walk();
     for child in container.named_children(&mut cursor) {
-        let child = unwrap_meta(child);
         if matches!(
             child.kind(),
             "comment" | "dis_expr" | "meta_lit" | "old_meta_lit"
@@ -409,7 +519,7 @@ fn resolve_reader_cond<'a>(mut cond: Node<'a>, src: &'a str) -> Option<Node<'a>>
             let feature = items.next()?;
             let value = items.next()?;
             if matches!(keyword_text(feature, src), Some(":clj" | ":default")) {
-                break unwrap_meta(value);
+                break value;
             }
         };
         if selected.kind() != "read_cond_lit" {
@@ -420,7 +530,6 @@ fn resolve_reader_cond<'a>(mut cond: Node<'a>, src: &'a str) -> Option<Node<'a>>
 }
 
 fn extract_ns_clause(clause: Node<'_>, src: &str, out: &mut BTreeSet<String>) {
-    let clause = unwrap_meta(clause);
     if clause.kind() != "list_lit" {
         return;
     }
@@ -438,7 +547,6 @@ fn extract_ns_clause(clause: Node<'_>, src: &str, out: &mut BTreeSet<String>) {
 }
 
 fn extract_libspec(node: Node<'_>, src: &str, prefix: Option<&str>, out: &mut BTreeSet<String>) {
-    let node = unwrap_meta(node);
     if let Some(sym) = symbol_text(node, src) {
         let full = match prefix {
             Some(p) => format!("{p}.{sym}"),
@@ -457,10 +565,9 @@ fn extract_libspec(node: Node<'_>, src: &str, prefix: Option<&str>, out: &mut BT
         };
         // Check if this is a prefix list: [clojure.tools [cli :as cli] [reader :as r]] or [clojure.tools cli reader]
         let has_nested = items.len() > 1
-            && items[1..].iter().all(|it| {
-                let it = unwrap_meta(*it);
-                matches!(it.kind(), "vec_lit" | "list_lit" | "sym_lit")
-            });
+            && items[1..]
+                .iter()
+                .all(|it| matches!(it.kind(), "vec_lit" | "list_lit" | "sym_lit"));
         if has_nested && prefix.is_none() {
             for sub in &items[1..] {
                 extract_libspec(*sub, src, Some(head_sym), out);
@@ -562,7 +669,7 @@ mod tests {
                 Some(&cache),
                 |path, src| {
                     parsed += 1;
-                    parse_clojure_file(path, src)
+                    parse_clojure_entry(path, src)
                 },
             )
             .unwrap();
@@ -620,7 +727,7 @@ mod tests {
                 &[".".into()],
                 &BTreeSet::new(),
                 path,
-                parse_clojure_file,
+                parse_clojure_entry,
             )
             .unwrap();
             assert!(graph.all_namespaces.contains("app"));

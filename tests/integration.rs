@@ -6185,6 +6185,18 @@ fn daemon_and_scan_boundaries() {
         expr.contains("(deref @v 700 "),
         "expected wait_ms=700 (< 1200ms timeout), got: {expr}"
     );
+
+    // 6. Non-UTF-8 (Latin-1) `.clj` file must be skipped with a warning rather than failing the scan.
+    fs::write(
+        root.join("src/demo/latin1.clj"),
+        b"(ns demo.latin1)\n;; caf\xe9\n(defn broken [] 1)\n",
+    )
+    .unwrap();
+    let graph =
+        cljember::ns_graph::scan_project_graph(root, &cfg.active_paths, &cfg.exclude_test_ns)
+            .expect("scan_project_graph must tolerate a non-UTF-8 file with a warning");
+    assert!(graph.all_namespaces.contains("demo.ok"));
+    assert!(!graph.all_namespaces.contains("demo.latin1"));
 }
 
 #[test]
@@ -6469,4 +6481,294 @@ fn end_to_end_live_stale_protocol_edge_cases() {
         "{j5}"
     );
     assert!(j5["Warnings"].to_string().contains("Auto-recycled"), "{j5}");
+}
+
+#[test]
+fn reader_cond_meta_and_parser_niceties() {
+    use cljember::bencode::{Value, decode_from_reader};
+    use cljember::code_intel::analyze_source;
+    use cljember::deps_edn::parse_edn;
+    use cljember::ns_graph::parse_clojure_file;
+    use std::io::{BufReader, Read};
+    use std::path::Path;
+
+    // 1. P-06(1): reader conditionals with metadata-annotated branch values and splicing requires.
+    let src = r#"(ns demo.rc
+  (:require #?@(:cljs [^:const [cljs.only :as co]]
+                :clj  [[demo.dep :as d]])))
+
+#?(:clj ^:private (defn hidden-fn [x] (d/run x)))
+#?(:cljs ^:export (defn cljs-only [] :cljs)
+   :clj  (defn jvm-fn [] (hidden-fn 1)))
+"#;
+    let info = parse_clojure_file(Path::new("src/demo/rc.cljc"), src)
+        .unwrap()
+        .expect("ns info extracted");
+    assert_eq!(info.ns_name, "demo.rc");
+    assert!(info.requires.contains("demo.dep"), "{:?}", info.requires);
+    assert!(!info.requires.contains("cljs.only"), "{:?}", info.requires);
+    assert!(info.defs.contains_key("hidden-fn"), "{:?}", info.defs);
+    assert!(info.defs.contains_key("jvm-fn"), "{:?}", info.defs);
+    assert!(!info.defs.contains_key("cljs-only"), "{:?}", info.defs);
+
+    let intel = analyze_source("src/demo/rc.cljc", src)
+        .unwrap()
+        .expect("code_intel file extracted");
+    let intel_def_names: Vec<&str> = intel.defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(
+        intel_def_names.contains(&"hidden-fn"),
+        "{intel_def_names:?}"
+    );
+    assert!(intel_def_names.contains(&"jvm-fn"), "{intel_def_names:?}");
+    assert!(
+        !intel_def_names.contains(&"cljs-only"),
+        "{intel_def_names:?}"
+    );
+
+    // 2. Step 4 R1 nice-to-have: trailing unmatched reader conditionals and `#_` inside collections.
+    let edn = parse_edn(
+        r#"{:paths ["src" #?(:cljs "cljs-src") #_"discarded"] :extra {#?@(:cljs [:a 1])}}"#,
+    )
+    .expect("trailing unmatched reader conditional in collection must parse");
+    assert!(edn.map_get("paths").is_some(), "{edn:?}");
+
+    // 3. Step 4 R1 nice-to-have: non-ASCII unknown escape in EDN string reports hex byte (`0xff`).
+    let bad_edn = unsafe { std::str::from_utf8_unchecked(b"\"\\\x01\"") };
+    let err = parse_edn(bad_edn).unwrap_err();
+    assert!(
+        err.contains("0x01"),
+        "expected hex byte in error, got: {err}"
+    );
+
+    // 4. Step 4 R1 nice-to-have: Bencode chunked byte-string read retries on EINTR.
+    struct EintrReader {
+        data: Vec<u8>,
+        pos: usize,
+        interrupt_next: bool,
+    }
+    impl Read for EintrReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            if self.interrupt_next {
+                self.interrupt_next = false;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "simulated EINTR",
+                ));
+            }
+            self.interrupt_next = true;
+            let n = buf.len().min(3).min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+    let payload = b"11:hello world".to_vec();
+    let mut br = BufReader::with_capacity(
+        2,
+        EintrReader {
+            data: payload,
+            pos: 0,
+            interrupt_next: true,
+        },
+    );
+    let decoded = decode_from_reader(&mut br).expect("EINTR during byte-string must be retried");
+    assert_eq!(decoded, Value::str_val("hello world"));
+}
+
+#[test]
+fn end_to_end_live_partial_sync_snapshots() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let _guard = StopGuard {
+        bin,
+        runtime: runtime.path(),
+        pdir,
+    };
+    let run = |args: &[&str]| {
+        let out = Command::new(bin)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .args(args)
+            .arg("--project-dir")
+            .arg(pdir)
+            .output()
+            .unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "bad json ({e}) for {args:?}:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code(), j)
+    };
+    let read_state = || -> serde_json::Value {
+        let dir = runtime.path().join("cljember");
+        let state = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|x| x == "json"))
+            .expect("managed session state");
+        serde_json::from_slice(&fs::read(state).unwrap()).unwrap()
+    };
+
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/a.clj"),
+        "(ns demo.a)\n(defn keep-a [] 1)\n(defn gone-a [] 10)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/b.clj"),
+        "(ns demo.b)\n(defn keep-b [] 2)\n(defn gone-b [] 20)\n",
+    )
+    .unwrap();
+    let valid_b_test = "(ns demo.b-test (:require [clojure.test :refer [deftest is]] [demo.b :as b]))\n(deftest b-test (is (= 2 (b/keep-b))))\n";
+    fs::write(
+        root.join("test/demo/a_test.clj"),
+        "(ns demo.a-test (:require [clojure.test :refer [deftest is]] [demo.a :as a]))\n(deftest a-test (is (= 1 (a/keep-a))))\n",
+    )
+    .unwrap();
+    fs::write(root.join("test/demo/b_test.clj"), valid_b_test).unwrap();
+    init_git_repo(root);
+
+    // Baseline sync: load both test namespaces and both source namespaces into the warm JVM.
+    let (code0, j0) = run(&["test", "run-namespaces", "--all", "--timeout-ms", "120000"]);
+    assert_eq!(code0, Some(0), "{j0}");
+    let baseline_state = read_state();
+    let baseline_b_test_hash = baseline_state["file_hashes"]["test/demo/b_test.clj"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Part A (P-06(2)): Break `(ns ...` closing paren in `test/demo/b_test.clj`.
+    // Must fail with COMPILE_ERROR (254) rather than treating `b_test.clj` as deleted / OK,
+    // and must NOT advance or erase `file_hashes["test/demo/b_test.clj"]`.
+    fs::write(
+        root.join("test/demo/b_test.clj"),
+        "(ns demo.b-test (:require [clojure.test :refer [deftest is]] [demo.b :as b])\n(deftest b-test (is (= 2 (b/keep-b))))\n",
+    )
+    .unwrap();
+    let (code_broken, j_broken) = run(&["test", "run-changed", "--no-lint"]);
+    assert_eq!(code_broken, Some(254), "{j_broken}");
+    assert_eq!(j_broken["Status"], "COMPILE_ERROR", "{j_broken}");
+    let broken_state = read_state();
+    assert_eq!(
+        broken_state["file_hashes"]["test/demo/b_test.clj"].as_str(),
+        Some(baseline_b_test_hash.as_str()),
+        "broken ns file hash must remain at baseline: {broken_state}"
+    );
+
+    // Restore `test/demo/b_test.clj` and confirm clean recovery.
+    fs::write(root.join("test/demo/b_test.clj"), valid_b_test).unwrap();
+    let (code_rec, j_rec) = run(&["test", "run-changed", "--no-lint"]);
+    assert_eq!(code_rec, Some(0), "{j_rec}");
+    assert_eq!(j_rec["Status"], "OK", "{j_rec}");
+
+    // Part B (P-06(3)): Delete `gone-a` in `a.clj` AND `gone-b` in `b.clj`, plus advance git HEAD,
+    // then sync ONLY `src/demo/a.clj` via `--paths`.
+    // Confirm both vars are currently interned in the warm JVM before deletion.
+    let (ec0, ej0) = run(&[
+        "repl",
+        "eval-code",
+        "--code",
+        "[(some? (resolve 'demo.a/gone-a)) (some? (resolve 'demo.b/gone-b))]",
+    ]);
+    assert_eq!(ec0, Some(0), "{ej0}");
+    assert_eq!(ej0["Values"][0], "[true true]", "{ej0}");
+
+    let head_before = read_state()["git_head"].as_str().unwrap().to_string();
+    fs::write(root.join("README.txt"), "note\n").unwrap();
+    git(root, &["add", "README.txt"]);
+    git(root, &["commit", "-q", "--no-verify", "-m", "advance head"]);
+
+    fs::write(
+        root.join("src/demo/a.clj"),
+        "(ns demo.a)\n(defn keep-a [] 1)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/b.clj"),
+        "(ns demo.b)\n(defn keep-b [] 2)\n",
+    )
+    .unwrap();
+
+    let (code_p1, j_p1) = run(&[
+        "test",
+        "run-changed",
+        "--no-lint",
+        "--paths",
+        "src/demo/a.clj",
+    ]);
+    assert_eq!(code_p1, Some(0), "{j_p1}");
+    assert!(
+        j_p1["UnmappedSymbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "demo.a/gone-a"),
+        "{j_p1}"
+    );
+    // `git_head` must stay at `head_before` while `src/demo/b.clj` remains unsynced.
+    assert_eq!(
+        read_state()["git_head"].as_str(),
+        Some(head_before.as_str()),
+        "git_head must not advance during partial --paths sync when unsynced edits remain"
+    );
+
+    // Subsequent full `run-changed` must still detect and `ns-unmap` `demo.b/gone-b`!
+    let (code_p2, j_p2) = run(&["test", "run-changed", "--no-lint"]);
+    assert_eq!(code_p2, Some(0), "{j_p2}");
+    assert!(
+        j_p2["UnmappedSymbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "demo.b/gone-b"),
+        "expected demo.b/gone-b to be unmapped after partial sync: {j_p2}"
+    );
+    let (ec1, ej1) = run(&[
+        "repl",
+        "eval-code",
+        "--code",
+        "[(resolve 'demo.a/gone-a) (resolve 'demo.b/gone-b)]",
+    ]);
+    assert_eq!(ec1, Some(0), "{ej1}");
+    assert_eq!(ej1["Values"][0], "[nil nil]", "{ej1}");
+
+    // Part C (P-15(6)): Add a Latin-1 `.clj` file and ensure `run-changed` succeeds with a warning.
+    fs::write(
+        root.join("src/demo/latin1.clj"),
+        b"(ns demo.latin1)\n;; caf\xe9\n",
+    )
+    .unwrap();
+    let (code_lat, j_lat) = run(&["test", "run-changed", "--no-lint"]);
+    assert_eq!(code_lat, Some(0), "{j_lat}");
+    assert!(
+        j_lat["Warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("latin1.clj")),
+        "expected warning for non-UTF-8 file: {j_lat}"
+    );
 }
