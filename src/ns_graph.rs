@@ -239,6 +239,25 @@ fn parse_with(parser: &mut Parser, path: &Path, src: &str) -> Result<Option<File
                             fingerprint: definition_hash(form, src),
                         },
                     );
+                    if head_short == "defprotocol" {
+                        for sig in &items[2..] {
+                            if sig.kind() == "list_lit" {
+                                let sig_items = clj_forms(*sig, src);
+                                if let Some(msym) =
+                                    sig_items.first().and_then(|n| symbol_text(*n, src))
+                                {
+                                    defs.insert(
+                                        msym.to_string(),
+                                        DefInfo {
+                                            kind: "defprotocol-method".to_string(),
+                                            name: msym.to_string(),
+                                            fingerprint: definition_hash(*sig, src),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
             "defmethod" => {
@@ -484,6 +503,12 @@ pub fn diff_defs(prev: &BTreeMap<String, DefInfo>, curr: &BTreeMap<String, DefIn
                             .push((old.name.clone(), dispatch.to_string()));
                     }
                 } else {
+                    if matches!(
+                        old.kind.as_str(),
+                        "defprotocol" | "defprotocol-method" | "deftype" | "defrecord"
+                    ) {
+                        diff.protocol_or_type_changed = true;
+                    }
                     diff.unmap_syms.push(old.name.clone());
                 }
             }

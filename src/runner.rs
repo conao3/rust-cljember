@@ -507,11 +507,31 @@ pub fn code_requests_manual_reload(code: &str) -> bool {
 /// with no implementation for a class, or a `ClassCastException` between two same-named classes
 /// (one from before and one from after a `defrecord`/`deftype`/`defprotocol` reload).
 pub fn is_stale_protocol_error(text: &str) -> bool {
+    if text.contains("AbstractMethodError") || text.contains("IncompatibleClassChangeError") {
+        return true;
+    }
     if text.lines().any(|l| {
         l.find("No implementation of method:").is_some_and(|i| {
             let rest = &l[i..];
-            rest.find(" of protocol: ")
-                .is_some_and(|j| rest[j..].contains(" found for class:"))
+            rest.find(" of protocol: ").is_some_and(|j| {
+                const FOUND: &str = " found for class:";
+                rest[j..].find(FOUND).is_some_and(|k| {
+                    let cls = rest[j + k + FOUND.len()..]
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches(|c: char| {
+                            matches!(c, '(' | ')' | ',' | ';' | ':' | '"' | '\'' | ']')
+                        });
+                    !cls.is_empty()
+                        && cls != "nil"
+                        && !cls.starts_with('[')
+                        && !cls.starts_with("java.")
+                        && !cls.starts_with("javax.")
+                        && !cls.starts_with("jdk.")
+                        && !cls.starts_with("clojure.lang.")
+                })
+            })
         })
     }) {
         return true;
@@ -521,13 +541,35 @@ pub fn is_stale_protocol_error(text: &str) -> bool {
         s.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | ':' | '"' | '\'' | '[' | ']'))
             .to_string()
     };
-    text.match_indices(CAST).any(|(i, _)| {
+    if text.match_indices(CAST).any(|(i, _)| {
         let left = text[..i].split_whitespace().next_back().map(token);
         let right_str = &text[i + CAST.len()..];
         let right_str = right_str.strip_prefix("class ").unwrap_or(right_str);
         let right = right_str.split_whitespace().next().map(token);
         matches!((left, right), (Some(l), Some(r)) if !l.is_empty() && l == r)
-    })
+    }) {
+        return true;
+    }
+    if text.contains(CAST) {
+        const DCL: &str = "clojure.lang.DynamicClassLoader";
+        let mut addrs = BTreeSet::new();
+        for (idx, _) in text.match_indices(DCL) {
+            let rest = text[idx + DCL.len()..].trim_start();
+            if let Some(after_at) = rest.strip_prefix('@') {
+                let hex: String = after_at
+                    .chars()
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .collect();
+                if !hex.is_empty() {
+                    addrs.insert(hex);
+                }
+            }
+        }
+        if addrs.len() >= 2 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a failing test-namespace output reports a compile/load failure (syntax error,
@@ -2367,7 +2409,9 @@ fn run_tests_parallel_with_retry(
     let mut parallel = run_tests_parallel(client, test_namespaces, max_bytes, timeout_ms)?;
     let failed: Vec<String> = parallel
         .iter()
-        .filter(|r| r.status != "ok")
+        .filter(|r| {
+            r.status != "ok" && !(r.status == "error" && r.output.contains(" timed out after "))
+        })
         .map(|r| r.namespace.clone())
         .collect();
     if failed.is_empty() {
@@ -2427,21 +2471,45 @@ fn run_tests_parallel(
                                          (catch Throwable t \
                                            [tns (str \"exception\\t0\\t0\\t0\\t1\\n\" (fmt-ex t))])))) \
                              nss))] \
-             (let [pool (java.util.concurrent.Executors/newFixedThreadPool {threads})] \
+             (let [tf (let [base (java.util.concurrent.Executors/defaultThreadFactory)] \
+                        (reify java.util.concurrent.ThreadFactory \
+                          (newThread [_ r] \
+                            (doto (.newThread base r) (.setDaemon true))))) \
+                   pool (java.util.concurrent.Executors/newFixedThreadPool {threads} tf) \
+                   now-ms (fn [] (quot (System/nanoTime) 1000000))] \
                (try \
                  (let [futs (mapv (fn [tns] \
-                                    (let [task (bound-fn [] (or (get load-errs tns) (run-one tns)))] \
-                                      (.submit pool ^java.util.concurrent.Callable task))) \
+                                    (let [started (atom nil) \
+                                          task (bound-fn [] \
+                                                 (reset! started (now-ms)) \
+                                                 (or (get load-errs tns) (run-one tns)))] \
+                                      [tns started (.submit pool ^java.util.concurrent.Callable task)])) \
                                   nss)] \
-                   (clojure.string/join {sep_lit} \
-                     (mapv (fn [f] (.get ^java.util.concurrent.Future f)) futs))) \
-                 (finally (.shutdown pool))))))"
+                   (try \
+                     (clojure.string/join {sep_lit} \
+                       (mapv (fn [[tns started ^java.util.concurrent.Future f]] \
+                               (try \
+                                 (let [rem-ms (if-let [s @started] \
+                                                (max 1 (- {timeout_ms} (- (now-ms) s))) \
+                                                {timeout_ms})] \
+                                   (.get f (long rem-ms) java.util.concurrent.TimeUnit/MILLISECONDS)) \
+                                 (catch java.util.concurrent.TimeoutException _ \
+                                   (.cancel f true) \
+                                   (str \"error\\t0\\t0\\t0\\t1\\nTest namespace `\" tns \"` timed out after {timeout_ms} ms.\")) \
+                                 (catch Throwable t \
+                                   (.cancel f true) \
+                                   (str \"exception\\t0\\t0\\t0\\t1\\n\" (fmt-ex t))))) \
+                             futs)) \
+                     (finally \
+                       (doseq [[_ _ ^java.util.concurrent.Future f] futs] \
+                         (.cancel f true))))) \
+                 (finally (.shutdownNow pool))))))"
     );
     let budget = test_wire_budget(max_bytes, test_namespaces.len());
-    // The whole batch is one silent eval: allow the per-namespace timeout for every
-    // namespace queued behind each worker thread (i.e. at least the serial-equivalent budget).
+    let waves = test_namespaces.len().div_ceil(threads) as u64;
+    let margin_ms = timeout_ms.clamp(2_000, 15_000);
     let batch_timeout =
-        Duration::from_millis(timeout_ms.saturating_mul(test_namespaces.len() as u64));
+        Duration::from_millis(timeout_ms.saturating_mul(waves).saturating_add(margin_ms));
     client.set_read_timeout(batch_timeout)?;
     let resp = client.eval(&expr, None, budget);
     client.set_read_timeout(Duration::from_millis(timeout_ms))?;

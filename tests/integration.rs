@@ -6186,3 +6186,287 @@ fn daemon_and_scan_boundaries() {
         "expected wait_ms=700 (< 1200ms timeout), got: {expr}"
     );
 }
+
+#[test]
+fn stale_protocol_precision_and_diff_defs() {
+    use cljember::ns_graph::{diff_defs, parse_clojure_file};
+    use cljember::runner::is_stale_protocol_error;
+    use std::path::Path;
+
+    for normal_bug in [
+        "java.lang.IllegalArgumentException: No implementation of method: :area of protocol: #'demo.p/P found for class: nil",
+        "java.lang.IllegalArgumentException: No implementation of method: :area of protocol: #'demo.p/P found for class: java.lang.String",
+        "java.lang.IllegalArgumentException: No implementation of method: :area of protocol: #'demo.p/P found for class: clojure.lang.PersistentArrayMap",
+        "Execution error (ClassCastException) at demo.core/f (core.clj:3).\nclass demo.a.Foo cannot be cast to class demo.b.Bar (demo.a.Foo and demo.b.Bar are in unnamed module of loader clojure.lang.DynamicClassLoader @1a2b)",
+    ] {
+        assert!(!is_stale_protocol_error(normal_bug), "{normal_bug}");
+    }
+
+    for genuine_stale in [
+        "Execution error (ClassCastException) at demo.core/f (core.clj:3).\nclass demo.p.Rec cannot be cast to class demo.p.Proto (demo.p.Rec is in unnamed module of loader clojure.lang.DynamicClassLoader @1a2b3c; demo.p.Proto is in unnamed module of loader clojure.lang.DynamicClassLoader @4d5e6f)",
+        "Execution error (AbstractMethodError) at demo.p-test/t (p_test.clj:5).\nReceiver class demo.p.R does not define or inherit an implementation.",
+        "java.lang.IncompatibleClassChangeError: Found interface demo.p.P, but class was expected",
+    ] {
+        assert!(is_stale_protocol_error(genuine_stale), "{genuine_stale}");
+    }
+
+    let before = parse_clojure_file(
+        Path::new("src/demo/p.clj"),
+        "(ns demo.p)\n(defprotocol P \"doc\" (keep-m [x]) (^long old-m [x]))\n",
+    )
+    .unwrap()
+    .unwrap();
+    let after_rm = parse_clojure_file(
+        Path::new("src/demo/p.clj"),
+        "(ns demo.p)\n(defprotocol P \"doc\" (keep-m [x]))\n",
+    )
+    .unwrap()
+    .unwrap();
+    let d1 = diff_defs(&before.defs, &after_rm.defs);
+    assert!(d1.unmap_syms.contains(&"old-m".to_string()), "{d1:?}");
+    assert!(d1.protocol_or_type_changed, "{d1:?}");
+
+    let after_del = parse_clojure_file(
+        Path::new("src/demo/p.clj"),
+        "(ns demo.p)\n(defn plain [] 1)\n",
+    )
+    .unwrap()
+    .unwrap();
+    let d2 = diff_defs(&after_rm.defs, &after_del.defs);
+    assert!(d2.protocol_or_type_changed, "{d2:?}");
+    assert!(d2.unmap_syms.contains(&"P".to_string()), "{d2:?}");
+    assert!(d2.unmap_syms.contains(&"keep-m".to_string()), "{d2:?}");
+}
+
+#[test]
+fn end_to_end_live_parallel_timeout() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let _guard = StopGuard {
+        bin,
+        runtime: runtime.path(),
+        pdir,
+    };
+    let run = |args: &[&str]| {
+        let out = Command::new(bin)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .args(args)
+            .arg("--project-dir")
+            .arg(pdir)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/core.clj"),
+        "(ns demo.core)\n(defn v [] 42)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/ok_test.clj"),
+        "(ns demo.ok-test (:require [clojure.test :refer [deftest is]] [demo.core :as c]))\n(deftest ok-test (is (= 42 (c/v))))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/hang_test.clj"),
+        "(ns demo.hang-test (:require [clojure.test :refer [deftest is]]))\n(deftest hang-test (Thread/sleep 8000) (is true))\n",
+    )
+    .unwrap();
+    init_git_repo(root);
+
+    let (code, stdout, stderr) = run(&[
+        "test",
+        "run-namespaces",
+        "--namespaces",
+        "demo.ok-test",
+        "--timeout-ms",
+        "120000",
+    ]);
+    assert_eq!(code, Some(0), "stdout={stdout}\nstderr={stderr}");
+
+    let t0 = std::time::Instant::now();
+    let (code, stdout, stderr) = run(&["test", "run-namespaces", "--all", "--timeout-ms", "1500"]);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(6),
+        "parallel timeout took too long ({elapsed:?}): stdout={stdout}\nstderr={stderr}"
+    );
+    assert_eq!(code, Some(254), "stdout={stdout}\nstderr={stderr}");
+    let j: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(j["Status"], "TEST_FAILED", "{j}");
+    let results = j["TestResults"].as_array().unwrap();
+    let ok_res = results
+        .iter()
+        .find(|r| r["Namespace"] == "demo.ok-test")
+        .unwrap();
+    assert_eq!(ok_res["Status"], "ok", "{j}");
+    assert_eq!(ok_res["Pass"], 1, "{j}");
+    let hang_res = results
+        .iter()
+        .find(|r| r["Namespace"] == "demo.hang-test")
+        .unwrap();
+    assert_eq!(hang_res["Status"], "error", "{j}");
+    assert!(
+        hang_res["Output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out after 1500 ms"),
+        "{j}"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let (ecode, estdout, esterr) = run(&[
+        "repl",
+        "eval-code",
+        "--code",
+        "(vec (filter #(re-find #\"^pool-\\d+-thread-\" %) (map #(.getName ^Thread %) (keys (Thread/getAllStackTraces)))))",
+    ]);
+    assert_eq!(ecode, Some(0), "stdout={estdout}\nstderr={esterr}");
+    let ej: serde_json::Value = serde_json::from_str(&estdout).unwrap();
+    assert_eq!(ej["Values"][0], "[]", "{ej}");
+}
+
+#[test]
+fn end_to_end_live_stale_protocol_edge_cases() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let pdir = root.to_str().unwrap();
+    let _guard = StopGuard {
+        bin,
+        runtime: runtime.path(),
+        pdir,
+    };
+    let run = |args: &[&str]| {
+        let out = Command::new(bin)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .args(args)
+            .arg("--project-dir")
+            .arg(pdir)
+            .output()
+            .unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "bad json ({e}) for {args:?}:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code(), j)
+    };
+
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/p.clj"),
+        "(ns demo.p)\n(defprotocol P (area [x]) (old-method [x]))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/p_test.clj"),
+        "(ns demo.p-test (:require [clojure.test :refer [deftest is]] [demo.p :as p]))\n(deftest nil-call-test (is (= 0 (p/area nil))))\n",
+    )
+    .unwrap();
+    init_git_repo(root);
+
+    let (code1, j1) = run(&[
+        "test",
+        "run-namespaces",
+        "--namespaces",
+        "demo.p-test",
+        "--timeout-ms",
+        "120000",
+    ]);
+    assert_eq!(code1, Some(254), "{j1}");
+    let pid1 = j1["Session"]["Pid"].as_u64().unwrap();
+
+    let (code2, j2) = run(&["test", "run-namespaces", "--namespaces", "demo.p-test"]);
+    assert_eq!(code2, Some(254), "{j2}");
+    assert_eq!(j2["Session"]["ColdStarted"], false, "{j2}");
+    assert_eq!(j2["Session"]["Pid"].as_u64().unwrap(), pid1, "{j2}");
+    assert!(
+        !j2["Warnings"].to_string().contains("Auto-recycled"),
+        "{j2}"
+    );
+
+    fs::write(
+        root.join("src/demo/p.clj"),
+        "(ns demo.p)\n(defprotocol P (area [x]))\n(extend-protocol P nil (area [_] 0))\n",
+    )
+    .unwrap();
+    let (code3, j3) = run(&["test", "run-changed", "--no-lint"]);
+    assert_eq!(code3, Some(0), "{j3}");
+    let (ecode, ej) = run(&[
+        "repl",
+        "eval-code",
+        "--code",
+        "(some? (resolve 'demo.p/old-method))",
+    ]);
+    assert_eq!(ecode, Some(0), "{ej}");
+    assert_eq!(ej["Values"][0], "false", "{ej}");
+
+    git(root, &["add", "-A"]);
+    git(
+        root,
+        &["commit", "-q", "--no-verify", "-m", "with protocol"],
+    );
+    let (code4, j4) = run(&["test", "run-namespaces", "--namespaces", "demo.p-test"]);
+    assert_eq!(code4, Some(0), "{j4}");
+    let pid_before_del = j4["Session"]["Pid"].as_u64().unwrap();
+
+    fs::write(
+        root.join("src/demo/p.clj"),
+        "(ns demo.p)\n(defn area [_] 0)\n",
+    )
+    .unwrap();
+    git(root, &["add", "-A"]);
+    git(
+        root,
+        &["commit", "-q", "--no-verify", "-m", "delete protocol"],
+    );
+    let (code5, j5) = run(&["test", "run-namespaces", "--namespaces", "demo.p-test"]);
+    assert_eq!(code5, Some(0), "{j5}");
+    assert_ne!(
+        j5["Session"]["Pid"].as_u64().unwrap(),
+        pid_before_del,
+        "{j5}"
+    );
+    assert!(j5["Warnings"].to_string().contains("Auto-recycled"), "{j5}");
+}
