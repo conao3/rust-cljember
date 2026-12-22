@@ -721,10 +721,16 @@ fn resolve_classpath(
     aliases: &[&Edn],
     cfg: &mut ProjectConfig,
 ) {
-    let mut active_paths = BTreeSet::new();
-    let mut add_project_path = |path| {
+    let mut active_paths = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+    let mut push_active_path = |path: String| {
+        if seen_paths.insert(path.clone()) {
+            active_paths.push(path);
+        }
+    };
+    let mut add_project_path = |path: &str| {
         if let Some(path) = project_scan_path(project_root, &project_root.join(path)) {
-            active_paths.insert(path);
+            push_active_path(path);
         }
     };
     if has_alias_key(aliases, &["paths", "replace-paths"]) {
@@ -807,10 +813,12 @@ fn resolve_classpath(
 
             if module.map_get("paths").and_then(Edn::as_seq).is_some() {
                 for path in path_entries(&module, "paths") {
-                    active_paths.extend(project_scan_path(project_root, &root.join(path)));
+                    if let Some(p) = project_scan_path(project_root, &root.join(path)) {
+                        push_active_path(p);
+                    }
                 }
-            } else {
-                active_paths.extend(project_scan_path(project_root, &root.join("src")));
+            } else if let Some(p) = project_scan_path(project_root, &root.join("src")) {
+                push_active_path(p);
             }
 
             for (lib, coord) in dependency_entries(&module, "deps") {
@@ -827,7 +835,7 @@ fn resolve_classpath(
         }
         cfg.local_roots = local_roots.into_iter().collect();
     }
-    cfg.active_paths = active_paths.into_iter().collect();
+    cfg.active_paths = active_paths;
 }
 
 fn local_dependency_root(base: &Path, coord: &Edn) -> Option<PathBuf> {
@@ -977,10 +985,10 @@ mod tests {
         assert_eq!(
             cfg.active_paths,
             [
-                "modules/core/resources",
-                "modules/core/src",
-                "modules/db/src",
                 "modules/db/test",
+                "modules/core/src",
+                "modules/core/resources",
+                "modules/db/src",
                 "modules/shared/src",
             ]
         );
@@ -1051,13 +1059,13 @@ mod tests {
         assert_eq!(
             cfg.active_paths,
             [
-                "child/src",
-                "extra/src",
-                "first-extra",
                 "first-path",
-                "new-replaced/src",
-                "second-extra",
                 "second-path",
+                "first-extra",
+                "second-extra",
+                "extra/src",
+                "new-replaced/src",
+                "child/src",
             ]
         );
         assert_eq!(

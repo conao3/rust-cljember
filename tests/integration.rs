@@ -6197,6 +6197,11 @@ fn daemon_and_scan_boundaries() {
             .expect("scan_project_graph must tolerate a non-UTF-8 file with a warning");
     assert!(graph.all_namespaces.contains("demo.ok"));
     assert!(!graph.all_namespaces.contains("demo.latin1"));
+    assert!(
+        graph.warnings.iter().any(|w| w.contains("latin1.clj")),
+        "expected warning for non-UTF-8 source, got: {:?}",
+        graph.warnings
+    );
 }
 
 #[test]
@@ -6532,12 +6537,16 @@ fn reader_cond_meta_and_parser_niceties() {
     .expect("trailing unmatched reader conditional in collection must parse");
     assert!(edn.map_get("paths").is_some(), "{edn:?}");
 
-    // 3. Step 4 R1 nice-to-have: non-ASCII unknown escape in EDN string reports hex byte (`0xff`).
-    let bad_edn = unsafe { std::str::from_utf8_unchecked(b"\"\\\x01\"") };
-    let err = parse_edn(bad_edn).unwrap_err();
+    // 3. Step 4 R1 nice-to-have: control/non-ASCII unknown escape in EDN string reports hex byte.
+    let err_ctrl = parse_edn("\"\\\u{0001}\"").unwrap_err();
     assert!(
-        err.contains("0x01"),
-        "expected hex byte in error, got: {err}"
+        err_ctrl.contains("0x01"),
+        "expected hex byte in control escape error, got: {err_ctrl}"
+    );
+    let err_non_ascii = parse_edn("\"\\\u{00e9}\"").unwrap_err();
+    assert!(
+        err_non_ascii.contains("0xc3"),
+        "expected leading UTF-8 hex byte in non-ASCII escape error, got: {err_non_ascii}"
     );
 
     // 4. Step 4 R1 nice-to-have: Bencode chunked byte-string read retries on EINTR.
@@ -6770,5 +6779,285 @@ fn end_to_end_live_partial_sync_snapshots() {
             .iter()
             .any(|w| w.as_str().unwrap_or("").contains("latin1.clj")),
         "expected warning for non-UTF-8 file: {j_lat}"
+    );
+}
+
+#[test]
+fn ns_graph_priority_and_requires() {
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    fs::create_dir_all(root.join("src-z/demo")).unwrap();
+    fs::create_dir_all(root.join("src-a/demo")).unwrap();
+    fs::write(root.join("deps.edn"), r#"{:paths ["src-z" "src-a"]}"#).unwrap();
+    fs::write(
+        root.join("src-z/demo/core.clj"),
+        "(ns demo.core)\n(defn from-clj [] :clj)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src-z/demo/core.cljc"),
+        "(ns demo.core)\n(defn from-cljc [] :cljc)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src-z/demo/shadowed.clj"),
+        "(ns demo.shadowed)\n(defn primary-fn [] 1)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src-a/demo/shadowed.clj"),
+        "(ns demo.shadowed)\n(defn secondary-fn [] 2)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src-z/demo/my_types.clj"),
+        "(ns demo.my-types)\n(defrecord Widget [id])\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src-z/demo/plugin.clj"),
+        "(ns demo.plugin)\n(defn run [x] x)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src-z/demo/top_dep.clj"),
+        "(ns demo.top-dep)\n(defn helper [] :ok)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src-z/demo/use_dep.clj"),
+        "(ns demo.use-dep)\n(defn used [] :ok)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src-z/demo/app.clj"),
+        r#"(ns demo.app
+  (:require [demo.core :verbose :as-alias c-alias])
+  (:import [demo.my_types Widget]))
+(require '[demo.top-dep :as td] :reload)
+(use '[demo.use-dep :only [used]])
+(defn invoke [x]
+  ((requiring-resolve 'demo.plugin/run) (->Widget x)))
+"#,
+    )
+    .unwrap();
+
+    let cfg = resolve_project_config(root, &[], &[]).unwrap();
+    assert_eq!(cfg.active_paths, vec!["src-z", "src-a"]);
+
+    let graph =
+        cljember::ns_graph::scan_project_graph(root, &cfg.active_paths, &cfg.exclude_test_ns)
+            .unwrap();
+    assert_eq!(
+        graph.files_by_ns["demo.core"].path,
+        root.join("src-z/demo/core.clj")
+    );
+    assert_eq!(
+        graph.ns_by_rel_path.get("src-z/demo/core.clj"),
+        Some(&"demo.core".to_string())
+    );
+    assert!(
+        !graph.ns_by_rel_path.contains_key("src-z/demo/core.cljc"),
+        "losing .cljc duplicate must not remain in ns_by_rel_path: {:?}",
+        graph.ns_by_rel_path
+    );
+    assert!(
+        graph
+            .warnings
+            .iter()
+            .any(|w| w.contains("src-z/demo/core.cljc")),
+        "expected duplicate-ns warning for core.cljc: {:?}",
+        graph.warnings
+    );
+
+    assert_eq!(
+        graph.files_by_ns["demo.shadowed"].path,
+        root.join("src-z/demo/shadowed.clj")
+    );
+    assert!(
+        !graph.ns_by_rel_path.contains_key("src-a/demo/shadowed.clj"),
+        "shadowed secondary classpath file must not remain in ns_by_rel_path"
+    );
+    assert!(
+        graph
+            .warnings
+            .iter()
+            .any(|w| w.contains("src-a/demo/shadowed.clj")),
+        "expected duplicate-ns warning for secondary shadowed.clj: {:?}",
+        graph.warnings
+    );
+
+    let app_deps = &graph.deps["demo.app"];
+    assert!(
+        !app_deps.contains("demo.core"),
+        ":verbose :as-alias must not create a runtime dependency edge: {app_deps:?}"
+    );
+    for expected in [
+        "demo.top-dep",
+        "demo.use-dep",
+        "demo.plugin",
+        "demo.my-types",
+    ] {
+        assert!(
+            app_deps.contains(expected),
+            "expected `{expected}` in demo.app deps, got: {app_deps:?}"
+        );
+    }
+
+    let intel = scan_project(root, &cfg).unwrap();
+    assert_eq!(
+        intel.file_for_ns("demo.core").unwrap().rel_path,
+        "src-z/demo/core.clj"
+    );
+    assert_eq!(
+        intel.file_for_ns("demo.shadowed").unwrap().rel_path,
+        "src-z/demo/shadowed.clj"
+    );
+    assert_eq!(
+        intel
+            .files
+            .iter()
+            .filter(|f| f.ns_name == "demo.core")
+            .count(),
+        1,
+        "scan_project must deduplicate shadowed namespace files"
+    );
+}
+
+#[test]
+fn code_slice_bindings_and_libspec() {
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"] :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/hub.clj"),
+        r#";; (ns demo.fake-comment)
+(def banner "example:\n(ns demo.fake-string)")
+#_(ns demo.discarded-ns)
+(ns demo.hub)
+(defn helper [x] (inc x))
+(defn transform [x] (* x 2))
+(defn target-fn [x] (+ x 10))
+(defn ignored [x] x)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/caller.clj"),
+        r#"(ns demo.caller
+  (:require [demo.hub :verbose :as h :refer [helper] :exclude [ignored]]
+            [demo.hub :refer :all :exclude [ignored]]))
+(defn compute [{:keys [x] :or {x (helper 0)}} xs]
+  (for [item xs
+        :let [transform (fn [v] v)
+              y (transform item)]]
+    [(h/target-fn (+ x y)) (ignored y)]))
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/caller_test.clj"),
+        r#"(ns demo.caller-test
+  (:require [clojure.test :refer [deftest is]]
+            [demo.hub :refer [target-fn]]
+            [demo.caller :as caller]))
+(deftest redefs-target-test
+  (with-redefs [target-fn (fn [_] 99)]
+    (is (= [[99 1]] (caller/compute {} [1])))))
+"#,
+    )
+    .unwrap();
+
+    let cfg = resolve_project_config(root, &[], &[]).unwrap();
+    let hubs = cljember::code_intel::hub_namespaces(root, &cfg, 5);
+    assert!(
+        hubs.contains(&"demo.hub".to_string()),
+        "ns_form_slice must skip string literals and #_ discards before (ns ...): {hubs:?}"
+    );
+
+    let intel = scan_project(root, &cfg).unwrap();
+    let slice_compute = slice_in(
+        &intel,
+        &SliceOptions {
+            symbols: vec!["demo.caller/compute".to_string()],
+            depth: 1,
+            max_defs: 10,
+            max_bytes: 16384,
+            with_tests: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let compute_node = slice_compute
+        .graph
+        .iter()
+        .find(|n| n.name == "compute")
+        .expect("compute node");
+    assert!(
+        compute_node
+            .callees
+            .contains(&"demo.hub/helper".to_string()),
+        ":or default expression must not be shadowed as a bound local: {:?}",
+        compute_node.callees
+    );
+    assert!(
+        compute_node
+            .callees
+            .contains(&"demo.hub/target-fn".to_string()),
+        ":verbose :as h must resolve alias h -> demo.hub: {:?}",
+        compute_node.callees
+    );
+    assert!(
+        !compute_node
+            .callees
+            .contains(&"demo.hub/transform".to_string()),
+        "for :let binding `transform` must shadow unqualified transform: {:?}",
+        compute_node.callees
+    );
+    assert!(
+        !compute_node
+            .callees
+            .contains(&"demo.hub/ignored".to_string()),
+        ":exclude [ignored] must prevent resolving `ignored` to demo.hub/ignored: {:?}",
+        compute_node.callees
+    );
+
+    let slice_target = slice_in(
+        &intel,
+        &SliceOptions {
+            symbols: vec!["demo.hub/target-fn".to_string()],
+            depth: 1,
+            max_defs: 10,
+            max_bytes: 16384,
+            with_tests: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let target_node = slice_target
+        .graph
+        .iter()
+        .find(|n| n.name == "target-fn")
+        .expect("target-fn node");
+    assert!(
+        target_node
+            .callers
+            .contains(&"demo.caller/compute".to_string()),
+        "expected demo.caller/compute in callers: {:?}",
+        target_node.callers
+    );
+    assert!(
+        slice_target
+            .tests
+            .iter()
+            .any(|t| t.name == "redefs-target-test"),
+        "with-redefs target var must remain linked to related deftests: {:?}",
+        slice_target.tests
     );
 }

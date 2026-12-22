@@ -15,12 +15,25 @@ pub struct DefInfo {
     pub fingerprint: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequireSpec {
+    pub ns: String,
+    pub alias: Option<String>,
+    pub refer: Vec<String>,
+    pub refer_all: bool,
+    pub exclude: BTreeSet<String>,
+    pub rename: BTreeMap<String, String>,
+    pub alias_only: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileNsInfo {
     #[serde(skip)]
     pub path: PathBuf,
     pub ns_name: String,
     pub requires: BTreeSet<String>,
+    #[serde(default)]
+    pub imports: BTreeSet<String>,
     pub has_tests: bool,
     pub defs: BTreeMap<String, DefInfo>,
 }
@@ -62,13 +75,64 @@ fn write_cache(path: &Path, entries: &ParseCache) -> std::io::Result<()> {
     crate::daemon::atomic_write_private(path, &bytes)
 }
 
+/// Priority key for resolving duplicate files declaring the same Clojure namespace.
+/// Smaller keys win, matching `clojure.lang.RT/load`:
+/// 1. `.clj` precedes `.cljc` across the classpath (`0` < `1`).
+/// 2. Files whose path under a classpath root matches the canonical resource path of `ns_name` win.
+/// 3. Earlier classpath roots in `roots` win (`0..roots.len()`).
+/// 4. Lexicographically earlier relative path breaks remaining ties deterministically.
+pub(crate) fn namespace_file_priority<'a>(
+    rel_path: &'a str,
+    ns_name: &str,
+    roots: &[String],
+) -> (u8, u8, usize, &'a str) {
+    let ext_rank = if rel_path.ends_with(".clj") {
+        0
+    } else if rel_path.ends_with(".cljc") {
+        1
+    } else {
+        2
+    };
+    let norm = rel_path.trim_start_matches("./");
+    let expected_stem = ns_name.replace('.', "/").replace('-', "_");
+    let mut first_containing_root = roots.len();
+    let mut first_canonical_root = None;
+    for (idx, root) in roots.iter().enumerate() {
+        let r = root
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .replace('\\', "/");
+        let under = if r.is_empty() || r == "." {
+            Some(norm)
+        } else {
+            norm.strip_prefix(&format!("{r}/"))
+        };
+        if let Some(sub) = under {
+            if idx < first_containing_root {
+                first_containing_root = idx;
+            }
+            let sub_stem = sub
+                .strip_suffix(".clj")
+                .or_else(|| sub.strip_suffix(".cljc"))
+                .unwrap_or(sub);
+            if sub_stem == expected_stem && first_canonical_root.is_none() {
+                first_canonical_root = Some(idx);
+            }
+        }
+    }
+    match first_canonical_root {
+        Some(idx) => (ext_rank, 0, idx, norm),
+        None => (ext_rank, 1, first_containing_root, norm),
+    }
+}
+
 pub fn scan_project_graph(
     project_dir: &Path,
     active_paths: &[String],
     exclude_test_ns: &BTreeSet<String>,
 ) -> Result<ProjectNsGraph, String> {
     let cache = project_hash(project_dir)
-        .and_then(|(_, id)| Ok(runtime_dir()?.join(format!("{id}.graph-v3"))))
+        .and_then(|(_, id)| Ok(runtime_dir()?.join(format!("{id}.graph-v4"))))
         .ok();
     let mut parser = clojure_parser()?;
     scan_with_cache(
@@ -163,7 +227,8 @@ fn scan_with_cache(
         let _ = write_cache(path, &current);
     }
 
-    // Reapply classpath membership and test exclusions on every scan, including cache hits.
+    // Reapply classpath membership, duplicate-namespace precedence, and test exclusions on every scan.
+    let mut by_ns: BTreeMap<String, Vec<(String, String, FileNsInfo)>> = BTreeMap::new();
     for (rel, entry) in current {
         graph
             .existing_file_hashes
@@ -176,23 +241,66 @@ fn scan_with_cache(
         }
         if let Some(mut info) = entry.info {
             info.path = project_dir.join(&rel);
-            graph.file_hashes.insert(rel.clone(), entry.hash);
-            graph.ns_by_rel_path.insert(rel, info.ns_name.clone());
-            graph.all_namespaces.insert(info.ns_name.clone());
-            if info.has_tests && !exclude_test_ns.contains(&info.ns_name) {
-                graph.test_namespaces.insert(info.ns_name.clone());
-            }
-            graph.files_by_ns.insert(info.ns_name.clone(), info);
+            by_ns
+                .entry(info.ns_name.clone())
+                .or_default()
+                .push((rel, entry.hash, info));
         }
     }
 
+    for (ns_name, mut candidates) in by_ns {
+        candidates.sort_by(|a, b| {
+            namespace_file_priority(&a.0, &ns_name, active_paths).cmp(&namespace_file_priority(
+                &b.0,
+                &ns_name,
+                active_paths,
+            ))
+        });
+        let mut iter = candidates.into_iter();
+        let Some((win_rel, win_hash, win_info)) = iter.next() else {
+            continue;
+        };
+        for (lose_rel, _, _) in iter {
+            graph.warnings.push(format!(
+                "Duplicate namespace `{ns_name}` in `{lose_rel}` is shadowed by `{win_rel}` and ignored."
+            ));
+        }
+        graph.file_hashes.insert(win_rel.clone(), win_hash);
+        graph.ns_by_rel_path.insert(win_rel, ns_name.clone());
+        graph.all_namespaces.insert(ns_name.clone());
+        if win_info.has_tests && !exclude_test_ns.contains(&ns_name) {
+            graph.test_namespaces.insert(ns_name.clone());
+        }
+        graph.files_by_ns.insert(ns_name, win_info);
+    }
+
+    let mut by_munged: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for ns in &graph.all_namespaces {
+        by_munged
+            .entry(ns.replace('-', "_"))
+            .or_default()
+            .push(ns.clone());
+    }
+
     for (ns, info) in &graph.files_by_ns {
-        let in_project_deps: BTreeSet<String> = info
+        let mut in_project_deps: BTreeSet<String> = info
             .requires
             .iter()
             .filter(|req| *req != ns && graph.all_namespaces.contains(*req))
             .cloned()
             .collect();
+        for imp in &info.imports {
+            if imp != ns && graph.all_namespaces.contains(imp) {
+                in_project_deps.insert(imp.clone());
+            }
+            if let Some(targets) = by_munged.get(imp) {
+                for target in targets {
+                    if target != ns {
+                        in_project_deps.insert(target.clone());
+                    }
+                }
+            }
+        }
         graph.deps.insert(ns.clone(), in_project_deps);
     }
 
@@ -266,8 +374,28 @@ fn extract_broken_ns_hint(src: &str) -> Option<String> {
             if let Some(after_map) = after_meta.strip_prefix('{') {
                 let mut depth = 1usize;
                 let mut idx = 0usize;
-                for (i, ch) in after_map.char_indices() {
+                let mut it = after_map.char_indices();
+                while let Some((i, ch)) = it.next() {
                     match ch {
+                        ';' => {
+                            for (_, n) in it.by_ref() {
+                                if n == '\n' {
+                                    break;
+                                }
+                            }
+                        }
+                        '"' => {
+                            while let Some((_, n)) = it.next() {
+                                if n == '\\' {
+                                    it.next();
+                                } else if n == '"' {
+                                    break;
+                                }
+                            }
+                        }
+                        '\\' => {
+                            it.next();
+                        }
                         '{' => depth += 1,
                         '}' => {
                             depth -= 1;
@@ -318,6 +446,7 @@ fn parse_entry_with(
 
     let mut ns_name: Option<String> = None;
     let mut requires = BTreeSet::new();
+    let mut imports = BTreeSet::new();
     let mut has_tests = false;
     let mut defs = BTreeMap::new();
 
@@ -342,8 +471,25 @@ fn parse_entry_with(
                 {
                     ns_name = Some(sym.to_string());
                     for clause in &items[2..] {
-                        extract_ns_clause(*clause, src, &mut requires);
+                        extract_ns_clause(*clause, src, &mut requires, &mut imports);
                     }
+                }
+            }
+            "require" | "use" => {
+                let is_use = head_short == "use";
+                let mut specs = Vec::new();
+                for spec in &items[1..] {
+                    parse_libspec(*spec, src, None, is_use, &mut specs);
+                }
+                for spec in specs {
+                    if !spec.alias_only {
+                        requires.insert(spec.ns);
+                    }
+                }
+            }
+            "import" => {
+                for spec in &items[1..] {
+                    extract_import_spec(*spec, src, &mut imports);
                 }
             }
             "deftest" | "defspec" | "defn" | "defn-" | "def" | "defmacro" | "defmulti"
@@ -399,15 +545,19 @@ fn parse_entry_with(
         }
     }
 
+    collect_dynamic_requires(root, src, &mut requires);
+
     let Some(ns_name) = ns_name else {
         return Ok((None, has_error));
     };
     requires.remove(&ns_name);
+    imports.remove(&ns_name);
     Ok((
         Some(FileNsInfo {
             path: path.to_path_buf(),
             ns_name,
             requires,
+            imports,
             has_tests,
             defs,
         }),
@@ -529,7 +679,91 @@ fn resolve_reader_cond<'a>(mut cond: Node<'a>, src: &'a str) -> Option<Node<'a>>
     }
 }
 
-fn extract_ns_clause(clause: Node<'_>, src: &str, out: &mut BTreeSet<String>) {
+pub(crate) fn unwrap_quoted<'a>(node: Node<'a>, src: &'a str) -> Node<'a> {
+    if node.kind() == "quoting_lit"
+        && let Some(val) = node.child_by_field_name("value")
+    {
+        return val;
+    }
+    if node.kind() == "list_lit" {
+        let items = clj_forms(node, src);
+        if items.len() == 2
+            && items
+                .first()
+                .and_then(|n| symbol_text(*n, src))
+                .is_some_and(|s| s == "quote" || s == "clojure.core/quote")
+        {
+            return items[1];
+        }
+    }
+    node
+}
+
+fn quoted_symbol_text<'a>(node: Node<'a>, src: &'a str) -> Option<&'a str> {
+    if node.kind() == "quoting_lit"
+        && let Some(val) = node.child_by_field_name("value")
+        && val.kind() == "sym_lit"
+    {
+        return symbol_text(val, src);
+    }
+    if node.kind() == "list_lit" {
+        let items = clj_forms(node, src);
+        if items.len() == 2
+            && items
+                .first()
+                .and_then(|n| symbol_text(*n, src))
+                .is_some_and(|s| s == "quote" || s == "clojure.core/quote")
+            && items[1].kind() == "sym_lit"
+        {
+            return symbol_text(items[1], src);
+        }
+    }
+    None
+}
+
+fn collect_dynamic_requires(node: Node<'_>, src: &str, requires: &mut BTreeSet<String>) {
+    if matches!(
+        node.kind(),
+        "str_lit"
+            | "num_lit"
+            | "char_lit"
+            | "nil_lit"
+            | "bool_lit"
+            | "regex_lit"
+            | "comment"
+            | "dis_expr"
+            | "kwd_lit"
+            | "sym_lit"
+            | "quoting_lit"
+    ) {
+        return;
+    }
+    let items = clj_forms(node, src);
+    if node.kind() == "list_lit"
+        && let Some(head) = items.first().and_then(|n| symbol_text(*n, src))
+    {
+        let head_short = head.rsplit('/').next().unwrap_or(head);
+        if head_short == "requiring-resolve"
+            && let Some(arg) = items.get(1)
+            && let Some(sym) = quoted_symbol_text(*arg, src)
+            && let Some((ns_part, name_part)) = sym.split_once('/')
+            && !ns_part.is_empty()
+            && !name_part.is_empty()
+        {
+            requires.insert(ns_part.to_string());
+        }
+    }
+    for child in items {
+        collect_dynamic_requires(child, src, requires);
+    }
+}
+
+fn extract_ns_clause(
+    clause: Node<'_>,
+    src: &str,
+    requires: &mut BTreeSet<String>,
+    imports: &mut BTreeSet<String>,
+) {
     if clause.kind() != "list_lit" {
         return;
     }
@@ -538,53 +772,213 @@ fn extract_ns_clause(clause: Node<'_>, src: &str, out: &mut BTreeSet<String>) {
         return;
     };
     let head = keyword_text(*first, src).or_else(|| symbol_text(*first, src));
-    if !matches!(head, Some(":require") | Some(":use")) {
-        return;
-    }
-    for spec in &items[1..] {
-        extract_libspec(*spec, src, None, out);
+    match head {
+        Some(":require") | Some("require") => {
+            let mut specs = Vec::new();
+            for spec in &items[1..] {
+                parse_libspec(*spec, src, None, false, &mut specs);
+            }
+            for spec in specs {
+                if !spec.alias_only {
+                    requires.insert(spec.ns);
+                }
+            }
+        }
+        Some(":use") | Some("use") => {
+            let mut specs = Vec::new();
+            for spec in &items[1..] {
+                parse_libspec(*spec, src, None, true, &mut specs);
+            }
+            for spec in specs {
+                if !spec.alias_only {
+                    requires.insert(spec.ns);
+                }
+            }
+        }
+        Some(":import") | Some("import") => {
+            for spec in &items[1..] {
+                extract_import_spec(*spec, src, imports);
+            }
+        }
+        _ => {}
     }
 }
 
-fn extract_libspec(node: Node<'_>, src: &str, prefix: Option<&str>, out: &mut BTreeSet<String>) {
-    if let Some(sym) = symbol_text(node, src) {
-        let full = match prefix {
-            Some(p) => format!("{p}.{sym}"),
-            None => sym.to_string(),
-        };
-        out.insert(full);
+pub(crate) fn extract_import_spec(node: Node<'_>, src: &str, imports: &mut BTreeSet<String>) {
+    let node = unwrap_quoted(node, src);
+    if node.kind() == "sym_lit"
+        && let Some(sym) = symbol_text(node, src)
+    {
+        imports.insert(sym.to_string());
+        if let Some((pkg, _cls)) = sym.rsplit_once('.')
+            && !pkg.is_empty()
+        {
+            imports.insert(pkg.to_string());
+        }
         return;
     }
     if matches!(node.kind(), "vec_lit" | "list_lit") {
         let items = clj_forms(node, src);
-        let Some(first) = items.first() else {
+        let Some(pkg) = items
+            .first()
+            .filter(|n| n.kind() == "sym_lit")
+            .and_then(|n| symbol_text(*n, src))
+        else {
             return;
         };
-        let Some(head_sym) = symbol_text(*first, src) else {
-            return;
-        };
-        // Check if this is a prefix list: [clojure.tools [cli :as cli] [reader :as r]] or [clojure.tools cli reader]
-        let has_nested = items.len() > 1
-            && items[1..]
-                .iter()
-                .all(|it| matches!(it.kind(), "vec_lit" | "list_lit" | "sym_lit"));
-        if has_nested && prefix.is_none() {
-            for sub in &items[1..] {
-                extract_libspec(*sub, src, Some(head_sym), out);
+        if items.len() == 1 {
+            imports.insert(pkg.to_string());
+            if let Some((parent, _)) = pkg.rsplit_once('.')
+                && !parent.is_empty()
+            {
+                imports.insert(parent.to_string());
             }
-        } else if !items[1..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .any(|option| keyword_text(option[0], src) == Some(":as-alias"))
-        {
-            let full = match prefix {
-                Some(p) => format!("{p}.{head_sym}"),
-                None => head_sym.to_string(),
-            };
-            out.insert(full);
+            return;
+        }
+        imports.insert(pkg.to_string());
+        for cls_node in &items[1..] {
+            if cls_node.kind() == "sym_lit"
+                && let Some(cls) = symbol_text(*cls_node, src)
+            {
+                imports.insert(format!("{pkg}.{cls}"));
+            }
         }
     }
+}
+
+/// Shared Clojure `:require` / `:use` / `(require ...)` / `(use ...)` libspec extractor used by
+/// both `ns_graph` and `code_intel`. Handles prefix lists, quoted libspecs, standalone unary flags
+/// (`:reload`, `:reload-all`, `:verbose`), `:as`, `:as-alias`, `:refer`, `:only`, `:exclude`, and
+/// `:rename`.
+pub(crate) fn parse_libspec(
+    node: Node<'_>,
+    src: &str,
+    prefix: Option<&str>,
+    is_use: bool,
+    out: &mut Vec<RequireSpec>,
+) {
+    let node = unwrap_quoted(node, src);
+    if keyword_text(node, src).is_some() {
+        return;
+    }
+    let join = |sym: &str| match prefix {
+        Some(p) => format!("{p}.{sym}"),
+        None => sym.to_string(),
+    };
+    if node.kind() == "sym_lit"
+        && let Some(sym) = symbol_text(node, src)
+    {
+        out.push(RequireSpec {
+            ns: join(sym),
+            refer_all: is_use,
+            ..Default::default()
+        });
+        return;
+    }
+    if !matches!(node.kind(), "vec_lit" | "list_lit") {
+        return;
+    }
+    let items = clj_forms(node, src);
+    let Some(head_sym) = items
+        .first()
+        .map(|n| unwrap_quoted(*n, src))
+        .filter(|n| n.kind() == "sym_lit")
+        .and_then(|n| symbol_text(n, src))
+    else {
+        return;
+    };
+    let is_prefix = prefix.is_none()
+        && items.len() > 1
+        && items[1..].iter().all(|it| {
+            let u = unwrap_quoted(*it, src);
+            matches!(u.kind(), "vec_lit" | "list_lit" | "sym_lit")
+        });
+    if is_prefix {
+        for sub in &items[1..] {
+            parse_libspec(*sub, src, Some(head_sym), is_use, out);
+        }
+        return;
+    }
+    let mut spec = RequireSpec {
+        ns: join(head_sym),
+        refer_all: is_use,
+        ..Default::default()
+    };
+    let mut only_seen = false;
+    let mut i = 1;
+    while i < items.len() {
+        let key = keyword_text(items[i], src);
+        if matches!(key, Some(":reload" | ":reload-all" | ":verbose")) {
+            i += 1;
+            continue;
+        }
+        let Some(val) = items.get(i + 1).copied() else {
+            break;
+        };
+        let val = unwrap_quoted(val, src);
+        match key {
+            Some(":as") | Some(":as-alias") => {
+                if key == Some(":as-alias") {
+                    spec.alias_only = true;
+                }
+                if val.kind() == "sym_lit"
+                    && let Some(a) = symbol_text(val, src)
+                {
+                    spec.alias = Some(a.to_string());
+                }
+            }
+            Some(":refer") | Some(":only") => {
+                if keyword_text(val, src) == Some(":all") {
+                    spec.refer_all = true;
+                } else if matches!(val.kind(), "vec_lit" | "list_lit") {
+                    for r in clj_forms(val, src) {
+                        let r = unwrap_quoted(r, src);
+                        if r.kind() == "sym_lit"
+                            && let Some(s) = symbol_text(r, src)
+                        {
+                            spec.refer.push(s.to_string());
+                        }
+                    }
+                    if key == Some(":only") {
+                        only_seen = true;
+                    }
+                }
+            }
+            Some(":exclude") => {
+                if matches!(val.kind(), "vec_lit" | "list_lit") {
+                    for ex in clj_forms(val, src) {
+                        let ex = unwrap_quoted(ex, src);
+                        if ex.kind() == "sym_lit"
+                            && let Some(s) = symbol_text(ex, src)
+                        {
+                            spec.exclude.insert(s.to_string());
+                        }
+                    }
+                }
+            }
+            Some(":rename") if val.kind() == "map_lit" => {
+                let kv = clj_forms(val, src);
+                for pair in kv.chunks(2) {
+                    if let [from, to] = pair {
+                        let (from, to) = (unwrap_quoted(*from, src), unwrap_quoted(*to, src));
+                        if from.kind() == "sym_lit"
+                            && to.kind() == "sym_lit"
+                            && let (Some(from), Some(to)) =
+                                (symbol_text(from, src), symbol_text(to, src))
+                        {
+                            spec.rename.insert(from.to_string(), to.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 2;
+    }
+    if only_seen {
+        spec.refer_all = false;
+    }
+    out.push(spec);
 }
 
 #[derive(Debug, Clone, Default)]

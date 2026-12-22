@@ -13,7 +13,11 @@ use serde::Serialize;
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::deps_edn::ProjectConfig;
-use crate::ns_graph::{clj_forms, keyword_text, node_text, normalize_ws, symbol_text};
+pub use crate::ns_graph::RequireSpec;
+use crate::ns_graph::{
+    clj_forms, keyword_text, namespace_file_priority, node_text, normalize_ws, parse_libspec,
+    symbol_text,
+};
 
 pub const DEFAULT_CONTEXT_MAX_CHARS: usize = 4000;
 
@@ -51,16 +55,6 @@ pub struct RichDef {
     pub target_ns: Option<String>,
     /// Docstring of `defn`/`def`/`defmacro`/`defmulti`/`defprotocol` forms.
     pub doc: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct RequireSpec {
-    pub ns: String,
-    pub alias: Option<String>,
-    pub refer: Vec<String>,
-    pub refer_all: bool,
-    pub rename: BTreeMap<String, String>,
-    pub alias_only: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -107,31 +101,70 @@ fn new_parser() -> Result<Parser, String> {
     Ok(parser)
 }
 
-/// Directories scanned for code intelligence: the active classpath paths plus `test` when present.
+/// Directories scanned for code intelligence in classpath declaration order, plus `test` when present.
 pub fn intel_paths(project_dir: &Path, cfg: &ProjectConfig) -> Vec<String> {
-    let mut paths: BTreeSet<String> = cfg.active_paths.iter().cloned().collect();
-    if project_dir.join("test").is_dir() {
-        paths.insert("test".to_string());
+    let mut paths = Vec::new();
+    let mut seen = BTreeSet::new();
+    for p in &cfg.active_paths {
+        if seen.insert(p.clone()) {
+            paths.push(p.clone());
+        }
     }
-    if paths.is_empty() && project_dir.join("src").is_dir() {
-        paths.insert("src".to_string());
+    if paths.is_empty() && project_dir.join("src").is_dir() && seen.insert("src".to_string()) {
+        paths.push("src".to_string());
     }
-    paths.into_iter().collect()
+    if project_dir.join("test").is_dir() && seen.insert("test".to_string()) {
+        paths.push("test".to_string());
+    }
+    paths
 }
 
 fn collect_files(project_dir: &Path, cfg: &ProjectConfig) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
+    let mut seen = BTreeSet::new();
     for rel in intel_paths(project_dir, cfg) {
         let dir = project_dir.join(&rel);
         if dir.is_dir() {
-            crate::ns_graph::collect_clj_files(&dir, &mut files)?;
+            let mut sub = Vec::new();
+            crate::ns_graph::collect_clj_files(&dir, &mut sub)?;
+            sub.sort();
+            for p in sub {
+                if seen.insert(p.clone()) {
+                    files.push(p);
+                }
+            }
         }
     }
-    files.sort();
-    files.dedup();
     // `src/` first so a namespace duplicated under `resources/` (or elsewhere) never shadows it.
     files.sort_by_key(|p| path_rank(&rel_path_of(project_dir, p)));
     Ok(files)
+}
+
+/// Deduplicate `FileIntel` entries sharing the same `ns_name` using the shared JVM classpath rule
+/// (`.clj` over `.cljc`, canonical resource path, then earliest classpath root in `roots`).
+fn dedup_namespace_files(files: Vec<FileIntel>, roots: &[String]) -> Vec<FileIntel> {
+    let mut best_by_ns: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, f) in files.iter().enumerate() {
+        match best_by_ns.get(&f.ns_name).copied() {
+            None => {
+                best_by_ns.insert(f.ns_name.clone(), idx);
+            }
+            Some(prev_idx) => {
+                let prev = &files[prev_idx];
+                if namespace_file_priority(&f.rel_path, &f.ns_name, roots)
+                    < namespace_file_priority(&prev.rel_path, &prev.ns_name, roots)
+                {
+                    best_by_ns.insert(f.ns_name.clone(), idx);
+                }
+            }
+        }
+    }
+    let winners: BTreeSet<usize> = best_by_ns.into_values().collect();
+    files
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, f)| winners.contains(&idx).then_some(f))
+        .collect()
 }
 
 /// Lookup preference of a project-relative path: `src/` < `test/` < everything else.
@@ -151,8 +184,12 @@ fn rel_path_of(project_dir: &Path, path: &Path) -> String {
 }
 
 /// Parse and analyze `files` on a few threads (one parser each), largest files first so the
-/// biggest file does not finish last. Output keeps the input path order.
-fn parse_paths(project_dir: &Path, files: &[PathBuf]) -> Result<Vec<FileIntel>, String> {
+/// biggest file does not finish last. Output keeps the input path order, deduplicated by namespace.
+fn parse_paths(
+    project_dir: &Path,
+    files: &[PathBuf],
+    roots: &[String],
+) -> Result<Vec<FileIntel>, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut order: Vec<(u64, usize)> = files
         .iter()
@@ -206,13 +243,15 @@ fn parse_paths(project_dir: &Path, files: &[PathBuf]) -> Result<Vec<FileIntel>, 
         all.extend(r?);
     }
     all.sort_by_key(|(i, _)| *i);
-    Ok(all.into_iter().map(|(_, p)| p).collect())
+    let parsed = all.into_iter().map(|(_, p)| p).collect();
+    Ok(dedup_namespace_files(parsed, roots))
 }
 
 /// Scan every `.clj`/`.cljc` file with an `ns` form under the project's source/test paths.
 pub fn scan_project(project_dir: &Path, cfg: &ProjectConfig) -> Result<ProjectIntel, String> {
+    let roots = intel_paths(project_dir, cfg);
     Ok(ProjectIntel {
-        files: parse_paths(project_dir, &collect_files(project_dir, cfg)?)?,
+        files: parse_paths(project_dir, &collect_files(project_dir, cfg)?, &roots)?,
     })
 }
 
@@ -255,15 +294,27 @@ fn analyze_tree(rel_path: &str, src: &str, tree: &Tree) -> Option<FileIntel> {
             continue;
         }
         let items = clj_forms(*form, src);
-        if head_short(&items, src) == Some("ns") {
-            if let Some(name) = items.get(1).and_then(|n| symbol_text(*n, src)) {
-                intel.ns_name = name.to_string();
-                for clause in &items[2..] {
-                    extract_ns_clause(*clause, src, &mut intel);
+        match head_short(&items, src) {
+            Some("ns") if !found_ns => {
+                if let Some(name) = items.get(1).and_then(|n| symbol_text(*n, src)) {
+                    intel.ns_name = name.to_string();
+                    for clause in &items[2..] {
+                        extract_ns_clause(*clause, src, &mut intel);
+                    }
+                    found_ns = true;
                 }
-                found_ns = true;
             }
-            break;
+            Some("require") | Some("use") => {
+                let is_use = head_short(&items, src) == Some("use");
+                let mut specs = Vec::new();
+                for spec in &items[1..] {
+                    parse_libspec(*spec, src, None, is_use, &mut specs);
+                }
+                for spec in specs {
+                    add_require(&mut intel, spec);
+                }
+            }
+            _ => {}
         }
     }
     if !found_ns {
@@ -299,12 +350,16 @@ fn extract_ns_clause(clause: Node<'_>, src: &str, intel: &mut FileIntel) {
     };
     let head = keyword_text(*first, src).or_else(|| symbol_text(*first, src));
     let is_use = match head {
-        Some(":require") => false,
-        Some(":use") => true,
+        Some(":require") | Some("require") => false,
+        Some(":use") | Some("use") => true,
         _ => return,
     };
+    let mut specs = Vec::new();
     for spec in &items[1..] {
-        extract_libspec(*spec, src, None, is_use, intel);
+        parse_libspec(*spec, src, None, is_use, &mut specs);
+    }
+    for spec in specs {
+        add_require(intel, spec);
     }
 }
 
@@ -312,108 +367,25 @@ fn add_require(intel: &mut FileIntel, spec: RequireSpec) {
     if let Some(a) = &spec.alias {
         intel.aliases.insert(a.clone(), spec.ns.clone());
     }
+    for ex in &spec.exclude {
+        if intel.refers.get(ex).is_some_and(|(ns, _)| ns == &spec.ns) {
+            intel.refers.remove(ex);
+        }
+    }
     for original in spec
         .refer
         .iter()
         .chain(spec.rename.keys().filter(|_| spec.refer_all))
     {
+        if spec.exclude.contains(original) {
+            continue;
+        }
         let local = spec.rename.get(original).unwrap_or(original);
         intel
             .refers
             .insert(local.clone(), (spec.ns.clone(), original.clone()));
     }
     intel.requires.push(spec);
-}
-
-fn extract_libspec(
-    node: Node<'_>,
-    src: &str,
-    prefix: Option<&str>,
-    is_use: bool,
-    intel: &mut FileIntel,
-) {
-    let join = |sym: &str| match prefix {
-        Some(p) => format!("{p}.{sym}"),
-        None => sym.to_string(),
-    };
-    if let Some(sym) = symbol_text(node, src) {
-        add_require(
-            intel,
-            RequireSpec {
-                ns: join(sym),
-                refer_all: is_use,
-                ..Default::default()
-            },
-        );
-        return;
-    }
-    if !matches!(node.kind(), "vec_lit" | "list_lit") {
-        return;
-    }
-    let items = clj_forms(node, src);
-    let Some(head_sym) = items.first().and_then(|n| symbol_text(*n, src)) else {
-        return;
-    };
-    let is_prefix = items.len() > 1
-        && items[1..]
-            .iter()
-            .all(|it| matches!(it.kind(), "vec_lit" | "list_lit" | "sym_lit"));
-    if is_prefix && prefix.is_none() {
-        for sub in &items[1..] {
-            extract_libspec(*sub, src, Some(head_sym), is_use, intel);
-        }
-        return;
-    }
-    let mut spec = RequireSpec {
-        ns: join(head_sym),
-        refer_all: is_use,
-        ..Default::default()
-    };
-    let mut only_seen = false;
-    let mut i = 1;
-    while i + 1 < items.len() {
-        let key = keyword_text(items[i], src);
-        let val = items[i + 1];
-        match key {
-            Some(":as") | Some(":as-alias") => {
-                spec.alias_only = key == Some(":as-alias");
-                if let Some(a) = symbol_text(val, src) {
-                    spec.alias = Some(a.to_string());
-                }
-            }
-            Some(":refer") | Some(":only") => {
-                if keyword_text(val, src) == Some(":all") {
-                    spec.refer_all = true;
-                } else if matches!(val.kind(), "vec_lit" | "list_lit") {
-                    for r in clj_forms(val, src) {
-                        if let Some(s) = symbol_text(r, src) {
-                            spec.refer.push(s.to_string());
-                        }
-                    }
-                    if key == Some(":only") {
-                        only_seen = true;
-                    }
-                }
-            }
-            Some(":rename") if val.kind() == "map_lit" => {
-                let kv = clj_forms(val, src);
-                for pair in kv.chunks(2) {
-                    if let [from, to] = pair
-                        && let (Some(from), Some(to)) =
-                            (symbol_text(*from, src), symbol_text(*to, src))
-                    {
-                        spec.rename.insert(from.to_string(), to.to_string());
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += 2;
-    }
-    if only_seen {
-        spec.refer_all = false;
-    }
-    add_require(intel, spec);
 }
 
 fn line_of(node: Node<'_>) -> usize {
@@ -678,12 +650,13 @@ pub fn build_repo_context(
     max_chars: usize,
 ) -> Result<String, String> {
     use sha2::{Digest, Sha256};
+    let roots = intel_paths(project_dir, cfg);
     let files = collect_files(project_dir, cfg)?;
     let mut hasher = Sha256::new();
     hasher.update(format!(
-        "v8|{max_chars}|{}|{}\n",
+        "v9|{max_chars}|{}|{}\n",
         cfg.aliases.join(","),
-        intel_paths(project_dir, cfg).join(",")
+        roots.join(",")
     ));
     for f in &files {
         let meta = fs::metadata(f).ok();
@@ -715,7 +688,7 @@ pub fn build_repo_context(
         return Ok(body.to_string());
     }
     let intel = ProjectIntel {
-        files: parse_paths(project_dir, &files)?,
+        files: parse_paths(project_dir, &files, &roots)?,
     };
     let out = render_repo_context(project_dir, cfg, &intel, max_chars);
     if let Some(cp) = &cache_path {
@@ -998,9 +971,7 @@ const LET_LIKE: &[&str] = &[
     "when-some",
     "if-some",
     "when-first",
-    "binding",
     "with-open",
-    "with-redefs",
     "dotimes",
     "with-local-vars",
 ];
@@ -1014,39 +985,191 @@ const FN_LIKE: &[&str] = &[
     "letfn",
 ];
 
-/// Unqualified symbols bound anywhere in a form: fn parameters (incl. destructuring) and the
-/// binding (even-position) side of `let`-like vectors.
+fn insert_unqualified_local<'a>(sym: &'a str, out: &mut BTreeSet<&'a str>) {
+    if sym != "&" && !sym.contains('/') {
+        out.insert(sym);
+    }
+}
+
+/// Extract unqualified local symbols bound by a Clojure destructuring pattern (`sym`, sequential
+/// `[a & rest :as all]`, or associative `{a :k, :keys [x ns/y :z], :syms [...], :strs [...],
+/// :as m, :or {x (default-fn)}}`), deliberately skipping `:or` value expressions and map lookup keys.
+fn collect_pattern_bindings<'a>(pat: Node<'a>, src: &'a str, out: &mut BTreeSet<&'a str>) {
+    match pat.kind() {
+        "sym_lit" => {
+            if let Some(sym) = symbol_text(pat, src) {
+                insert_unqualified_local(sym, out);
+            }
+        }
+        "vec_lit" => {
+            let items = clj_forms(pat, src);
+            let mut i = 0;
+            while i < items.len() {
+                if keyword_text(items[i], src) == Some(":as") {
+                    if let Some(alias) = items.get(i + 1)
+                        && alias.kind() == "sym_lit"
+                        && let Some(sym) = symbol_text(*alias, src)
+                    {
+                        insert_unqualified_local(sym, out);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if items[i].kind() == "sym_lit" && symbol_text(items[i], src) == Some("&") {
+                    i += 1;
+                    continue;
+                }
+                collect_pattern_bindings(items[i], src, out);
+                i += 1;
+            }
+        }
+        "map_lit" => {
+            let items = clj_forms(pat, src);
+            for pair in items.chunks(2) {
+                let [k, v] = pair else {
+                    continue;
+                };
+                if let Some(kt) = keyword_text(*k, src) {
+                    let (_, kname) = split_sym(kt.trim_start_matches(':'));
+                    match kname {
+                        "or" => {}
+                        "as" => {
+                            if v.kind() == "sym_lit"
+                                && let Some(sym) = symbol_text(*v, src)
+                            {
+                                insert_unqualified_local(sym, out);
+                            }
+                        }
+                        "keys" | "syms" | "strs" if v.kind() == "vec_lit" => {
+                            for elem in clj_forms(*v, src) {
+                                if elem.kind() == "sym_lit"
+                                    && let Some(s) = symbol_text(elem, src)
+                                {
+                                    let (_, local) = split_sym(s);
+                                    if !local.is_empty() {
+                                        out.insert(local);
+                                    }
+                                } else if let Some(kw) = keyword_text(elem, src) {
+                                    let (_, local) = split_sym(kw.trim_start_matches(':'));
+                                    if !local.is_empty() {
+                                        out.insert(local);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    collect_pattern_bindings(*k, src, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_let_vec_bindings<'a>(vec_node: Node<'a>, src: &'a str, out: &mut BTreeSet<&'a str>) {
+    for (i, item) in clj_forms(vec_node, src).into_iter().enumerate() {
+        if i % 2 == 0 {
+            collect_pattern_bindings(item, src, out);
+        }
+    }
+}
+
+fn collect_for_vec_bindings<'a>(vec_node: Node<'a>, src: &'a str, out: &mut BTreeSet<&'a str>) {
+    let items = clj_forms(vec_node, src);
+    let mut i = 0;
+    while i + 1 < items.len() {
+        match keyword_text(items[i], src) {
+            Some(":let") => {
+                if items[i + 1].kind() == "vec_lit" {
+                    collect_let_vec_bindings(items[i + 1], src, out);
+                }
+            }
+            Some(_) => {}
+            None => collect_pattern_bindings(items[i], src, out),
+        }
+        i += 2;
+    }
+}
+
+fn collect_fn_tail_bindings<'a>(tail: &[Node<'a>], src: &'a str, out: &mut BTreeSet<&'a str>) {
+    let body: Vec<Node<'a>> = tail
+        .iter()
+        .copied()
+        .skip_while(|n| matches!(n.kind(), "str_lit" | "map_lit"))
+        .collect();
+    let Some(first) = body.first() else {
+        return;
+    };
+    if first.kind() == "vec_lit" {
+        collect_pattern_bindings(*first, src, out);
+        return;
+    }
+    for arity in body {
+        if arity.kind() == "list_lit"
+            && let Some(pv) = clj_forms(arity, src)
+                .first()
+                .copied()
+                .filter(|v| v.kind() == "vec_lit")
+        {
+            collect_pattern_bindings(pv, src, out);
+        }
+    }
+}
+
+/// Unqualified symbols bound anywhere in a form: fn parameters (incl. destructuring),
+/// `let`-like binding patterns, and `for`/`doseq` `:let` bindings.
 fn collect_bound_symbols<'a>(node: Node<'a>, src: &'a str, out: &mut BTreeSet<&'a str>) {
     if matches!(node.kind(), "list_lit" | "anon_fn_lit") {
         let items = clj_forms(node, src);
         match head_short(&items, src) {
+            Some("for" | "doseq") => {
+                if let Some(v) = items.get(1).filter(|v| v.kind() == "vec_lit") {
+                    collect_for_vec_bindings(*v, src, out);
+                }
+            }
             Some(h) if LET_LIKE.contains(&h) => {
                 if let Some(v) = items.get(1).filter(|v| v.kind() == "vec_lit") {
-                    for (i, b) in clj_forms(*v, src).into_iter().enumerate() {
-                        if i % 2 == 0 {
-                            let mut syms = Vec::new();
-                            collect_symbols(b, src, &mut syms);
-                            out.extend(syms);
+                    collect_let_vec_bindings(*v, src, out);
+                }
+            }
+            Some("letfn") => {
+                if let Some(fns_vec) = items.get(1).filter(|v| v.kind() == "vec_lit") {
+                    for fn_spec in clj_forms(*fns_vec, src) {
+                        if fn_spec.kind() == "list_lit" {
+                            let fitems = clj_forms(fn_spec, src);
+                            if let Some(fname) = fitems.first() {
+                                collect_pattern_bindings(*fname, src, out);
+                            }
+                            if fitems.len() > 1 {
+                                collect_fn_tail_bindings(&fitems[1..], src, out);
+                            }
                         }
                     }
                 }
             }
             Some(h) if FN_LIKE.contains(&h) => {
-                // Parameter vectors: direct `[..]` children or the first item of arity lists.
-                for it in &items[1..] {
-                    let params = match it.kind() {
-                        "vec_lit" => Some(*it),
-                        "list_lit" => clj_forms(*it, src)
-                            .first()
-                            .copied()
-                            .filter(|v| v.kind() == "vec_lit"),
-                        _ => None,
-                    };
-                    if let Some(pv) = params {
-                        let mut syms = Vec::new();
-                        collect_symbols(pv, src, &mut syms);
-                        out.extend(syms);
+                let start = match h {
+                    "defn" | "defn-" | "defmacro" => 2,
+                    "defmethod" => 3,
+                    "fn" | "fn*" => {
+                        if let Some(name_node) = items.get(1).filter(|n| n.kind() == "sym_lit") {
+                            collect_pattern_bindings(*name_node, src, out);
+                            2
+                        } else {
+                            1
+                        }
                     }
+                    _ => 1,
+                };
+                if start < items.len() {
+                    collect_fn_tail_bindings(&items[start..], src, out);
+                }
+            }
+            Some("as->" | "catch") => {
+                if let Some(sym_node) = items.get(2).filter(|n| n.kind() == "sym_lit") {
+                    collect_pattern_bindings(*sym_node, src, out);
                 }
             }
             _ => {}
@@ -1105,7 +1228,11 @@ fn symbol_candidates(file: &FileIntel, sym: &str) -> Vec<(String, String)> {
             out.extend(
                 file.requires
                     .iter()
-                    .filter(|spec| spec.refer_all && !spec.rename.contains_key(name))
+                    .filter(|spec| {
+                        spec.refer_all
+                            && !spec.exclude.contains(name)
+                            && !spec.rename.contains_key(name)
+                    })
                     .map(|spec| (spec.ns.clone(), name.to_string())),
             );
             out
@@ -3004,26 +3131,153 @@ fn collect_error_nodes(node: Node<'_>, out: &mut Vec<String>) {
 // 6. Hub namespaces (background preload)
 // ---------------------------------------------------------------------------------------------
 
-/// Text of the file's leading `(ns ...)` form (balanced, string/comment/char aware).
-fn ns_form_slice(src: &str) -> Option<&str> {
-    let bytes = src.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b';' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
+fn skip_ws_and_comments(src: &str, mut i: usize) -> usize {
+    while i < src.len() {
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
+        if ch.is_whitespace() || ch == ',' {
+            i += ch.len_utf8();
+        } else if ch == ';' {
+            i = src[i..].find('\n').map_or(src.len(), |nl| i + nl + 1);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn skip_string_body(src: &str, start_after_quote: usize) -> Option<usize> {
+    let mut it = src[start_after_quote..].char_indices();
+    while let Some((off, ch)) = it.next() {
+        if ch == '\\' {
+            it.next();
+        } else if ch == '"' {
+            return Some(start_after_quote + off + 1);
+        }
+    }
+    None
+}
+
+fn read_next_live_form_span(src: &str, mut i: usize) -> Option<(usize, usize)> {
+    loop {
+        i = skip_ws_and_comments(src, i);
+        if i >= src.len() {
+            return None;
+        }
+        let rest = &src[i..];
+        if rest.starts_with("#_") || rest.starts_with("#^") {
+            let (_, after) = read_next_live_form_span(src, i + 2)?;
+            i = after;
+            continue;
+        }
+        if rest.starts_with('^') {
+            let (_, after) = read_next_live_form_span(src, i + 1)?;
+            i = after;
+            continue;
+        }
+        if let Some(prefix_len) = ["~@", "#'", "'", "`", "~", "@"]
+            .into_iter()
+            .find_map(|p| rest.starts_with(p).then_some(p.len()))
+        {
+            let (_, end) = read_next_live_form_span(src, i + prefix_len)?;
+            return Some((i, end));
+        }
+        if rest.starts_with('"') {
+            let end = skip_string_body(src, i + 1)?;
+            return Some((i, end));
+        }
+        if rest.starts_with("#\"") {
+            let end = skip_string_body(src, i + 2)?;
+            return Some((i, end));
+        }
+        if let Some(after_bs) = rest.strip_prefix('\\') {
+            let mut chars = after_bs.char_indices();
+            let (_, first_ch) = chars.next()?;
+            let mut end = i + 1 + first_ch.len_utf8();
+            if first_ch.is_alphanumeric() {
+                for (off, ch) in chars {
+                    if ch.is_whitespace()
+                        || matches!(
+                            ch,
+                            ',' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | ';' | '\\'
+                        )
+                    {
+                        break;
+                    }
+                    end = i + 1 + off + ch.len_utf8();
                 }
             }
-            b'(' if src[i + 1..].starts_with("ns")
-                && src[i + 3..].starts_with(|c: char| c.is_whitespace()) =>
-            {
-                let bal_end = balanced_end(&src[i..])?;
-                return Some(&src[i..i + bal_end]);
-            }
-            _ => {}
+            return Some((i, end));
         }
-        i += 1;
+        if rest.starts_with(['(', '[', '{']) {
+            let len = balanced_end(rest)?;
+            return Some((i, i + len));
+        }
+        if let Some(after_hash) = rest.strip_prefix('#').filter(|s| s.starts_with(['(', '{'])) {
+            let len = balanced_end(after_hash)?;
+            return Some((i, i + 1 + len));
+        }
+        if let Some(rc_len) = ["#?@(", "#?("]
+            .into_iter()
+            .find_map(|p| rest.starts_with(p).then_some(p.len() - 1))
+        {
+            let len = balanced_end(&rest[rc_len..])?;
+            return Some((i, i + rc_len + len));
+        }
+        if let Some(after_hash) = rest.strip_prefix('#') {
+            let mut tag_end = i + 1;
+            for (off, ch) in after_hash.char_indices() {
+                if ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        ',' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | ';' | '\\'
+                    )
+                {
+                    break;
+                }
+                tag_end = i + 1 + off + ch.len_utf8();
+            }
+            if tag_end > i + 1 {
+                let (_, end) = read_next_live_form_span(src, tag_end)?;
+                return Some((i, end));
+            }
+        }
+        let mut end = i;
+        for (off, ch) in rest.char_indices() {
+            if ch.is_whitespace()
+                || matches!(
+                    ch,
+                    ',' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | ';' | '\\'
+                )
+            {
+                break;
+            }
+            end = i + off + ch.len_utf8();
+        }
+        if end == i {
+            let ch = rest.chars().next()?;
+            end = i + ch.len_utf8();
+        }
+        return Some((i, end));
+    }
+}
+
+/// Text of the file's leading live `(ns ...)` form, skipping comments, `#_` reader discards,
+/// strings, character literals, quoted forms, and preceding top-level forms.
+fn ns_form_slice(src: &str) -> Option<&str> {
+    let mut pos = 0;
+    while let Some((start, end)) = read_next_live_form_span(src, pos) {
+        pos = end;
+        let form = &src[start..end];
+        if let Some(after_ns) = form.strip_prefix("(ns")
+            && after_ns.starts_with(|c: char| c.is_whitespace() || matches!(c, ',' | '^'))
+        {
+            return Some(form);
+        }
+        if form.starts_with("#?(") && form.contains("(ns") {
+            return Some(form);
+        }
     }
     None
 }
@@ -3069,6 +3323,7 @@ fn balanced_end(s: &str) -> Option<usize> {
 /// Up to `limit` non-test source namespaces with the most in-project dependents, parsing only
 /// each file's `ns` form. Used to warm the JVM in the background right after nREPL starts.
 pub fn hub_namespaces(project_dir: &Path, cfg: &ProjectConfig, limit: usize) -> Vec<String> {
+    let roots = intel_paths(project_dir, cfg);
     let Ok(files) = collect_files(project_dir, cfg) else {
         return Vec::new();
     };
@@ -3091,6 +3346,7 @@ pub fn hub_namespaces(project_dir: &Path, cfg: &ProjectConfig, limit: usize) -> 
             intels.push(intel);
         }
     }
+    let intels = dedup_namespace_files(intels, &roots);
     let is_test =
         |f: &FileIntel| f.is_test || f.ns_name.ends_with("-test") || f.ns_name.ends_with("-tests");
     let candidates: BTreeSet<&str> = intels

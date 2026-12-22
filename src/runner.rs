@@ -2136,6 +2136,8 @@ fn collect_removed_and_dependents(
 
     let mut dependents = BTreeSet::new();
     if !removed.is_empty() || !stems.is_empty() {
+        let removed_munged: BTreeSet<String> =
+            removed.iter().map(|r| r.replace('-', "_")).collect();
         for (ns, info) in &graph.files_by_ns {
             for req in &info.requires {
                 if removed.contains(req) {
@@ -2144,6 +2146,16 @@ fn collect_removed_and_dependents(
                     let req_stem = req.replace('.', "/").replace('-', "_");
                     if stems.contains(&req_stem) {
                         removed.insert(req.clone());
+                        dependents.insert(ns.clone());
+                    }
+                }
+            }
+            for imp in &info.imports {
+                if removed.contains(imp) || removed_munged.contains(imp) {
+                    dependents.insert(ns.clone());
+                } else if !stems.is_empty() {
+                    let imp_stem = imp.replace('.', "/").replace('-', "_");
+                    if stems.contains(&imp_stem) {
                         dependents.insert(ns.clone());
                     }
                 }
