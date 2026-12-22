@@ -878,9 +878,11 @@ fn spawn_daemon(
         });
     }
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn clojure nREPL daemon: {e}"))?;
+    let child = cmd.spawn().map_err(|e| {
+        format!(
+            "failed to spawn clojure nREPL daemon: {e}\nHint: ensure `clojure` and `java` are installed and on PATH (check with `clojure -Sdescribe`)."
+        )
+    })?;
     let pid = child.id();
     let pid_start_time = process_start_time_with_retry(pid);
 
@@ -914,8 +916,21 @@ enum ManagedStatus {
     Ready(ManagedSessionState),
     /// Alive, matching manifest, still booting (`port == 0`).
     Booting(ManagedSessionState),
-    /// No usable daemon (none recorded, stale, or mismatched; stale ones are killed).
-    Absent,
+    /// No usable daemon (none recorded, stale, or mismatched; stale ones are killed), plus an
+    /// optional warning explaining why a previously running daemon was restarted.
+    Absent(Option<String>),
+}
+
+fn format_alias_list(aliases: &[String]) -> String {
+    if aliases.is_empty() {
+        "none".to_string()
+    } else {
+        aliases
+            .iter()
+            .map(|a| format!(":{}", a.trim_start_matches(':')))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 fn classify_managed(
@@ -931,12 +946,12 @@ fn classify_managed(
         Ok((_, st)) => st,
         Err(_) if fresh_session => {
             cleanup_project_runtime_files(rdir, hash, false);
-            return Ok(ManagedStatus::Absent);
+            return Ok(ManagedStatus::Absent(None));
         }
         Err(e) => return Err(e),
     };
     let Some(st) = loaded else {
-        return Ok(ManagedStatus::Absent);
+        return Ok(ManagedStatus::Absent(None));
     };
     let alive = is_managed_daemon_alive(&st);
     let matching = st.manifest_hash == manifest_hash && st.aliases == config.aliases;
@@ -948,13 +963,31 @@ fn classify_managed(
             return Ok(ManagedStatus::Ready(st));
         }
     }
+    let restart_warning = if alive && !fresh_session {
+        if st.aliases != config.aliases {
+            Some(format!(
+                "Restarted managed nREPL daemon because active aliases changed from [{}] to [{}].",
+                format_alias_list(&st.aliases),
+                format_alias_list(&config.aliases)
+            ))
+        } else if st.manifest_hash != manifest_hash {
+            Some(
+                "Restarted managed nREPL daemon because project dependency manifest or JVM configuration changed."
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if alive {
         kill_pid(st.pid);
     }
     let _ = fs::remove_file(state_path);
     let _ = fs::remove_file(&st.touch_path);
     let _ = fs::remove_file(&st.log_path);
-    Ok(ManagedStatus::Absent)
+    Ok(ManagedStatus::Absent(restart_warning))
 }
 
 pub fn ensure_session(
@@ -965,6 +998,27 @@ pub fn ensure_session(
     idle_ttl_sec: u64,
     startup_timeout: Duration,
 ) -> Result<(SessionSummary, Option<ManagedSessionState>, PathBuf), String> {
+    let mut ignored = Vec::new();
+    ensure_session_with_warnings(
+        project_dir,
+        config,
+        port_override,
+        fresh_session,
+        idle_ttl_sec,
+        startup_timeout,
+        &mut ignored,
+    )
+}
+
+pub fn ensure_session_with_warnings(
+    project_dir: &Path,
+    config: &ProjectConfig,
+    port_override: Option<u16>,
+    fresh_session: bool,
+    idle_ttl_sec: u64,
+    startup_timeout: Duration,
+    warnings: &mut Vec<String>,
+) -> Result<(SessionSummary, Option<ManagedSessionState>, PathBuf), String> {
     let (canon, hash) = project_hash(project_dir)?;
     let rdir = runtime_dir()?;
     let state_path = rdir.join(format!("{hash}.json"));
@@ -973,7 +1027,9 @@ pub fn ensure_session(
     // 1. Explicit --port
     if let Some(port) = port_override {
         if !probe_nrepl(port, Duration::from_secs(2)) {
-            return Err(format!("nREPL on explicit port {port} is not reachable"));
+            return Err(format!(
+                "nREPL on explicit port {port} is not reachable\nHint: omit `--port` to use the managed project daemon, or check `cljember repl list-sessions`."
+            ));
         }
         return Ok((
             SessionSummary {
@@ -1041,7 +1097,10 @@ pub fn ensure_session(
             ));
         }
         ManagedStatus::Booting(st) => (None, st, false),
-        ManagedStatus::Absent => {
+        ManagedStatus::Absent(reason) => {
+            if let Some(w) = reason {
+                warnings.push(w);
+            }
             let (child, st) = spawn_daemon(
                 &canon,
                 &hash,
@@ -1182,7 +1241,7 @@ pub fn warm_up(
             ("reused", st)
         }
         ManagedStatus::Booting(st) => ("booting", st),
-        ManagedStatus::Absent => {
+        ManagedStatus::Absent(_) => {
             // The detached daemon (setsid) outlives this process; dropping `Child` neither
             // kills nor waits for it.
             let (_child, st) = spawn_daemon(

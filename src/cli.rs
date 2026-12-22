@@ -14,13 +14,67 @@ use crate::daemon::{list_sessions, stop_session, warm_up};
 use crate::deps_edn::{ProjectConfig, resolve_default_project_dir, resolve_project_config};
 use crate::runner::{
     EvalOptions, EvalReport, RunChangedOptions, RunChangedReport, RunNamespacesOptions, TestScope,
-    execute_eval, execute_run_changed, execute_run_namespaces,
+    execute_eval, execute_run_changed, execute_run_namespaces, group_vars_by_ns,
+    validate_namespace_list,
 };
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_SYNTAX: i32 = 252;
 pub const EXIT_TARGET_ERROR: i32 = 254;
 pub const EXIT_HOST_ERROR: i32 = 255;
+
+const TOP_AFTER_HELP: &str = "\
+Examples:
+  cljember code slice --query \"validate :schema\" --output text
+  cljember repl eval-code --code '(+ 1 2)' --output table
+  cljember test run-changed --output table
+  cljember test run-namespaces --namespaces my.app-test --output table
+
+Exit codes:
+  0    Success (all requested checks/evaluations passed)
+  252  CLI syntax or argument validation error
+  254  Target Clojure error (test failure, compile/eval error, lint error, or no slice match)
+  255  Host or environment error (missing deps.edn, unreachable port, daemon spawn failure)
+
+Environment variables:
+  XDG_RUNTIME_DIR           Private runtime directory for managed nREPL state, logs, and caches
+  CLJEMBER_FAST_BOOT=1      Enable C1-only JIT (-J-XX:TieredStopAtLevel=1) for faster cold boot
+  CLJEMBER_ALLOW_COLD_TEST=1 Allow cold Clojure test commands through `agent hook-pre-bash`
+  NO_COLOR                  Strip ANSI color codes from output when non-empty";
+
+const SLICE_AFTER_HELP: &str = "\
+Examples:
+  cljember code slice --query \"parse :kw\" --output text
+  cljember code slice --symbols 'my.app/handle' --output text
+  cljember code slice --ns my.app --aliases test,dev --output text";
+
+const RUN_CHANGED_AFTER_HELP: &str = "\
+Examples:
+  cljember test run-changed --output table
+  cljember test run-changed --paths src/my/app.clj --no-lint --output table
+  cljember test run-changed --scope affected --aliases test,dev --output table";
+
+const RUN_NAMESPACES_AFTER_HELP: &str = "\
+Examples:
+  cljember test run-namespaces --namespaces my.app-test --output table
+  cljember test run-namespaces --vars my.app-test/smoke-test --output table
+  cljember test run-namespaces --all --exclude-namespaces my.slow-test --output table";
+
+const EVAL_CODE_AFTER_HELP: &str = "\
+Examples:
+  cljember repl eval-code --code '(+ 1 2)' --output table
+  cljember repl eval-code --ns my.app --code '(run-check)' --full-trace --output table
+  cljember repl eval-code --code file:///dev/stdin --output json";
+
+const WARM_UP_AFTER_HELP: &str = "\
+Examples:
+  cljember repl warm-up --context
+  cljember repl warm-up --wait --aliases test,dev --output table";
+
+const INIT_CONFIG_AFTER_HELP: &str = "\
+Examples:
+  cljember agent init-config --target claude --output table
+  cljember agent init-config --target codex --output text";
 
 #[derive(Copy, Clone, Debug, ValueEnum, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -46,18 +100,69 @@ pub enum ScopeArg {
     Direct,
 }
 
+/// Shared `--project-dir` and comma/space-delimited `--aliases` options across subcommands.
+#[derive(Debug, Clone, Args)]
+pub struct ProjectAliasesArgs {
+    /// Project root directory containing `deps.edn` (walks up from `.` when omitted)
+    #[arg(long, default_value = ".")]
+    pub project_dir: PathBuf,
+
+    /// `deps.edn` alias names to activate (comma-separated or space-separated, e.g. `test,dev`)
+    #[arg(long, num_args = 1.., value_delimiter = ',')]
+    pub aliases: Vec<String>,
+}
+
+/// Shared warm nREPL session connection and lifecycle options.
+#[derive(Debug, Clone, Args)]
+pub struct SessionConnectArgs {
+    /// Discard any existing managed warm JVM and start a fresh background nREPL daemon
+    #[arg(long, default_value_t = false, overrides_with = "no_fresh_session")]
+    pub fresh_session: bool,
+
+    /// Reuse an existing warm nREPL session when available
+    #[arg(long, default_value_t = false, hide = true)]
+    pub no_fresh_session: bool,
+
+    /// Connect to an explicit external nREPL TCP port instead of the managed daemon
+    #[arg(long)]
+    pub port: Option<u16>,
+
+    /// Idle timeout in seconds before a newly spawned managed nREPL daemon exits automatically
+    #[arg(long, default_value_t = 1800)]
+    pub idle_ttl_sec: u64,
+}
+
+/// Shared Clojure print and output capture bounds.
+#[derive(Debug, Clone, Args)]
+pub struct PrintLimitArgs {
+    /// Maximum elements printed per sequential Clojure collection (`*print-length*`)
+    #[arg(long, default_value_t = 25)]
+    pub max_length: u64,
+
+    /// Maximum nesting depth printed for Clojure values (`*print-level*`)
+    #[arg(long, default_value_t = 7)]
+    pub max_depth: u64,
+
+    /// Maximum UTF-8 bytes captured per evaluation stream or test namespace report
+    #[arg(long, default_value_t = 16384)]
+    pub max_bytes: usize,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "cljember",
     version,
     about = "Zero-config warm nREPL and changed-namespace test verification CLI for Clojure coding agents",
+    after_help = TOP_AFTER_HELP,
     subcommand_required = true,
     arg_required_else_help = true
 )]
 pub struct Cli {
+    /// Output format (`json`, `table`, or `text`)
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Json)]
     pub output: OutputFormat,
 
+    /// Enable verbose diagnostic mode
     #[arg(
         long,
         global = true,
@@ -66,6 +171,7 @@ pub struct Cli {
     )]
     pub debug: bool,
 
+    /// Disable verbose diagnostic mode
     #[arg(long, global = true, default_value_t = false, hide = true)]
     pub no_debug: bool,
 
@@ -113,6 +219,7 @@ pub enum TopCommand {
 #[derive(Debug, Subcommand)]
 pub enum CodeSubcommand {
     /// Seed defs by --query/--symbols/--ns + call graph + `:kw` flow + line-numbered sources + tests
+    #[command(after_help = SLICE_AFTER_HELP)]
     Slice(SliceArgs),
 }
 
@@ -134,9 +241,11 @@ pub struct SliceArgs {
     #[arg(long, default_value_t = DEFAULT_SLICE_DEPTH)]
     pub depth: usize,
 
+    /// Maximum seed definitions returned before callee expansion
     #[arg(long, default_value_t = DEFAULT_SLICE_MAX_DEFS)]
     pub max_defs: usize,
 
+    /// Total UTF-8 byte budget for the rendered slice output
     #[arg(long, default_value_t = DEFAULT_SLICE_MAX_BYTES)]
     pub max_bytes: usize,
 
@@ -144,64 +253,50 @@ pub struct SliceArgs {
     #[arg(long, default_value_t = false)]
     pub no_tests: bool,
 
-    #[arg(long, default_value = ".")]
-    pub project_dir: PathBuf,
-
-    #[arg(long, num_args = 1..)]
-    pub aliases: Vec<String>,
+    #[command(flatten)]
+    pub project: ProjectAliasesArgs,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum TestSubcommand {
     /// Reload changed namespaces and reverse dependents, run affected deftest namespaces and clj-kondo
+    #[command(after_help = RUN_CHANGED_AFTER_HELP)]
     RunChanged(RunChangedArgs),
     /// Reload and run explicit test namespaces in the warm project nREPL
+    #[command(after_help = RUN_NAMESPACES_AFTER_HELP)]
     RunNamespaces(RunNamespacesArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct RunChangedArgs {
-    #[arg(long, default_value = ".")]
-    pub project_dir: PathBuf,
+    #[command(flatten)]
+    pub project: ProjectAliasesArgs,
 
+    /// Explicit file or directory paths to treat as changed instead of querying `git status`
     #[arg(long, num_args = 1.., value_delimiter = ',')]
     pub paths: Vec<String>,
 
-    #[arg(long, num_args = 1.., value_delimiter = ',')]
-    pub aliases: Vec<String>,
-
+    /// Test namespaces to skip during verification (comma-separated or space-separated)
     #[arg(long, num_args = 1.., value_delimiter = ',')]
     pub exclude_namespaces: Vec<String>,
 
+    /// Run `clj-kondo` on changed Clojure files when installed
     #[arg(long, default_value_t = true, overrides_with = "no_lint")]
     pub lint: bool,
 
+    /// Skip `clj-kondo` linting
     #[arg(long, default_value_t = false)]
     pub no_lint: bool,
 
-    #[arg(long, default_value_t = false, overrides_with = "no_fresh_session")]
-    pub fresh_session: bool,
+    #[command(flatten)]
+    pub session: SessionConnectArgs,
 
-    #[arg(long, default_value_t = false, hide = true)]
-    pub no_fresh_session: bool,
-
-    #[arg(long)]
-    pub port: Option<u16>,
-
-    #[arg(long, default_value_t = 1800)]
-    pub idle_ttl_sec: u64,
-
+    /// Per-namespace test execution and lint timeout in milliseconds
     #[arg(long, default_value_t = 60000)]
     pub timeout_ms: u64,
 
-    #[arg(long, default_value_t = 25)]
-    pub max_length: u64,
-
-    #[arg(long, default_value_t = 7)]
-    pub max_depth: u64,
-
-    #[arg(long, default_value_t = 16384)]
-    pub max_bytes: usize,
+    #[command(flatten)]
+    pub limits: PrintLimitArgs,
 
     /// Which affected test namespaces to run
     #[arg(long, value_enum, default_value_t = ScopeArg::Smart)]
@@ -218,6 +313,7 @@ pub struct RunChangedArgs {
 
 #[derive(Debug, Args)]
 pub struct RunNamespacesArgs {
+    /// Test namespaces to run (comma-separated or space-separated)
     #[arg(
         long,
         required_unless_present_any = ["vars", "all"],
@@ -238,39 +334,22 @@ pub struct RunNamespacesArgs {
     #[arg(long, num_args = 1.., value_delimiter = ',')]
     pub vars: Vec<String>,
 
-    #[arg(long, default_value = ".")]
-    pub project_dir: PathBuf,
-
-    #[arg(long, num_args = 1..)]
-    pub aliases: Vec<String>,
+    #[command(flatten)]
+    pub project: ProjectAliasesArgs,
 
     /// Force `:reload` of the target namespaces and their project dependencies in dependency order
     #[arg(long, default_value_t = false)]
     pub force_reload: bool,
 
-    #[arg(long, default_value_t = false, overrides_with = "no_fresh_session")]
-    pub fresh_session: bool,
+    #[command(flatten)]
+    pub session: SessionConnectArgs,
 
-    #[arg(long, default_value_t = false, hide = true)]
-    pub no_fresh_session: bool,
-
-    #[arg(long)]
-    pub port: Option<u16>,
-
-    #[arg(long, default_value_t = 1800)]
-    pub idle_ttl_sec: u64,
-
+    /// Per-namespace test execution and nREPL request timeout in milliseconds
     #[arg(long, default_value_t = 60000)]
     pub timeout_ms: u64,
 
-    #[arg(long, default_value_t = 25)]
-    pub max_length: u64,
-
-    #[arg(long, default_value_t = 7)]
-    pub max_depth: u64,
-
-    #[arg(long, default_value_t = 16384)]
-    pub max_bytes: usize,
+    #[command(flatten)]
+    pub limits: PrintLimitArgs,
 
     /// Print full untrimmed stack traces instead of trimming to project frames
     #[arg(long, default_value_t = false)]
@@ -280,23 +359,23 @@ pub struct RunNamespacesArgs {
 #[derive(Debug, Subcommand)]
 pub enum ReplSubcommand {
     /// Evaluate Clojure code in the warm project nREPL with bounded output
+    #[command(after_help = EVAL_CODE_AFTER_HELP)]
     EvalCode(EvalCodeArgs),
     /// List active managed nREPL sessions
     ListSessions,
     /// Stop the managed background nREPL daemon for a project
     StopSession(StopSessionArgs),
     /// Start the managed nREPL daemon in the background and return immediately (SessionStart hook)
+    #[command(after_help = WARM_UP_AFTER_HELP)]
     WarmUp(WarmUpArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct WarmUpArgs {
-    #[arg(long, default_value = ".")]
-    pub project_dir: PathBuf,
+    #[command(flatten)]
+    pub project: ProjectAliasesArgs,
 
-    #[arg(long, num_args = 1..)]
-    pub aliases: Vec<String>,
-
+    /// Idle timeout in seconds before a newly spawned managed nREPL daemon exits automatically
     #[arg(long, default_value_t = 1800)]
     pub idle_ttl_sec: u64,
 
@@ -328,38 +407,22 @@ pub struct EvalCodeArgs {
     #[arg(long, required = true, allow_hyphen_values = true)]
     pub code: String,
 
+    /// Clojure namespace in which to evaluate `--code` (defaults to `user`)
     #[arg(long)]
     pub ns: Option<String>,
 
-    #[arg(long, default_value = ".")]
-    pub project_dir: PathBuf,
+    #[command(flatten)]
+    pub project: ProjectAliasesArgs,
 
-    #[arg(long, num_args = 1..)]
-    pub aliases: Vec<String>,
+    #[command(flatten)]
+    pub session: SessionConnectArgs,
 
-    #[arg(long, default_value_t = false, overrides_with = "no_fresh_session")]
-    pub fresh_session: bool,
-
-    #[arg(long, default_value_t = false, hide = true)]
-    pub no_fresh_session: bool,
-
-    #[arg(long)]
-    pub port: Option<u16>,
-
-    #[arg(long, default_value_t = 1800)]
-    pub idle_ttl_sec: u64,
-
+    /// nREPL evaluation timeout in milliseconds
     #[arg(long, default_value_t = 30000)]
     pub timeout_ms: u64,
 
-    #[arg(long, default_value_t = 25)]
-    pub max_length: u64,
-
-    #[arg(long, default_value_t = 7)]
-    pub max_depth: u64,
-
-    #[arg(long, default_value_t = 16384)]
-    pub max_bytes: usize,
+    #[command(flatten)]
+    pub limits: PrintLimitArgs,
 
     /// Print full untrimmed stack traces instead of trimming to project frames
     #[arg(long, default_value_t = false)]
@@ -368,6 +431,7 @@ pub struct EvalCodeArgs {
 
 #[derive(Debug, Args)]
 pub struct StopSessionArgs {
+    /// Project root directory whose managed nREPL daemon should be stopped
     #[arg(long, default_value = ".")]
     pub project_dir: PathBuf,
 }
@@ -375,6 +439,7 @@ pub struct StopSessionArgs {
 #[derive(Debug, Subcommand)]
 pub enum AgentSubcommand {
     /// Emit concise 0-MCP-token CLI instructions for Claude Code, Codex, or Gemini CLI
+    #[command(after_help = INIT_CONFIG_AFTER_HELP)]
     InitConfig(InitConfigArgs),
     /// Claude Code PreToolUse(Bash) hook: redirect cold `clojure -M:test` runners to warm cljember
     HookPreBash,
@@ -384,9 +449,11 @@ pub enum AgentSubcommand {
 
 #[derive(Debug, Args)]
 pub struct InitConfigArgs {
+    /// Coding agent target (`claude`, `codex`, or `gemini`)
     #[arg(long, value_enum, default_value_t = AgentTarget::Claude)]
     pub target: AgentTarget,
 
+    /// Project root directory containing `deps.edn`
     #[arg(long, default_value = ".")]
     pub project_dir: PathBuf,
 }
@@ -406,6 +473,9 @@ struct InitConfigReport {
     target: String,
     recommended_file: String,
     instructions: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claude_hooks: Option<serde_json::Value>,
+    /// Deprecated backward-compatible alias for `ClaudeHooks` (includes SessionStart, PreToolUse, and PostToolUse).
     #[serde(skip_serializing_if = "Option::is_none")]
     session_start_hook: Option<serde_json::Value>,
 }
@@ -456,17 +526,17 @@ pub fn run(cli: Cli) -> i32 {
 fn resolve_project_dirs(command: &mut TopCommand) {
     let dir = match command {
         TopCommand::Test { subcommand } => match subcommand {
-            TestSubcommand::RunChanged(a) => &mut a.project_dir,
-            TestSubcommand::RunNamespaces(a) => &mut a.project_dir,
+            TestSubcommand::RunChanged(a) => &mut a.project.project_dir,
+            TestSubcommand::RunNamespaces(a) => &mut a.project.project_dir,
         },
         TopCommand::Repl { subcommand } => match subcommand {
-            ReplSubcommand::EvalCode(a) => &mut a.project_dir,
+            ReplSubcommand::EvalCode(a) => &mut a.project.project_dir,
             ReplSubcommand::StopSession(a) => &mut a.project_dir,
-            ReplSubcommand::WarmUp(a) => &mut a.project_dir,
+            ReplSubcommand::WarmUp(a) => &mut a.project.project_dir,
             ReplSubcommand::ListSessions => return,
         },
         TopCommand::Code { subcommand } => match subcommand {
-            CodeSubcommand::Slice(a) => &mut a.project_dir,
+            CodeSubcommand::Slice(a) => &mut a.project.project_dir,
         },
         TopCommand::Agent { subcommand } => match subcommand {
             AgentSubcommand::InitConfig(a) => &mut a.project_dir,
@@ -496,19 +566,21 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
     match cli.command {
         TopCommand::Test { subcommand } => match subcommand {
             TestSubcommand::RunChanged(args) => {
+                validate_namespace_list(&args.exclude_namespaces, "--exclude-namespaces")
+                    .map_err(|e| (EXIT_SYNTAX, e))?;
                 let report = execute_run_changed(&RunChangedOptions {
-                    project_dir: args.project_dir,
+                    project_dir: args.project.project_dir,
                     explicit_paths: args.paths,
-                    explicit_aliases: args.aliases,
+                    explicit_aliases: args.project.aliases,
                     exclude_namespaces: args.exclude_namespaces,
                     run_lint: args.lint && !args.no_lint,
-                    fresh_session: args.fresh_session && !args.no_fresh_session,
-                    port_override: args.port,
-                    idle_ttl_sec: args.idle_ttl_sec,
+                    fresh_session: args.session.fresh_session && !args.session.no_fresh_session,
+                    port_override: args.session.port,
+                    idle_ttl_sec: args.session.idle_ttl_sec,
                     timeout_ms: args.timeout_ms,
-                    max_length: args.max_length,
-                    max_depth: args.max_depth,
-                    max_bytes: args.max_bytes,
+                    max_length: args.limits.max_length,
+                    max_depth: args.limits.max_depth,
+                    max_bytes: args.limits.max_bytes,
                     scope: match args.scope {
                         ScopeArg::Smart => TestScope::Smart,
                         ScopeArg::Affected => TestScope::Affected,
@@ -527,21 +599,26 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
                 })
             }
             TestSubcommand::RunNamespaces(args) => {
+                validate_namespace_list(&args.namespaces, "--namespaces")
+                    .map_err(|e| (EXIT_SYNTAX, e))?;
+                validate_namespace_list(&args.exclude_namespaces, "--exclude-namespaces")
+                    .map_err(|e| (EXIT_SYNTAX, e))?;
+                group_vars_by_ns(&args.vars).map_err(|e| (EXIT_SYNTAX, e))?;
                 let report = execute_run_namespaces(&RunNamespacesOptions {
-                    project_dir: args.project_dir,
+                    project_dir: args.project.project_dir,
                     namespaces: args.namespaces,
                     vars: args.vars,
                     all: args.all,
                     exclude_namespaces: args.exclude_namespaces,
-                    explicit_aliases: args.aliases,
+                    explicit_aliases: args.project.aliases,
                     force_reload: args.force_reload,
-                    fresh_session: args.fresh_session && !args.no_fresh_session,
-                    port_override: args.port,
-                    idle_ttl_sec: args.idle_ttl_sec,
+                    fresh_session: args.session.fresh_session && !args.session.no_fresh_session,
+                    port_override: args.session.port,
+                    idle_ttl_sec: args.session.idle_ttl_sec,
                     timeout_ms: args.timeout_ms,
-                    max_length: args.max_length,
-                    max_depth: args.max_depth,
-                    max_bytes: args.max_bytes,
+                    max_length: args.limits.max_length,
+                    max_depth: args.limits.max_depth,
+                    max_bytes: args.limits.max_bytes,
                     strip_ansi,
                     full_trace: args.full_trace,
                 })
@@ -556,20 +633,25 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
         },
         TopCommand::Repl { subcommand } => match subcommand {
             ReplSubcommand::EvalCode(args) => {
+                if let Some(ns) = &args.ns {
+                    validate_namespace_list(std::slice::from_ref(ns), "--ns")
+                        .map_err(|e| (EXIT_SYNTAX, e))?;
+                }
                 let code = resolve_file_param(&args.code).map_err(|e| (EXIT_SYNTAX, e))?;
                 let report = execute_eval(&EvalOptions {
-                    project_dir: args.project_dir,
+                    project_dir: args.project.project_dir,
                     code,
                     ns: args.ns,
-                    explicit_aliases: args.aliases,
-                    fresh_session: args.fresh_session && !args.no_fresh_session,
-                    port_override: args.port,
-                    idle_ttl_sec: args.idle_ttl_sec,
+                    explicit_aliases: args.project.aliases,
+                    fresh_session: args.session.fresh_session && !args.session.no_fresh_session,
+                    port_override: args.session.port,
+                    idle_ttl_sec: args.session.idle_ttl_sec,
                     timeout_ms: args.timeout_ms,
-                    max_length: args.max_length,
-                    max_depth: args.max_depth,
-                    max_bytes: args.max_bytes,
+                    max_length: args.limits.max_length,
+                    max_depth: args.limits.max_depth,
+                    max_bytes: args.limits.max_bytes,
                     strip_ansi,
+                    full_trace: args.full_trace,
                 })
                 .map_err(|e| (EXIT_HOST_ERROR, e))?;
                 print_eval(&report, output);
@@ -625,13 +707,13 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
                 Ok(EXIT_OK)
             }
             ReplSubcommand::WarmUp(args) if args.context => {
-                let cfg = code_config(&args.project_dir, &args.aliases)?;
+                let cfg = code_config(&args.project.project_dir, &args.project.aliases)?;
                 // Build the map while the daemon spawns (hub scan + fork) on another thread.
                 // Reserve room for the one-line nREPL status appended below.
                 let (map, nrepl) = std::thread::scope(|scope| {
                     let map = scope.spawn(|| {
                         build_repo_context(
-                            &args.project_dir,
+                            &args.project.project_dir,
                             &cfg,
                             args.max_chars.saturating_sub(100),
                         )
@@ -659,10 +741,11 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
                 Ok(EXIT_OK)
             }
             ReplSubcommand::WarmUp(args) => {
-                let cfg = resolve_project_config(&args.project_dir, &args.aliases, &[])
-                    .map_err(|e| (EXIT_HOST_ERROR, e))?;
+                let cfg =
+                    resolve_project_config(&args.project.project_dir, &args.project.aliases, &[])
+                        .map_err(|e| (EXIT_HOST_ERROR, e))?;
                 let report = warm_up(
-                    &args.project_dir,
+                    &args.project.project_dir,
                     &cfg,
                     args.idle_ttl_sec,
                     args.wait,
@@ -705,9 +788,9 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
                         "code slice needs at least one of --query, --symbols, or --ns".to_string(),
                     ));
                 }
-                let cfg = code_config(&args.project_dir, &args.aliases)?;
+                let cfg = code_config(&args.project.project_dir, &args.project.aliases)?;
                 let report = code_slice(
-                    &args.project_dir,
+                    &args.project.project_dir,
                     &cfg,
                     &SliceOptions {
                         query: args.query,
@@ -746,7 +829,7 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
                     "# Clojure Workflow (`cljember`)\n\n{}",
                     crate::code_intel::AGENT_WORKFLOW
                 );
-                let session_start_hook = (args.target == AgentTarget::Claude).then(|| {
+                let claude_hooks = (args.target == AgentTarget::Claude).then(|| {
                     serde_json::json!({
                         "hooks": {
                             "SessionStart": [{
@@ -772,12 +855,14 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
                         }
                     })
                 });
+                let session_start_hook = claude_hooks.clone();
 
                 let report = InitConfigReport {
                     status: "OK".to_string(),
                     target: target_name.to_string(),
                     recommended_file: rec_file.to_string(),
                     instructions,
+                    claude_hooks,
                     session_start_hook,
                 };
                 match output {
@@ -786,7 +871,7 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
                     }
                     OutputFormat::Table | OutputFormat::Text => {
                         print!("{}", report.instructions);
-                        if let Some(hook) = &report.session_start_hook {
+                        if let Some(hook) = &report.claude_hooks {
                             println!(
                                 "\n# Claude Code hooks (merge into .claude/settings.json)\n\n```json\n{}\n```",
                                 serde_json::to_string_pretty(hook).unwrap()
@@ -825,9 +910,9 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
 
 /// One-line warm nREPL status for `warm-up --context`.
 fn warm_up_status_line(args: &WarmUpArgs, cfg: &ProjectConfig) -> String {
-    if args.project_dir.join("deps.edn").is_file() {
+    if args.project.project_dir.join("deps.edn").is_file() {
         match warm_up(
-            &args.project_dir,
+            &args.project.project_dir,
             cfg,
             args.idle_ttl_sec,
             args.wait,
@@ -1033,7 +1118,8 @@ pub fn evaluate_pre_bash_hook(stdin_json: &str) -> Option<String> {
     let replacement = detect_cold_clojure_test_replacement(command)?;
     let reason = format!(
         "Cold Clojure JVM run blocked: cljember already manages a warm nREPL for this repo. \
-Run {replacement} instead (warm nREPL, no JVM startup)."
+Run {replacement} instead (warm nREPL, no JVM startup). \
+If a cold JVM is strictly required, prefix with CLJEMBER_ALLOW_COLD_TEST=1."
     );
     Some(
         serde_json::json!({

@@ -551,7 +551,10 @@ pub fn resolve_project_config(
 ) -> Result<ProjectConfig, String> {
     let deps_path = project_dir.join("deps.edn");
     if !deps_path.is_file() {
-        return Err(format!("deps.edn not found in {}", project_dir.display()));
+        return Err(format!(
+            "deps.edn not found in {}\nHint: pass `--project-dir <path-to-clojure-repo>` or `cd` into a directory containing `deps.edn`.",
+            project_dir.display()
+        ));
     }
     let deps_src = fs::read_to_string(&deps_path)
         .map_err(|e| format!("failed to read {}: {e}", deps_path.display()))?;
@@ -609,13 +612,20 @@ pub fn resolve_project_config(
         })
         .unwrap_or_default();
 
-    if !explicit_aliases.is_empty() {
-        cfg.aliases = explicit_aliases
-            .iter()
-            .map(|a| a.trim_start_matches(':').to_string())
-            .collect();
-    } else if !file_aliases.is_empty() {
-        cfg.aliases = file_aliases;
+    let normalize_aliases = |raw: &[String]| -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        raw.iter()
+            .map(|a| a.trim().trim_start_matches(':').trim().to_string())
+            .filter(|a| !a.is_empty() && seen.insert(a.clone()))
+            .collect()
+    };
+    let explicit_norm = normalize_aliases(explicit_aliases);
+    let file_norm = normalize_aliases(&file_aliases);
+
+    if !explicit_norm.is_empty() {
+        cfg.aliases = explicit_norm;
+    } else if !file_norm.is_empty() {
+        cfg.aliases = file_norm;
     } else {
         let mut chosen: Vec<String> = Vec::new();
 

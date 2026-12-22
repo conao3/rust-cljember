@@ -3709,7 +3709,12 @@ fn pre_bash_hook_blocks_wrapped_cold_runners_and_omits_bypass_hint() {
             .as_str()
             .unwrap();
         assert!(reason.contains(want), "{cmd}: {reason}");
-        assert!(!reason.contains("CLJEMBER_ALLOW_COLD_TEST"), "{reason}");
+        assert!(
+            reason.contains(
+                "If a cold JVM is strictly required, prefix with CLJEMBER_ALLOW_COLD_TEST=1."
+            ),
+            "{reason}"
+        );
         assert!(!reason.contains("bypass"), "{reason}");
     }
     for cmd in [
@@ -7059,5 +7064,744 @@ fn code_slice_bindings_and_libspec() {
             .any(|t| t.name == "redefs-target-test"),
         "with-redefs target var must remain linked to related deftests: {:?}",
         slice_target.tests
+    );
+}
+
+#[test]
+fn cli_aliases_parsing() {
+    use clap::Parser;
+    use cljember::cli::Cli;
+    use std::io::{BufReader, Write};
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    // 1. All 5 subcommands accept both `--aliases test,dev` and `--aliases test dev`.
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["cljember", "code", "slice", "--ns", "demo"], &[]),
+        (&["cljember", "test", "run-changed"], &[]),
+        (
+            &[
+                "cljember",
+                "test",
+                "run-namespaces",
+                "--namespaces",
+                "demo.a-test",
+            ],
+            &[],
+        ),
+        (&["cljember", "repl", "warm-up"], &[]),
+        (&["cljember", "repl", "eval-code"], &["--code", "(+ 1 2)"]),
+    ];
+    for (prefix, suffix) in cases {
+        for alias_args in [
+            vec!["--aliases", "test,dev"],
+            vec!["--aliases", "test", "dev"],
+        ] {
+            let mut argv: Vec<&str> = prefix.to_vec();
+            argv.extend_from_slice(&alias_args);
+            argv.extend_from_slice(suffix);
+            let parsed = Cli::try_parse_from(&argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            let dbg = format!("{parsed:?}");
+            assert!(
+                dbg.contains("aliases: [\"test\", \"dev\"]"),
+                "expected [\"test\", \"dev\"] for {argv:?}, got: {dbg}"
+            );
+        }
+    }
+
+    // 2. Switching `--aliases` on a live managed session emits an alias-mismatch restart warning.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            while let Ok(req) = decode_from_reader(&mut reader) {
+                let op = req.get_str("op").unwrap_or("");
+                let id = req.get_str("id").unwrap_or("").to_string();
+                let resp = match op {
+                    "describe" => bencode_dict(&[
+                        ("id", Value::str_val(&id)),
+                        ("ops", Value::Dict(BTreeMap::new())),
+                        ("status", Value::List(vec![Value::str_val("done")])),
+                    ]),
+                    "clone" => bencode_dict(&[
+                        ("id", Value::str_val(&id)),
+                        ("new-session", Value::str_val("s1")),
+                        ("status", Value::List(vec![Value::str_val("done")])),
+                    ]),
+                    "close" => {
+                        let r = bencode_dict(&[
+                            ("id", Value::str_val(&id)),
+                            ("status", Value::List(vec![Value::str_val("done")])),
+                        ]);
+                        let _ = stream.write_all(&r);
+                        break;
+                    }
+                    "eval" => {
+                        let code = req.get_str("code").unwrap_or("");
+                        if code == "SHUTDOWN_MOCK" {
+                            let r = bencode_dict(&[
+                                ("id", Value::str_val(&id)),
+                                ("status", Value::List(vec![Value::str_val("done")])),
+                            ]);
+                            let _ = stream.write_all(&r);
+                            return;
+                        }
+                        let val = if code.contains("__cljember-preload") {
+                            "\"none\""
+                        } else {
+                            "\"3\""
+                        };
+                        bencode_dict(&[
+                            ("id", Value::str_val(&id)),
+                            ("value", Value::str_val(val)),
+                            ("status", Value::List(vec![Value::str_val("done")])),
+                        ])
+                    }
+                    _ => break,
+                };
+                if stream.write_all(&resp).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let fake_bin = TempDir::new().unwrap();
+    let clj_stub = fake_bin.path().join("clojure");
+    fs::write(
+        &clj_stub,
+        format!("#!/bin/sh\necho \"nREPL server started on port {mock_port}\"\nexec sleep 30\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&clj_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"] :aliases {:test {} :dev {}}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("src/demo/a.clj"), "(ns demo.a)\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    // Trailing commas, `:alias` prefixes, and duplicate entries normalize cleanly without `::`.
+    let norm_cfg = resolve_project_config(
+        root,
+        &[":test".into(), "dev".into(), "".into(), "test".into()],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(norm_cfg.aliases, vec!["test", "dev"]);
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{orig_path}", fake_bin.path().display());
+
+    let out1 = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("PATH", &path_env)
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--aliases",
+            "test",
+            "--code",
+            "(+ 1 2)",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out1.status.code(), Some(0));
+
+    let out2 = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("PATH", &path_env)
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--aliases",
+            "test,dev",
+            "--code",
+            "(+ 1 2)",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(0));
+    let j2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert!(
+        j2["Warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("aliases")),
+        "expected alias-mismatch restart warning: {j2}"
+    );
+
+    let _ = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args([
+            "repl",
+            "stop-session",
+            "--project-dir",
+            root.to_str().unwrap(),
+        ])
+        .output();
+    if let Ok(mut c) = cljember::bencode::NreplClient::connect(mock_port, Duration::from_secs(1)) {
+        let _ = c.eval("SHUTDOWN_MOCK", None, 64);
+    }
+    let _ = server.join();
+}
+
+#[test]
+fn runner_input_guards() {
+    use std::io::{BufReader, Write};
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"] :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/a.clj"),
+        "(ns demo.a)\n(defmulti m identity)\n(defmethod m #?(:clj :k :cljs :js) [x] x)\n(defmethod ext/m :q [x] x)\n(defn boom [] (throw (ex-info \"boom\" {})))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/demo/del.clj"),
+        "(ns demo.del)\n(defn d [] 1)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/a_test.clj"),
+        "(ns demo.a-test (:require [clojure.test :refer [deftest is]] [demo.a :as a]))\n(deftest a-test (is (= 1 1)))\n",
+    )
+    .unwrap();
+
+    // 1. Invalid `--namespaces` with Clojure injection characters must be rejected with exit 252.
+    let bad_ns = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args([
+            "test",
+            "run-namespaces",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--namespaces",
+            "a) (println :x",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad_ns.status.code(),
+        Some(252),
+        "expected exit 252 for invalid --namespaces, got {:?}: stderr={}",
+        bad_ns.status.code(),
+        String::from_utf8_lossy(&bad_ns.stderr)
+    );
+
+    // Set up mock nREPL + fake clojure daemon stub for deterministic reload/eval/test verification.
+    let seen_reload_exprs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_reload_clone = Arc::clone(&seen_reload_exprs);
+    let test_mode: Arc<Mutex<String>> = Arc::new(Mutex::new("ok".to_string()));
+    let test_mode_clone = Arc::clone(&test_mode);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            while let Ok(req) = decode_from_reader(&mut reader) {
+                let op = req.get_str("op").unwrap_or("");
+                let id = req.get_str("id").unwrap_or("").to_string();
+                let resp = match op {
+                    "describe" => bencode_dict(&[
+                        ("id", Value::str_val(&id)),
+                        ("ops", Value::Dict(BTreeMap::new())),
+                        ("status", Value::List(vec![Value::str_val("done")])),
+                    ]),
+                    "clone" => bencode_dict(&[
+                        ("id", Value::str_val(&id)),
+                        ("new-session", Value::str_val("s1")),
+                        ("status", Value::List(vec![Value::str_val("done")])),
+                    ]),
+                    "close" => {
+                        let r = bencode_dict(&[
+                            ("id", Value::str_val(&id)),
+                            ("status", Value::List(vec![Value::str_val("done")])),
+                        ]);
+                        let _ = stream.write_all(&r);
+                        break;
+                    }
+                    "eval" => {
+                        let code = req.get_str("code").unwrap_or("");
+                        if code == "SHUTDOWN_MOCK" {
+                            let r = bencode_dict(&[
+                                ("id", Value::str_val(&id)),
+                                ("status", Value::List(vec![Value::str_val("done")])),
+                            ]);
+                            let _ = stream.write_all(&r);
+                            return;
+                        }
+                        if code.contains("__cljember-preload") {
+                            bencode_dict(&[
+                                ("id", Value::str_val(&id)),
+                                ("value", Value::str_val("\"none\"")),
+                                ("status", Value::List(vec![Value::str_val("done")])),
+                            ])
+                        } else if code.contains("__CLJEMBER_RELOAD_OK__") {
+                            seen_reload_clone.lock().unwrap().push(code.to_string());
+                            bencode_dict(&[
+                                ("id", Value::str_val(&id)),
+                                ("value", Value::str_val("\"__CLJEMBER_RELOAD_OK__\"")),
+                                ("status", Value::List(vec![Value::str_val("done")])),
+                            ])
+                        } else if code.contains("clojure.test/run-tests") {
+                            let mode = test_mode_clone.lock().unwrap().clone();
+                            let val = if mode == "assertion_syntax_text" {
+                                "\"failed\\t1\\t0\\t1\\t0\\nFAIL in (a-test)\\nexpected: (= \\\"ok\\\" \\\"Syntax error: bad input\\\")\""
+                            } else {
+                                "\"ok\\t1\\t1\\t0\\t0\\n\""
+                            };
+                            bencode_dict(&[
+                                ("id", Value::str_val(&id)),
+                                ("value", Value::str_val(val)),
+                                ("status", Value::List(vec![Value::str_val("done")])),
+                            ])
+                        } else if code.contains("THROW_TRACE") {
+                            let trace = "java.lang.RuntimeException: boom\n\tat demo.a$boom.invokeStatic(a.clj:4)\n\tat clojure.lang.AFn.applyToHelper(AFn.java:152)\n\tat nrepl.middleware.interruptible_eval$evaluate.invokeStatic(interruptible_eval.clj:87)";
+                            bencode_dict(&[
+                                ("id", Value::str_val(&id)),
+                                ("ex", Value::str_val(trace)),
+                                (
+                                    "status",
+                                    Value::List(vec![
+                                        Value::str_val("eval-error"),
+                                        Value::str_val("done"),
+                                    ]),
+                                ),
+                            ])
+                        } else {
+                            bencode_dict(&[
+                                ("id", Value::str_val(&id)),
+                                ("value", Value::str_val("\"ok\"")),
+                                ("status", Value::List(vec![Value::str_val("done")])),
+                            ])
+                        }
+                    }
+                    _ => break,
+                };
+                if stream.write_all(&resp).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    let fake_bin = TempDir::new().unwrap();
+    let clj_stub = fake_bin.path().join("clojure");
+    fs::write(
+        &clj_stub,
+        format!("#!/bin/sh\necho \"nREPL server started on port {mock_port}\"\nexec sleep 30\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&clj_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let kondo_args_log = fake_bin.path().join("kondo_args.txt");
+    let kondo_stub = fake_bin.path().join("clj-kondo");
+    fs::write(
+        &kondo_stub,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nif [ \"$CLJEMBER_TEST_KONDO_HANG\" = \"1\" ]; then\n  sleep 30\nfi\necho '{{\"findings\":[]}}'\n",
+            kondo_args_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&kondo_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{orig_path}", fake_bin.path().display());
+
+    // 2. `eval-code` trims non-project stack frames by default and preserves them with `--full-trace`.
+    let eval_trim = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("PATH", &path_env)
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--code",
+            "(THROW_TRACE)",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(eval_trim.status.code(), Some(254));
+    let j_trim: serde_json::Value = serde_json::from_slice(&eval_trim.stdout).unwrap();
+    let ex_trim = j_trim["Exception"].as_str().unwrap_or("");
+    assert!(ex_trim.contains("demo.a$boom"), "{ex_trim}");
+    assert!(
+        !ex_trim.contains("AFn.applyToHelper"),
+        "default eval-code must trim non-project frames: {ex_trim}"
+    );
+
+    let eval_full = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("PATH", &path_env)
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--full-trace",
+            "--code",
+            "(THROW_TRACE)",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(eval_full.status.code(), Some(254));
+    let j_full: serde_json::Value = serde_json::from_slice(&eval_full.stdout).unwrap();
+    let ex_full = j_full["Exception"].as_str().unwrap_or("");
+    assert!(
+        ex_full.contains("AFn.applyToHelper"),
+        "eval-code --full-trace must keep full frames: {ex_full}"
+    );
+
+    // Baseline sync via `--paths src/` (directory expansion!).
+    let dir_sync = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("PATH", &path_env)
+        .args([
+            "test",
+            "run-changed",
+            "--no-lint",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--paths",
+            "src/",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dir_sync.status.code(), Some(0));
+    let j_dir: serde_json::Value = serde_json::from_slice(&dir_sync.stdout).unwrap();
+    let changed = j_dir["ChangedFiles"].as_array().unwrap();
+    assert!(
+        changed.iter().any(|v| v == "src/demo/a.clj")
+            && changed.iter().any(|v| v == "src/demo/del.clj"),
+        "--paths src/ must expand .clj/.cljc files under src/: {j_dir}"
+    );
+
+    // 3. Remove `defmethod` with reader-conditional dispatch + delete `src/demo/del.clj` + delete
+    //    an unsafe-named file, and run with `--paths src/demo/a.clj,src/demo/del.clj,src/missing.clj`.
+    fs::write(
+        root.join("src/demo/a.clj"),
+        "(ns demo.a)\n(defmulti m identity)\n(defn boom [] 1)\n",
+    )
+    .unwrap();
+    fs::remove_file(root.join("src/demo/del.clj")).unwrap();
+    seen_reload_exprs.lock().unwrap().clear();
+
+    let rm_out = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("PATH", &path_env)
+        .args([
+            "test",
+            "run-changed",
+            "--no-lint",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--paths",
+            "src/demo/a.clj,src/demo/del.clj,src/missing.clj,src/bad) (println 1.clj",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(rm_out.status.code(), Some(0));
+    let j_rm: serde_json::Value = serde_json::from_slice(&rm_out.stdout).unwrap();
+    assert!(
+        j_rm["Warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("src/missing.clj")),
+        "expected warning for non-existent --paths entry absent from snapshot: {j_rm}"
+    );
+    let exprs = seen_reload_exprs.lock().unwrap().join("\n");
+    assert!(
+        exprs.contains("remove-ns 'demo.del"),
+        "non-existent --paths entry present in prior snapshot must be treated as deleted: {exprs}"
+    );
+    assert!(
+        !exprs.contains("println 1"),
+        "unsafe filename stem must never be interpolated into Clojure code: {exprs}"
+    );
+    assert!(
+        exprs.contains(":read-cond :allow")
+            && exprs.contains("remove-method")
+            && exprs.contains("(resolve 'ext/m)"),
+        "remove-method must enable :read-cond :allow and preserve qualified multimethod symbols: {exprs}"
+    );
+
+    // 4. Ordinary assertion failure whose message mentions `"Syntax error"` (`status == "failed"`)
+    //    must STILL advance `file_hashes`.
+    let read_a_hash = || -> String {
+        let dir = runtime.path().join("cljember");
+        let state = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|x| x == "json"))
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+        v["file_hashes"]["src/demo/a.clj"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    let hash_before = read_a_hash();
+    fs::write(
+        root.join("src/demo/a.clj"),
+        "(ns demo.a)\n(defmulti m identity)\n(defn boom [] 2)\n",
+    )
+    .unwrap();
+    *test_mode.lock().unwrap() = "assertion_syntax_text".to_string();
+    let fail_out = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("PATH", &path_env)
+        .args([
+            "test",
+            "run-changed",
+            "--no-lint",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--paths",
+            "src/demo/a.clj",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail_out.status.code(), Some(254));
+    let hash_after = read_a_hash();
+    assert_ne!(
+        hash_after, hash_before,
+        "assertion failure containing 'Syntax error' text must still advance file_hashes"
+    );
+
+    // 5. `run_clj_kondo` prefixes `-`-leading paths with `./` and enforces timeout.
+    fs::write(root.join("-dash.clj"), "(ns dash)\n").unwrap();
+    *test_mode.lock().unwrap() = "ok".to_string();
+    let lint_out = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("PATH", &path_env)
+        .args([
+            "test",
+            "run-changed",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--paths",
+            "./-dash.clj",
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(lint_out.status.code(), Some(0));
+    let logged_args = fs::read_to_string(&kondo_args_log).unwrap_or_default();
+    assert!(
+        logged_args.lines().any(|l| l == "./-dash.clj"),
+        "expected ./-dash.clj passed to clj-kondo, got: {logged_args}"
+    );
+
+    let t0 = Instant::now();
+    let hang_out = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("PATH", &path_env)
+        .env("CLJEMBER_TEST_KONDO_HANG", "1")
+        .args([
+            "test",
+            "run-changed",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--paths",
+            "./-dash.clj",
+            "--timeout-ms",
+            "600",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "hanging clj-kondo was not killed promptly: {:?}",
+        t0.elapsed()
+    );
+    let j_hang: serde_json::Value = serde_json::from_slice(&hang_out.stdout).unwrap();
+    assert_eq!(j_hang["Status"], "LINT_FAILED", "{j_hang}");
+    assert!(
+        j_hang["Lint"]["Findings"][0]["Message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out"),
+        "{j_hang}"
+    );
+
+    let _ = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args([
+            "repl",
+            "stop-session",
+            "--project-dir",
+            root.to_str().unwrap(),
+        ])
+        .output();
+    if let Ok(mut c) = cljember::bencode::NreplClient::connect(mock_port, Duration::from_secs(1)) {
+        let _ = c.eval("SHUTDOWN_MOCK", None, 64);
+    }
+    let _ = server.join();
+}
+
+#[test]
+fn cli_help_and_exit_codes() {
+    use clap::CommandFactory;
+    use cljember::cli::{Cli, evaluate_pre_bash_hook};
+
+    let bin = env!("CARGO_BIN_EXE_cljember");
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+
+    // 1. Invalid `--vars` returns EXIT_SYNTAX (252), even when deps.edn exists.
+    fs::write(root.join("deps.edn"), "{:paths [\"src\"]}\n").unwrap();
+    for bad_var in ["unqualified-test", "demo.a-test/t) (println 1", "/t", "a/"] {
+        let out = Command::new(bin)
+            .args([
+                "test",
+                "run-namespaces",
+                "--project-dir",
+                root.to_str().unwrap(),
+                "--vars",
+                bad_var,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(252),
+            "expected exit 252 for --vars {bad_var:?}, got {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Host errors include a concrete recovery hint.
+    let empty_dir = TempDir::new().unwrap();
+    let no_deps = Command::new(bin)
+        .args([
+            "test",
+            "run-changed",
+            "--project-dir",
+            empty_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(no_deps.status.code(), Some(255));
+    let no_deps_err = String::from_utf8_lossy(&no_deps.stderr);
+    assert!(
+        no_deps_err.contains("deps.edn not found") && no_deps_err.contains("Hint:"),
+        "{no_deps_err}"
+    );
+
+    let dead_port = Command::new(bin)
+        .args([
+            "repl",
+            "eval-code",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--port",
+            "1",
+            "--code",
+            "(+ 1 2)",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dead_port.status.code(), Some(255));
+    let dead_port_err = String::from_utf8_lossy(&dead_port.stderr);
+    assert!(
+        dead_port_err.contains("not reachable") && dead_port_err.contains("Hint:"),
+        "{dead_port_err}"
+    );
+
+    // 3. `evaluate_pre_bash_hook` informs the caller about `CLJEMBER_ALLOW_COLD_TEST=1`.
+    let hook_res = evaluate_pre_bash_hook(
+        &serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "clojure -M:test -m kaocha.runner" }
+        })
+        .to_string(),
+    )
+    .expect("cold test runner must be denied");
+    assert!(
+        hook_res.contains(
+            "If a cold JVM is strictly required, prefix with CLJEMBER_ALLOW_COLD_TEST=1."
+        ),
+        "{hook_res}"
+    );
+
+    // 4. `agent init-config --target claude` exposes `ClaudeHooks` (plus `SessionStartHook`).
+    let init_claude = Command::new(bin)
+        .args(["agent", "init-config", "--target", "claude"])
+        .output()
+        .unwrap();
+    assert!(init_claude.status.success());
+    let jc: serde_json::Value = serde_json::from_slice(&init_claude.stdout).unwrap();
+    assert_eq!(
+        jc["ClaudeHooks"]["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        "cljember repl warm-up --context"
+    );
+    assert_eq!(jc["ClaudeHooks"], jc["SessionStartHook"]);
+
+    // 5. `Cli::command().debug_assert()`, non-empty help on every option, and `after_help`.
+    let cmd = Cli::command();
+    cmd.clone().debug_assert();
+
+    fn check_all_args_have_help(cmd: &clap::Command, path: &str) {
+        for arg in cmd.get_arguments() {
+            let id = arg.get_id().as_str();
+            if matches!(id, "help" | "version") || arg.is_hide_set() {
+                continue;
+            }
+            let help = arg.get_help().map(|h| h.to_string()).unwrap_or_default();
+            assert!(
+                !help.trim().is_empty(),
+                "CLI option `{id}` under `{path}` is missing a help description"
+            );
+        }
+        for sub in cmd.get_subcommands() {
+            let sub_path = format!("{path} {}", sub.get_name());
+            check_all_args_have_help(sub, &sub_path);
+        }
+    }
+    check_all_args_have_help(&cmd, "cljember");
+
+    let top_help = Command::new(bin).arg("--help").output().unwrap();
+    let top_help_str = String::from_utf8_lossy(&top_help.stdout);
+    assert!(
+        top_help_str.contains("Exit codes:") && top_help_str.contains("CLJEMBER_FAST_BOOT"),
+        "expected exit codes and environment variables in top-level --help:\n{top_help_str}"
     );
 }

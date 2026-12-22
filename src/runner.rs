@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -9,11 +10,14 @@ use crate::bencode::NreplClient;
 use crate::code_intel::{FailingTestSnippet, failing_test_snippets, scan_project};
 use crate::daemon::{
     ManagedSessionState, SessionSummary, StoredDef, TreeSyncDiff, current_git_head,
-    diff_workspace_hashes, ensure_session, is_managed_daemon_alive, lock_project_exec,
-    save_state_if_current, should_recycle_on_tree_change, stop_session, touch_activity,
+    diff_workspace_hashes, ensure_session_with_warnings, is_managed_daemon_alive,
+    lock_project_exec, save_state_if_current, should_recycle_on_tree_change, stop_session,
+    touch_activity,
 };
 use crate::deps_edn::{ProjectConfig, resolve_project_config};
-use crate::ns_graph::{AstDiff, DefInfo, ProjectNsGraph, diff_defs, scan_project_graph};
+use crate::ns_graph::{
+    AstDiff, DefInfo, ProjectNsGraph, collect_clj_files, diff_defs, scan_project_graph,
+};
 use crate::planner::{PlanError, plan_reload, topo_sort_subset};
 
 #[derive(Debug, Clone, Serialize)]
@@ -179,6 +183,7 @@ pub struct EvalOptions {
     pub max_depth: u64,
     pub max_bytes: usize,
     pub strip_ansi: bool,
+    pub full_trace: bool,
 }
 
 /// Split affected test namespaces (order preserved) into direct tests — namespaces that are
@@ -213,10 +218,13 @@ pub fn normalize_explicit_paths(project_dir: &Path, paths: &[String]) -> Vec<Str
         std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
     let cwd = std::env::current_dir().ok();
     let fmt_rel = |p: &Path| {
-        p.to_string_lossy()
+        let s = p
+            .to_string_lossy()
             .replace('\\', "/")
             .trim_start_matches("./")
-            .to_string()
+            .trim_end_matches('/')
+            .to_string();
+        if s.is_empty() { ".".to_string() } else { s }
     };
 
     paths
@@ -248,9 +256,91 @@ pub fn normalize_explicit_paths(project_dir: &Path, paths: &[String]) -> Vec<Str
                     }
                 }
             }
-            raw.trim_start_matches("./").replace('\\', "/")
+            let s = raw
+                .trim_start_matches("./")
+                .trim_end_matches('/')
+                .replace('\\', "/");
+            if s.is_empty() { ".".to_string() } else { s }
         })
         .collect()
+}
+
+/// Resolve explicit `--paths` entries relative to `project_dir`:
+/// - Existing directories expand recursively to `.clj` / `.cljc` files underneath (plus any
+///   previously synced files under that directory that were deleted).
+/// - Existing files are added directly to `changed_files`.
+/// - Missing paths present in `state_opt`'s prior `file_hashes` snapshot (or prior existing tree)
+///   are treated as `deleted_files`; missing paths unknown to the snapshot emit a warning.
+fn resolve_explicit_paths(
+    project_dir: &Path,
+    explicit_paths: &[String],
+    state_opt: Option<&ManagedSessionState>,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let normalized = normalize_explicit_paths(project_dir, explicit_paths);
+    let mut changed = Vec::new();
+    let mut deleted = Vec::new();
+    for norm in normalized {
+        let target = if norm == "." {
+            project_dir.to_path_buf()
+        } else {
+            project_dir.join(&norm)
+        };
+        if target.is_dir() {
+            let mut sub = Vec::new();
+            collect_clj_files(&target, &mut sub)?;
+            for p in sub {
+                let rel = p
+                    .strip_prefix(project_dir)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .to_string();
+                changed.push(rel);
+            }
+            if let Some(st) = state_opt {
+                let dir_prefix = if norm == "." {
+                    String::new()
+                } else {
+                    format!("{norm}/")
+                };
+                for prev in st.file_hashes.keys() {
+                    if (dir_prefix.is_empty() || prev.starts_with(&dir_prefix))
+                        && !project_dir.join(prev).exists()
+                    {
+                        deleted.push(prev.clone());
+                    }
+                }
+            }
+        } else if target.is_file() {
+            changed.push(norm);
+        } else {
+            let mut matched_prev = false;
+            if let Some(st) = state_opt {
+                if st.file_hashes.contains_key(&norm) {
+                    deleted.push(norm.clone());
+                    matched_prev = true;
+                } else {
+                    let prefix = format!("{norm}/");
+                    for prev in st.file_hashes.keys() {
+                        if prev.starts_with(&prefix) {
+                            deleted.push(prev.clone());
+                            matched_prev = true;
+                        }
+                    }
+                }
+            }
+            if !matched_prev {
+                warnings.push(format!("Explicit --paths entry `{norm}` does not exist."));
+            }
+        }
+    }
+    changed.sort();
+    changed.dedup();
+    deleted.sort();
+    deleted.dedup();
+    Ok((changed, deleted))
 }
 
 pub fn detect_git_changed_files(project_dir: &Path) -> Result<(Vec<String>, Vec<String>), String> {
@@ -261,8 +351,8 @@ pub fn detect_git_changed_files(project_dir: &Path) -> Result<(Vec<String>, Vec<
         .map_err(|e| format!("failed to run git rev-parse --show-prefix: {e}"))?;
     if !prefix_out.status.success() {
         return Err(format!(
-            "git rev-parse --show-prefix failed: {}",
-            String::from_utf8_lossy(&prefix_out.stderr)
+            "git rev-parse --show-prefix failed: {}\nHint: pass `--paths src,test` or run `cljember test run-namespaces --all` when working outside a Git repository.",
+            String::from_utf8_lossy(&prefix_out.stderr).trim()
         ));
     }
     let prefix = String::from_utf8_lossy(&prefix_out.stdout)
@@ -339,6 +429,14 @@ struct KondoFinding {
 }
 
 pub fn run_clj_kondo(project_dir: &Path, files: &[String]) -> Option<LintResult> {
+    run_clj_kondo_with_timeout(project_dir, files, Duration::from_secs(30))
+}
+
+pub fn run_clj_kondo_with_timeout(
+    project_dir: &Path,
+    files: &[String],
+    timeout: Duration,
+) -> Option<LintResult> {
     if files.is_empty() {
         return Some(LintResult {
             status: "ok".to_string(),
@@ -353,11 +451,24 @@ pub fn run_clj_kondo(project_dir: &Path, files: &[String]) -> Option<LintResult>
     cmd.current_dir(project_dir)
         .arg("--config")
         .arg("{:output {:format :json}}")
-        .arg("--lint");
+        .arg("--lint")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for f in files {
-        cmd.arg(f);
+        if f.starts_with('-') {
+            cmd.arg(format!("./{f}"));
+        } else {
+            cmd.arg(f);
+        }
     }
-    let Ok(out) = cmd.output() else {
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let Ok(mut child) = cmd.spawn() else {
         return Some(LintResult {
             status: "skip".to_string(),
             duration_ms: t0.elapsed().as_millis() as u64,
@@ -366,8 +477,67 @@ pub fn run_clj_kondo(project_dir: &Path, files: &[String]) -> Option<LintResult>
             findings: Vec::new(),
         });
     };
+    let pid = child.id();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe.take() {
+            let _ = std::io::Read::read_to_end(&mut r, &mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe.take() {
+            let _ = std::io::Read::read_to_end(&mut r, &mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let timed_out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break false,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    unsafe {
+                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break true;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                break true;
+            }
+        }
+    };
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
     let duration_ms = t0.elapsed().as_millis() as u64;
-    let parsed: KondoJson = match serde_json::from_slice(&out.stdout) {
+    if timed_out {
+        return Some(LintResult {
+            status: "failed".to_string(),
+            duration_ms,
+            errors: 1,
+            warnings: 0,
+            findings: vec![LintFinding {
+                file: String::new(),
+                row: 0,
+                col: 0,
+                level: "error".to_string(),
+                message: format!("clj-kondo timed out after {} ms", timeout.as_millis()),
+            }],
+        });
+    }
+    let parsed: KondoJson = match serde_json::from_slice(&stdout_bytes) {
         Ok(p) => p,
         Err(_) => {
             return Some(LintResult {
@@ -380,7 +550,7 @@ pub fn run_clj_kondo(project_dir: &Path, files: &[String]) -> Option<LintResult>
                     row: 0,
                     col: 0,
                     level: "error".to_string(),
-                    message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    message: String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
                 }],
             });
         }
@@ -425,6 +595,7 @@ struct EvalSession {
     session: SessionSummary,
     state: Option<ManagedSessionState>,
     client: NreplClient,
+    project_namespaces: BTreeSet<String>,
     reloaded: Vec<String>,
     /// Compile/load error from reloading stale namespaces (the sync is then not recorded).
     sync_error: Option<String>,
@@ -497,10 +668,15 @@ fn open_eval_session(
             let _ = save_state_if_current(project_dir, &state_path, st);
         }
     }
+    let project_namespaces = graph
+        .as_ref()
+        .map(|g| g.all_namespaces.clone())
+        .unwrap_or_default();
     Ok(EvalSession {
         session,
         state,
         client,
+        project_namespaces,
         reloaded,
         sync_error,
         warnings,
@@ -608,9 +784,7 @@ pub fn is_load_error_text(text: &str) -> bool {
 }
 
 fn has_load_error(results: &[TestNsResult]) -> bool {
-    results
-        .iter()
-        .any(|r| r.status != "ok" && is_load_error_text(&r.output))
+    results.iter().any(|r| r.status == "exception")
 }
 
 /// Managed warm JVMs (never external or `.nrepl-port` sessions, never one just cold-started)
@@ -675,6 +849,8 @@ pub fn execute_eval(opts: &EvalOptions) -> Result<EvalReport, String> {
     Ok(report)
 }
 
+const EVAL_EX_PREFIX: &str = "__CLJEMBER_EX__\n";
+
 fn execute_eval_once(opts: &EvalOptions) -> Result<EvalReport, String> {
     let t0 = Instant::now();
     let _exec_lock = if opts.port_override.is_none() {
@@ -686,6 +862,7 @@ fn execute_eval_once(opts: &EvalOptions) -> Result<EvalReport, String> {
         session,
         state: state_opt,
         mut client,
+        project_namespaces,
         reloaded,
         sync_error,
         warnings,
@@ -698,17 +875,23 @@ fn execute_eval_once(opts: &EvalOptions) -> Result<EvalReport, String> {
         opts.timeout_ms,
         opts.max_bytes,
     )?;
+    let postprocess_trace = |raw: String| -> String {
+        let mut s = if opts.strip_ansi {
+            strip_ansi(&raw)
+        } else {
+            raw
+        };
+        if !opts.full_trace {
+            s = trim_stack_traces(&s, &project_namespaces);
+        }
+        s
+    };
     if let Some(err) = sync_error {
         if let Some(st) = &state_opt
             && is_managed_daemon_alive(st)
         {
             touch_activity(&st.touch_path);
         }
-        let err = if opts.strip_ansi {
-            strip_ansi(&err)
-        } else {
-            err
-        };
         return Ok(EvalReport {
             status: "COMPILE_ERROR".to_string(),
             session,
@@ -716,7 +899,7 @@ fn execute_eval_once(opts: &EvalOptions) -> Result<EvalReport, String> {
             values: Vec::new(),
             stdout: String::new(),
             stderr: String::new(),
-            exception: Some(err),
+            exception: Some(postprocess_trace(err)),
             truncated: false,
             reloaded_namespaces: reloaded,
             warnings,
@@ -725,14 +908,23 @@ fn execute_eval_once(opts: &EvalOptions) -> Result<EvalReport, String> {
     }
     let code_lit = serde_json::to_string(&opts.code)
         .map_err(|e| format!("failed to encode Clojure code string: {e}"))?;
+    let ex_prefix_lit = serde_json::to_string(EVAL_EX_PREFIX)
+        .map_err(|e| format!("failed to encode eval ex prefix: {e}"))?;
     let wrapped = format!(
-        "(let [rdr (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. {code_lit})) \
-               eof (Object.)] \
-           (loop [last-v nil] \
-             (let [form (clojure.core/read {{:eof eof :read-cond :allow :features #{{:clj}}}} rdr)] \
-               (if (identical? form eof) \
-                 (binding [*print-length* {} *print-level* {}] (pr-str last-v)) \
-                 (recur (clojure.core/eval form))))))",
+        "(try \
+           (let [rdr (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. {code_lit})) \
+                 eof (Object.)] \
+             (loop [last-v nil] \
+               (let [form (clojure.core/read {{:eof eof :read-cond :allow :features #{{:clj}}}} rdr)] \
+                 (if (identical? form eof) \
+                   (binding [*print-length* {} *print-level* {}] (pr-str last-v)) \
+                   (recur (clojure.core/eval form)))))) \
+           (catch Throwable t \
+             (let [sw (java.io.StringWriter.) \
+                   pw (java.io.PrintWriter. sw)] \
+               (.printStackTrace t pw) \
+               (.flush pw) \
+               (str {ex_prefix_lit} (str sw)))))",
         opts.max_length, opts.max_depth
     );
     let mut resp = client.eval(&wrapped, opts.ns.as_deref(), opts.max_bytes)?;
@@ -748,6 +940,18 @@ fn execute_eval_once(opts: &EvalOptions) -> Result<EvalReport, String> {
             }
         })
         .collect();
+    let caught_ex = if resp
+        .values
+        .last()
+        .is_some_and(|v| v.starts_with(EVAL_EX_PREFIX))
+    {
+        resp.values.pop().and_then(|v| {
+            v.strip_prefix(EVAL_EX_PREFIX)
+                .map(|s| s.trim_end().to_string())
+        })
+    } else {
+        None
+    };
     if let Some(st) = &state_opt
         && is_managed_daemon_alive(st)
     {
@@ -764,25 +968,22 @@ fn execute_eval_once(opts: &EvalOptions) -> Result<EvalReport, String> {
                 | "interrupted"
         )
     });
-    let status = if resp.ex.is_some() || resp.root_ex.is_some() || has_error_status {
-        "EVAL_ERROR"
-    } else {
-        "OK"
-    };
+    let status =
+        if caught_ex.is_some() || resp.ex.is_some() || resp.root_ex.is_some() || has_error_status {
+            "EVAL_ERROR"
+        } else {
+            "OK"
+        };
     let stdout = if opts.strip_ansi {
         strip_ansi(&resp.stdout)
     } else {
         resp.stdout
     };
-    let stderr = if opts.strip_ansi {
-        strip_ansi(&resp.stderr)
-    } else {
-        resp.stderr
-    };
-    let mut exception = resp
-        .ex
+    let stderr = postprocess_trace(resp.stderr);
+    let mut exception = caught_ex
+        .or(resp.ex)
         .or(resp.root_ex)
-        .map(|e| if opts.strip_ansi { strip_ansi(&e) } else { e });
+        .map(postprocess_trace);
     if status == "EVAL_ERROR" && exception.is_none() {
         let msg = if resp.status.contains("namespace-not-found") {
             format!(
@@ -830,6 +1031,7 @@ pub fn execute_run_changed(opts: &RunChangedOptions) -> Result<RunChangedReport,
 
 fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport, String> {
     let t0 = Instant::now();
+    validate_namespace_list(&opts.exclude_namespaces, "--exclude-namespaces")?;
     let cfg = resolve_project_config(
         &opts.project_dir,
         &opts.explicit_aliases,
@@ -842,15 +1044,6 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
     };
     let graph = scan_project_graph(&opts.project_dir, &cfg.active_paths, &cfg.exclude_test_ns)?;
 
-    let (mut changed_files, mut deleted_files) = if !opts.explicit_paths.is_empty() {
-        (
-            normalize_explicit_paths(&opts.project_dir, &opts.explicit_paths),
-            Vec::new(),
-        )
-    } else {
-        detect_git_changed_files(&opts.project_dir)?
-    };
-
     let mut warnings = graph.warnings.clone();
     let (session, mut state_opt, state_path, sync) = ensure_synced_session(
         &opts.project_dir,
@@ -862,14 +1055,25 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
         &mut warnings,
     )?;
 
+    let (mut changed_files, mut deleted_files) = if !opts.explicit_paths.is_empty() {
+        resolve_explicit_paths(
+            &opts.project_dir,
+            &opts.explicit_paths,
+            state_opt.as_ref(),
+            &mut warnings,
+        )?
+    } else {
+        detect_git_changed_files(&opts.project_dir)?
+    };
+
     // Files whose bytes differ from what the warm JVM last loaded (e.g. `git restore`) are
     // stale even when `git status` reports a clean tree.
-    if let Some(sync) = &sync {
-        if opts.explicit_paths.is_empty() {
-            changed_files.extend(sync.diff.changed_files.iter().cloned());
-            changed_files.sort();
-            changed_files.dedup();
-        }
+    if let Some(sync) = &sync
+        && opts.explicit_paths.is_empty()
+    {
+        changed_files.extend(sync.diff.changed_files.iter().cloned());
+        changed_files.sort();
+        changed_files.dedup();
         deleted_files.extend(sync.diff.deleted_files.iter().cloned());
         deleted_files.sort();
         deleted_files.dedup();
@@ -954,7 +1158,11 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
     };
 
     let lint_res = if opts.run_lint {
-        run_clj_kondo(&opts.project_dir, &changed_files)
+        run_clj_kondo_with_timeout(
+            &opts.project_dir,
+            &changed_files,
+            Duration::from_millis(opts.timeout_ms.max(1)),
+        )
     } else {
         None
     };
@@ -1168,6 +1376,9 @@ pub fn execute_run_namespaces(opts: &RunNamespacesOptions) -> Result<RunChangedR
 
 fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChangedReport, String> {
     let t0 = Instant::now();
+    validate_namespace_list(&opts.namespaces, "--namespaces")?;
+    validate_namespace_list(&opts.exclude_namespaces, "--exclude-namespaces")?;
+    let vars_by_ns = group_vars_by_ns(&opts.vars)?;
     let cfg = resolve_project_config(
         &opts.project_dir,
         &opts.explicit_aliases,
@@ -1195,7 +1406,6 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
             None
         }
     };
-    let vars_by_ns = group_vars_by_ns(&opts.vars)?;
     let excluded: BTreeSet<&str> = opts.exclude_namespaces.iter().map(String::as_str).collect();
     let mut namespaces: Vec<String> = Vec::new();
     if opts.all
@@ -1893,13 +2103,14 @@ fn ensure_synced_session(
     idle_ttl_sec: u64,
     warnings: &mut Vec<String>,
 ) -> Result<SyncedSession, String> {
-    let (session, state_opt, state_path) = ensure_session(
+    let (session, state_opt, state_path) = ensure_session_with_warnings(
         project_dir,
         cfg,
         port_override,
         fresh_session,
         idle_ttl_sec,
         Duration::from_secs(90),
+        warnings,
     )?;
     let Some(graph) = graph else {
         return Ok((session, state_opt, state_path, None));
@@ -1953,13 +2164,15 @@ fn ensure_synced_session(
         warnings.push(format!(
             "Auto-recycled the warm JVM: {reason}. Namespaces, protocols, and vars from the previous source tree were discarded."
         ));
-        let (session, state_opt, state_path) = ensure_session(
+        let mut ignored = Vec::new();
+        let (session, state_opt, state_path) = ensure_session_with_warnings(
             project_dir,
             cfg,
             None,
             true,
             idle_ttl_sec,
             Duration::from_secs(90),
+            &mut ignored,
         )?;
         let post_recycle_diff = TreeSyncDiff {
             changed_files: graph.syntax_error_files.iter().cloned().collect(),
@@ -2046,11 +2259,16 @@ fn broken_file_ns_candidates(
     active_paths: &[String],
 ) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    if let Some(hint) = graph.broken_ns_by_rel_path.get(rel) {
+    if let Some(hint) = graph.broken_ns_by_rel_path.get(rel)
+        && is_valid_namespace_symbol(hint)
+    {
         out.insert(hint.clone());
     }
     for stem in deleted_file_stems(&[rel.to_string()], active_paths) {
-        out.insert(stem.replace('/', ".").replace('_', "-"));
+        let inferred = stem.replace('/', ".").replace('_', "-");
+        if is_valid_namespace_symbol(&inferred) {
+            out.insert(inferred);
+        }
     }
     out
 }
@@ -2064,7 +2282,9 @@ fn removed_namespaces(
 ) -> Vec<String> {
     let mut still_on_disk = BTreeSet::new();
     for ns in graph.broken_ns_by_rel_path.values() {
-        still_on_disk.insert(ns.clone());
+        if is_valid_namespace_symbol(ns) {
+            still_on_disk.insert(ns.clone());
+        }
     }
     let unmapped_existing: Vec<String> = graph
         .existing_file_hashes
@@ -2073,11 +2293,18 @@ fn removed_namespaces(
         .cloned()
         .collect();
     for stem in deleted_file_stems(&unmapped_existing, active_paths) {
-        still_on_disk.insert(stem.replace('/', ".").replace('_', "-"));
+        let inferred = stem.replace('/', ".").replace('_', "-");
+        if is_valid_namespace_symbol(&inferred) {
+            still_on_disk.insert(inferred);
+        }
     }
     st.ast_snapshots
         .keys()
-        .filter(|ns| !graph.all_namespaces.contains(*ns) && !still_on_disk.contains(*ns))
+        .filter(|ns| {
+            is_valid_namespace_symbol(ns)
+                && !graph.all_namespaces.contains(*ns)
+                && !still_on_disk.contains(*ns)
+        })
         .cloned()
         .collect()
 }
@@ -2129,7 +2356,7 @@ fn collect_removed_and_dependents(
     let stems = deleted_file_stems(deleted_files, active_paths);
     for stem in &stems {
         let inferred = stem.replace('/', ".").replace('_', "-");
-        if !graph.all_namespaces.contains(&inferred) {
+        if is_valid_namespace_symbol(&inferred) && !graph.all_namespaces.contains(&inferred) {
             removed.insert(inferred);
         }
     }
@@ -2142,7 +2369,10 @@ fn collect_removed_and_dependents(
             for req in &info.requires {
                 if removed.contains(req) {
                     dependents.insert(ns.clone());
-                } else if !graph.all_namespaces.contains(req) && !stems.is_empty() {
+                } else if !graph.all_namespaces.contains(req)
+                    && !stems.is_empty()
+                    && is_valid_namespace_symbol(req)
+                {
                     let req_stem = req.replace('.', "/").replace('-', "_");
                     if stems.contains(&req_stem) {
                         removed.insert(req.clone());
@@ -2442,28 +2672,36 @@ fn reload_via_nrepl(
             "(let [cur (volatile! nil)\n      done-rm (volatile! [])\n      done-rl (volatile! [])\n      fmt-ex {fmt_ex}]\n  (try\n    (do\n"
         );
         for ns in removed_ns {
+            if !is_valid_namespace_symbol(ns) {
+                continue;
+            }
             let ns_lit = serde_json::to_string(ns)
                 .map_err(|e| format!("failed to encode removed ns: {e}"))?;
             expr.push_str(&format!(
                 "      (vreset! cur '{ns})\n      (when (find-ns '{ns}) (remove-ns '{ns}))\n      (vswap! done-rm conj {ns_lit})\n"
             ));
         }
-        let push_ns_cleanup = |buf: &mut String, target_ns: &str| {
+        let push_ns_cleanup = |buf: &mut String, target_ns: &str| -> Result<(), String> {
+            if !is_valid_namespace_symbol(target_ns) {
+                return Ok(());
+            }
             for (ns, sym) in unmap_pairs {
-                if ns == target_ns {
+                if ns == target_ns && is_valid_var_symbol(sym) {
                     buf.push_str(&format!(
                         "      (when-let [n (find-ns '{ns})] (ns-unmap n '{sym}))\n"
                     ));
                 }
             }
             for (ns, sym, dispatch) in remove_methods {
-                if ns == target_ns {
-                    let escaped = dispatch.replace('\\', "\\\\").replace('"', "\\\"");
+                if ns == target_ns && is_valid_resolvable_symbol(sym) {
+                    let dispatch_lit = serde_json::to_string(dispatch)
+                        .map_err(|e| format!("failed to encode dispatch value: {e}"))?;
                     buf.push_str(&format!(
-                        "      (when-let [n (find-ns '{ns})] (binding [*ns* n] (when-let [m (resolve '{sym})] (when (and (var? m) (instance? clojure.lang.MultiFn @m)) (remove-method @m (eval (read-string \"{escaped}\")))))))\n"
+                        "      (try (when-let [n (find-ns '{ns})] (binding [*ns* n] (when-let [m (resolve '{sym})] (when (and (var? m) (instance? clojure.lang.MultiFn @m)) (remove-method @m (eval (read-string {{:read-cond :allow :features #{{:clj}}}} {dispatch_lit}))))))) (catch Throwable _ nil))\n"
                     ));
                 }
             }
+            Ok(())
         };
         let mut orphan_cleanup_ns: BTreeSet<&str> = BTreeSet::new();
         for (ns, _) in unmap_pairs {
@@ -2477,7 +2715,7 @@ fn reload_via_nrepl(
             }
         }
         for ns in orphan_cleanup_ns {
-            push_ns_cleanup(&mut expr, ns);
+            push_ns_cleanup(&mut expr, ns)?;
         }
         for (rel, abs_path) in broken_files {
             let rel_lit = serde_json::to_string(rel)
@@ -2489,10 +2727,13 @@ fn reload_via_nrepl(
             ));
         }
         for ns in reload_order {
+            if !is_valid_namespace_symbol(ns) {
+                return Err(format!("invalid namespace symbol in reload order: `{ns}`"));
+            }
             let ns_lit = serde_json::to_string(ns)
                 .map_err(|e| format!("failed to encode reload ns: {e}"))?;
             expr.push_str(&format!("      (vreset! cur '{ns})\n"));
-            push_ns_cleanup(&mut expr, ns);
+            push_ns_cleanup(&mut expr, ns)?;
             if changed_ns.contains(ns) || test_ns_set.contains(ns.as_str()) {
                 expr.push_str(&format!(
                     "      (require '{ns} :reload)\n      (vswap! done-rl conj {ns_lit})\n"
@@ -2694,6 +2935,9 @@ fn run_tests_serial(
     let wire_budget = test_wire_budget(max_bytes, 1);
     let mut results = Vec::new();
     for tns in test_namespaces {
+        if !is_valid_namespace_symbol(tns) {
+            return Err(format!("invalid test namespace symbol: `{tns}`"));
+        }
         let test_expr = format!("(do (require 'clojure.test) ({run_one} '{tns}))");
         let resp = client.eval(&test_expr, None, wire_budget)?;
         let parsed = resp
@@ -2751,6 +2995,11 @@ fn run_tests_parallel(
 ) -> Result<Vec<TestNsResult>, String> {
     if test_namespaces.is_empty() {
         return Ok(Vec::new());
+    }
+    for tns in test_namespaces {
+        if !is_valid_namespace_symbol(tns) {
+            return Err(format!("invalid test namespace symbol: `{tns}`"));
+        }
     }
     let run_one = run_one_test_fn_expr(max_bytes);
     let fmt_ex = format_throwable_fn_expr(max_bytes);
@@ -2943,10 +3192,14 @@ fn await_preload(
     Ok(())
 }
 
-fn is_symbol_like(s: &str) -> bool {
+pub fn is_symbol_like(s: &str) -> bool {
     !s.is_empty()
+        && !s.starts_with(':')
+        && !s.starts_with('#')
+        && !s.starts_with(|c: char| c.is_ascii_digit())
         && s.chars().all(|c| {
             !c.is_whitespace()
+                && !c.is_control()
                 && !matches!(
                     c,
                     '(' | ')'
@@ -2967,15 +3220,49 @@ fn is_symbol_like(s: &str) -> bool {
         })
 }
 
+pub fn is_valid_namespace_symbol(s: &str) -> bool {
+    is_symbol_like(s) && !s.contains('/')
+}
+
+pub fn is_valid_var_symbol(s: &str) -> bool {
+    is_symbol_like(s) && !s.contains('/')
+}
+
+pub fn is_valid_resolvable_symbol(s: &str) -> bool {
+    match s.split_once('/') {
+        Some((ns, name)) => is_valid_namespace_symbol(ns) && is_valid_var_symbol(name),
+        None => is_valid_var_symbol(s),
+    }
+}
+
+pub fn validate_namespace_list(namespaces: &[String], flag: &str) -> Result<(), String> {
+    for raw in namespaces {
+        let ns = raw.trim();
+        if ns.is_empty() {
+            continue;
+        }
+        if !is_valid_namespace_symbol(ns) {
+            return Err(format!(
+                "invalid {flag} entry `{ns}`: expected a Clojure namespace symbol (e.g. `my.app-test`)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Group `ns/name` test vars by namespace (order of first appearance kept per namespace).
-fn group_vars_by_ns(vars: &[String]) -> Result<BTreeMap<String, Vec<String>>, String> {
+pub fn group_vars_by_ns(vars: &[String]) -> Result<BTreeMap<String, Vec<String>>, String> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for v in vars.iter().map(|v| v.trim()).filter(|v| !v.is_empty()) {
-        let Some((ns, name)) = v.rsplit_once('/') else {
-            return Err(format!("--vars entry must be ns/test-name: {v}"));
+        let Some((ns, name)) = v.split_once('/') else {
+            return Err(format!(
+                "--vars entry must be ns/test-name (e.g. `--vars my.app-test/smoke-test`): {v}"
+            ));
         };
-        if !is_symbol_like(ns) || !is_symbol_like(name) {
-            return Err(format!("invalid --vars entry: {v}"));
+        if !is_valid_namespace_symbol(ns) || !is_valid_var_symbol(name) {
+            return Err(format!(
+                "invalid --vars entry `{v}`: expected `ns/test-name` with valid Clojure symbols"
+            ));
         }
         let list = out.entry(ns.to_string()).or_default();
         if !list.iter().any(|x| x == v) {
@@ -2993,6 +3280,17 @@ fn run_test_vars(
     vars: &[String],
     max_bytes: usize,
 ) -> Result<Vec<TestNsResult>, String> {
+    if !is_valid_namespace_symbol(tns) {
+        return Err(format!("invalid test namespace symbol: `{tns}`"));
+    }
+    for v in vars {
+        let Some((ns, name)) = v.split_once('/') else {
+            return Err(format!("invalid test var symbol: `{v}`"));
+        };
+        if !is_valid_namespace_symbol(ns) || !is_valid_var_symbol(name) {
+            return Err(format!("invalid test var symbol: `{v}`"));
+        }
+    }
     let var_syms = vars
         .iter()
         .map(|v| format!("'{v}"))
