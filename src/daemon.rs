@@ -360,19 +360,22 @@ pub fn diff_workspace_hashes(
     }
 }
 
-/// Files changed at once that indicate a source-tree switch rather than an edit.
+/// Default number of files changed together with a `git HEAD` move that indicates a source-tree
+/// switch rather than an edit (`.cljember.edn` `:recycle-threshold` overrides it).
 pub const BULK_TREE_CHANGE_THRESHOLD: usize = 10;
 
 /// Decide whether the warm JVM must be replaced instead of incrementally reloaded.
-/// Identical bytes (e.g. `git commit` of already-tested edits) never recycle.
-pub fn should_recycle_on_tree_change(diff: &TreeSyncDiff) -> Option<String> {
+/// Every rule requires a `git HEAD` move: identical bytes (e.g. `git commit` of already-tested
+/// edits) and bulk edits on an unchanged HEAD (e.g. a formatter run) never recycle.
+/// `bulk_threshold` of `0` disables the bulk rule.
+pub fn should_recycle_on_tree_change(diff: &TreeSyncDiff, bulk_threshold: usize) -> Option<String> {
     let touched = diff.changed_files.len() + diff.deleted_files.len();
     if touched == 0 {
         return None;
     }
-    if touched >= BULK_TREE_CHANGE_THRESHOLD {
+    if diff.head_changed && bulk_threshold > 0 && touched >= bulk_threshold {
         return Some(format!(
-            "{touched} source files changed since the last sync (branch switch, rebase, or pull)"
+            "git HEAD moved and {touched} source files changed since the last sync (branch switch, rebase, or pull)"
         ));
     }
     if diff.head_changed && !diff.deleted_files.is_empty() {
@@ -739,14 +742,77 @@ fn wait_for_daemon_port(
     }
 }
 
-fn discover_dot_nrepl_port(canon: &Path) -> Option<u16> {
+/// Verdict on the project's `.nrepl-port` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DotNreplPort {
+    /// No file, an unparsable port, or nothing listening on it.
+    Absent,
+    /// A JVM Clojure nREPL whose working directory is this project.
+    Accepted(u16),
+    /// A reachable nREPL that must not be shared, with the reason.
+    Rejected { port: u16, reason: String },
+}
+
+/// Inspect `<project>/.nrepl-port`. The server is accepted only when `describe` reports the
+/// `eval` op plus `clojure` and `java` versions (ruling out Babashka, shadow-cljs, and other
+/// runtimes) and `(System/getProperty "user.dir")` canonicalizes to the project root.
+pub fn inspect_dot_nrepl_port(canon: &Path) -> DotNreplPort {
     let dot_port = canon.join(".nrepl-port");
-    if !dot_port.is_file() {
-        return None;
+    let Some(port) = fs::read_to_string(&dot_port)
+        .ok()
+        .and_then(|txt| txt.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0)
+    else {
+        return DotNreplPort::Absent;
+    };
+    let Ok(mut client) = NreplClient::connect(port, Duration::from_secs(2)) else {
+        return DotNreplPort::Absent;
+    };
+    let Ok(desc) = client.describe() else {
+        return DotNreplPort::Absent;
+    };
+    let dict = desc.as_dict();
+    let has_eval = dict
+        .and_then(|d| d.get("ops"))
+        .and_then(|ops| ops.as_dict())
+        .is_some_and(|ops| ops.contains_key("eval"));
+    let versions = dict
+        .and_then(|d| d.get("versions"))
+        .and_then(|v| v.as_dict());
+    let is_jvm_clojure =
+        versions.is_some_and(|v| v.contains_key("clojure") && v.contains_key("java"));
+    if !has_eval || !is_jvm_clojure {
+        return DotNreplPort::Rejected {
+            port,
+            reason: "it is not a JVM Clojure nREPL (no `eval` op or no `clojure`/`java` versions; \
+                     Babashka, shadow-cljs, or another runtime)"
+                .to_string(),
+        };
     }
-    let txt = fs::read_to_string(&dot_port).ok()?;
-    let port = txt.trim().parse::<u16>().ok()?;
-    probe_nrepl(port, Duration::from_secs(2)).then_some(port)
+    let user_dir = client
+        .eval("(System/getProperty \"user.dir\")", None, 8192)
+        .ok()
+        .and_then(|resp| resp.values.last().cloned())
+        .map(|v| crate::runner::unquote_clojure_string(&v));
+    match user_dir {
+        Some(dir) if fs::canonicalize(&dir).is_ok_and(|d| d == canon) => {
+            DotNreplPort::Accepted(port)
+        }
+        Some(dir) => DotNreplPort::Rejected {
+            port,
+            reason: format!("its JVM working directory `{dir}` is not this project"),
+        },
+        None => DotNreplPort::Rejected {
+            port,
+            reason: "its JVM working directory could not be read".to_string(),
+        },
+    }
+}
+
+fn dot_nrepl_port_warning(port: u16, reason: &str) -> String {
+    format!(
+        "Ignored .nrepl-port (port {port}): {reason}. Using the managed cljember session; pass --port {port} to attach to it anyway."
+    )
 }
 
 /// Background preload started right after the nREPL port is announced: `clojure.test` plus
@@ -1040,7 +1106,15 @@ pub fn ensure_session_with_warnings(
     }
 
     // 2. Existing .nrepl-port in project directory (unless --fresh-session)
-    if !fresh_session && let Some(port) = discover_dot_nrepl_port(&canon) {
+    let dot_port = if fresh_session {
+        DotNreplPort::Absent
+    } else {
+        inspect_dot_nrepl_port(&canon)
+    };
+    if let DotNreplPort::Rejected { port, reason } = &dot_port {
+        warnings.push(dot_nrepl_port_warning(*port, reason));
+    }
+    if let DotNreplPort::Accepted(port) = dot_port {
         return Ok((
             SessionSummary {
                 kind: "discovered".to_string(),
@@ -1169,6 +1243,7 @@ pub struct WarmUpReport {
     pub log_path: Option<String>,
     pub project_dir: String,
     pub elapsed_ms: u64,
+    pub warnings: Vec<String>,
 }
 
 /// Ensure a managed nREPL daemon is running or booting for the project.
@@ -1181,14 +1256,16 @@ pub fn warm_up(
     startup_timeout: Duration,
 ) -> Result<WarmUpReport, String> {
     let t0 = Instant::now();
+    let mut warnings = Vec::new();
     if wait {
-        let (session, state, _) = ensure_session(
+        let (session, state, _) = ensure_session_with_warnings(
             project_dir,
             config,
             None,
             false,
             idle_ttl_sec,
             startup_timeout,
+            &mut warnings,
         )?;
         return Ok(WarmUpReport {
             status: "OK".to_string(),
@@ -1198,6 +1275,7 @@ pub fn warm_up(
             log_path: state.map(|s| s.log_path),
             project_dir: session.project_dir,
             elapsed_ms: t0.elapsed().as_millis() as u64,
+            warnings,
         });
     }
 
@@ -1206,16 +1284,23 @@ pub fn warm_up(
     let state_path = rdir.join(format!("{hash}.json"));
     let project_dir_str = canon.to_string_lossy().into_owned();
 
-    if let Some(port) = discover_dot_nrepl_port(&canon) {
-        return Ok(WarmUpReport {
-            status: "OK".to_string(),
-            action: "discovered".to_string(),
-            pid: None,
-            port,
-            log_path: None,
-            project_dir: project_dir_str,
-            elapsed_ms: t0.elapsed().as_millis() as u64,
-        });
+    match inspect_dot_nrepl_port(&canon) {
+        DotNreplPort::Accepted(port) => {
+            return Ok(WarmUpReport {
+                status: "OK".to_string(),
+                action: "discovered".to_string(),
+                pid: None,
+                port,
+                log_path: None,
+                project_dir: project_dir_str,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                warnings,
+            });
+        }
+        DotNreplPort::Rejected { port, reason } => {
+            warnings.push(dot_nrepl_port_warning(port, &reason));
+        }
+        DotNreplPort::Absent => {}
     }
 
     let manifest_hash = compute_manifest_hash(&canon, config);
@@ -1257,6 +1342,7 @@ pub fn warm_up(
         log_path: Some(st.log_path),
         project_dir: project_dir_str,
         elapsed_ms: t0.elapsed().as_millis() as u64,
+        warnings,
     })
 }
 
@@ -1295,7 +1381,92 @@ pub fn read_log_tail(path: &Path, max_bytes: usize) -> String {
     String::from_utf8_lossy(&buf[start..]).into_owned()
 }
 
-pub fn list_sessions() -> Result<Vec<SessionSummary>, String> {
+/// Extra per-session diagnostics reported by `repl list-sessions --detail`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SessionDetail {
+    pub uptime_sec: u64,
+    /// Seconds since the last `cljember` command touched the session.
+    pub idle_sec: u64,
+    pub idle_ttl_sec: u64,
+    /// Source files recorded at the last successful workspace sync.
+    pub synced_files: usize,
+    pub git_head: Option<String>,
+    pub clojure_version: Option<String>,
+    pub java_version: Option<String>,
+    pub log_path: String,
+}
+
+/// One managed session as reported by `repl list-sessions`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ListedSession {
+    pub kind: String,
+    pub port: u16,
+    pub pid: Option<u32>,
+    /// `ready` (answers `describe`), `booting` (no port announced yet), or `unresponsive`
+    /// (process alive but the nREPL port does not answer).
+    pub status: String,
+    pub aliases: Vec<String>,
+    pub cold_started: bool,
+    pub startup_ms: u64,
+    pub project_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<SessionDetail>,
+}
+
+fn describe_version(desc: &crate::bencode::Value, key: &str) -> Option<String> {
+    desc.as_dict()?
+        .get("versions")?
+        .as_dict()?
+        .get(key)?
+        .get_str("version-string")
+        .map(str::to_string)
+}
+
+fn listed_session(st: ManagedSessionState, detail: bool) -> ListedSession {
+    let desc = (st.port > 0)
+        .then(|| NreplClient::connect(st.port, Duration::from_millis(500)).ok())
+        .flatten()
+        .and_then(|mut c| c.describe().ok());
+    let status = if st.port == 0 {
+        "booting"
+    } else if desc.is_some() {
+        "ready"
+    } else {
+        "unresponsive"
+    };
+    let now = now_ms();
+    let last_touch = read_to_string_nofollow(Path::new(&st.touch_path))
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .unwrap_or(st.last_used_ms)
+        .max(st.last_used_ms);
+    let detail = detail.then(|| SessionDetail {
+        uptime_sec: now.saturating_sub(st.started_at_ms) / 1000,
+        idle_sec: now.saturating_sub(last_touch) / 1000,
+        idle_ttl_sec: st.idle_ttl_sec,
+        synced_files: st.file_hashes.len(),
+        git_head: st.git_head.clone(),
+        clojure_version: desc.as_ref().and_then(|d| describe_version(d, "clojure")),
+        java_version: desc.as_ref().and_then(|d| describe_version(d, "java")),
+        log_path: st.log_path.clone(),
+    });
+    ListedSession {
+        kind: "managed".to_string(),
+        port: st.port,
+        pid: Some(st.pid),
+        status: status.to_string(),
+        aliases: st.aliases,
+        cold_started: false,
+        startup_ms: 0,
+        project_dir: st.project_dir,
+        detail,
+    }
+}
+
+/// Live managed sessions with their readiness; state files of dead daemons are pruned.
+pub fn list_sessions(detail: bool) -> Result<Vec<ListedSession>, String> {
     let rdir = runtime_dir()?;
     let mut out = Vec::new();
     let entries =
@@ -1313,15 +1484,7 @@ pub fn list_sessions() -> Result<Vec<SessionSummary>, String> {
         {
             hydrate_state_paths(&rdir, &hash, &mut st);
             if is_managed_daemon_alive(&st) {
-                out.push(SessionSummary {
-                    kind: "managed".to_string(),
-                    port: st.port,
-                    pid: Some(st.pid),
-                    aliases: st.aliases,
-                    cold_started: false,
-                    startup_ms: 0,
-                    project_dir: st.project_dir,
-                });
+                out.push(listed_session(st, detail));
             } else if let Ok(_lock) = lock_project(&rdir, &hash) {
                 let still_dead = match read_to_string_nofollow(&p)
                     .ok()

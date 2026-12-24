@@ -3,6 +3,7 @@
 /result-*
 /lean/.lake
 /audit/.lake
+/clj/.cpcache
 /bench/.cache
 /bench/results
 /bench/validation_report.json

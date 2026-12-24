@@ -38,6 +38,60 @@ pub struct FileNsInfo {
     pub defs: BTreeMap<String, DefInfo>,
 }
 
+/// Project-specific definition forms (`.cljember.edn` `:test-macros` / `:def-macros`), matched
+/// by unqualified head symbol: `(<macro> <name> ...)` at the top level.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefMacros {
+    /// Forms defining a test var like `deftest` (their namespaces count as test namespaces).
+    pub test_macros: BTreeSet<String>,
+    /// Forms defining a var like `def` (tracked for deletion and redefinition).
+    pub def_macros: BTreeSet<String>,
+}
+
+impl DefMacros {
+    pub fn is_empty(&self) -> bool {
+        self.test_macros.is_empty() && self.def_macros.is_empty()
+    }
+
+    fn is_test(&self, head: &str) -> bool {
+        self.test_macros.contains(head)
+    }
+
+    fn is_def(&self, head: &str) -> bool {
+        self.def_macros.contains(head) || self.test_macros.contains(head)
+    }
+
+    /// Stable short digest distinguishing parse caches built with different macro sets.
+    fn cache_tag(&self) -> String {
+        let mut hasher = Sha256::new();
+        for (label, set) in [("t", &self.test_macros), ("d", &self.def_macros)] {
+            for name in set {
+                hasher.update(label.as_bytes());
+                hasher.update(name.as_bytes());
+                hasher.update([0]);
+            }
+        }
+        hex_digest(&hasher.finalize())[..12].to_string()
+    }
+}
+
+fn is_builtin_def_head(head: &str) -> bool {
+    matches!(
+        head,
+        "deftest"
+            | "defspec"
+            | "defn"
+            | "defn-"
+            | "def"
+            | "defmacro"
+            | "defmulti"
+            | "defprotocol"
+            | "deftype"
+            | "defrecord"
+            | "defonce"
+    )
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProjectNsGraph {
     /// Hash the same bytes that produced the graph, even if a file changes during JVM startup.
@@ -131,8 +185,43 @@ pub fn scan_project_graph(
     active_paths: &[String],
     exclude_test_ns: &BTreeSet<String>,
 ) -> Result<ProjectNsGraph, String> {
+    scan_project_graph_with(
+        project_dir,
+        active_paths,
+        exclude_test_ns,
+        &DefMacros::default(),
+    )
+}
+
+/// Namespace graph of the resolved project configuration (active paths, excluded test
+/// namespaces, and `.cljember.edn` definition macros).
+pub fn scan_config_graph(
+    project_dir: &Path,
+    cfg: &crate::deps_edn::ProjectConfig,
+) -> Result<ProjectNsGraph, String> {
+    scan_project_graph_with(
+        project_dir,
+        &cfg.active_paths,
+        &cfg.exclude_test_ns,
+        &cfg.def_macros,
+    )
+}
+
+pub fn scan_project_graph_with(
+    project_dir: &Path,
+    active_paths: &[String],
+    exclude_test_ns: &BTreeSet<String>,
+    macros: &DefMacros,
+) -> Result<ProjectNsGraph, String> {
+    let cache_name = |id: String| {
+        if macros.is_empty() {
+            format!("{id}.graph-v4")
+        } else {
+            format!("{id}.graph-v4-{}", macros.cache_tag())
+        }
+    };
     let cache = project_hash(project_dir)
-        .and_then(|(_, id)| Ok(runtime_dir()?.join(format!("{id}.graph-v4"))))
+        .and_then(|(_, id)| Ok(runtime_dir()?.join(cache_name(id))))
         .ok();
     let mut parser = clojure_parser()?;
     scan_with_cache(
@@ -140,7 +229,7 @@ pub fn scan_project_graph(
         active_paths,
         exclude_test_ns,
         cache.as_deref(),
-        |path, src| parse_entry_with(&mut parser, path, src),
+        |path, src| parse_entry_with(&mut parser, path, src, macros),
     )
 }
 
@@ -335,12 +424,12 @@ pub(crate) fn collect_clj_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()
 }
 
 pub fn parse_clojure_file(path: &Path, src: &str) -> Result<Option<FileNsInfo>, String> {
-    Ok(parse_entry_with(&mut clojure_parser()?, path, src)?.0)
+    Ok(parse_entry_with(&mut clojure_parser()?, path, src, &DefMacros::default())?.0)
 }
 
 #[cfg(test)]
 fn parse_clojure_entry(path: &Path, src: &str) -> Result<(Option<FileNsInfo>, bool), String> {
-    parse_entry_with(&mut clojure_parser()?, path, src)
+    parse_entry_with(&mut clojure_parser()?, path, src, &DefMacros::default())
 }
 
 fn clojure_parser() -> Result<Parser, String> {
@@ -437,6 +526,7 @@ fn parse_entry_with(
     parser: &mut Parser,
     path: &Path,
     src: &str,
+    macros: &DefMacros,
 ) -> Result<(Option<FileNsInfo>, bool), String> {
     let tree = parser
         .parse(src, None)
@@ -492,9 +582,8 @@ fn parse_entry_with(
                     extract_import_spec(*spec, src, &mut imports);
                 }
             }
-            "deftest" | "defspec" | "defn" | "defn-" | "def" | "defmacro" | "defmulti"
-            | "defprotocol" | "deftype" | "defrecord" | "defonce" => {
-                has_tests |= matches!(head_short, "deftest" | "defspec");
+            h if is_builtin_def_head(h) || macros.is_def(h) => {
+                has_tests |= matches!(head_short, "deftest" | "defspec") || macros.is_test(h);
                 if let Some(sym) = items.get(1).and_then(|n| symbol_text(*n, src)) {
                     defs.insert(
                         sym.to_string(),
@@ -987,6 +1076,9 @@ pub struct AstDiff {
     pub remove_methods: Vec<(String, String)>,
     pub protocol_or_type_changed: bool,
     pub has_defonce: bool,
+    /// `defonce` vars whose defining form changed. They are never unmapped automatically, so the
+    /// warm JVM keeps the value created by the previous form.
+    pub changed_defonce: Vec<String>,
 }
 
 pub fn diff_defs(prev: &BTreeMap<String, DefInfo>, curr: &BTreeMap<String, DefInfo>) -> AstDiff {
@@ -1015,6 +1107,9 @@ pub fn diff_defs(prev: &BTreeMap<String, DefInfo>, curr: &BTreeMap<String, DefIn
             }
             Some(new) => {
                 if old.fingerprint != new.fingerprint {
+                    if new.kind == "defonce" {
+                        diff.changed_defonce.push(new.name.clone());
+                    }
                     if old.kind == "defmulti" || new.kind == "defmulti" {
                         diff.unmap_syms.push(new.name.clone());
                     } else if matches!(old.kind.as_str(), "defprotocol" | "deftype" | "defrecord")
@@ -1030,6 +1125,7 @@ pub fn diff_defs(prev: &BTreeMap<String, DefInfo>, curr: &BTreeMap<String, DefIn
     diff.unmap_syms.dedup();
     diff.remove_methods.sort();
     diff.remove_methods.dedup();
+    diff.changed_defonce.sort();
     diff
 }
 

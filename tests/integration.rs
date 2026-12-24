@@ -530,7 +530,7 @@ fn end_to_end_live_clojure_warm_nrepl_and_selective_tests() {
             .success()
     );
 
-    // Edit demo.core (leaves demo.unrelated-test untouched — it would fail if erroneously selected!)
+    // Edit demo.core (leaves demo.unrelated-test untouched: it would fail if erroneously selected!)
     fs::write(
         root.join("src/demo/core.clj"),
         "(ns demo.core)\n(defn inc-val [x] (+ x 1))\n",
@@ -894,21 +894,21 @@ fn tree_sync_recycles_only_on_structural_source_tree_switches() {
         head_changed: true,
         ..Default::default()
     };
-    assert_eq!(should_recycle_on_tree_change(&commit), None);
+    assert_eq!(should_recycle_on_tree_change(&commit, 10), None);
 
     // `git restore` of one file: incremental reload.
     let restore = TreeSyncDiff {
         changed_files: files(1),
         ..Default::default()
     };
-    assert_eq!(should_recycle_on_tree_change(&restore), None);
+    assert_eq!(should_recycle_on_tree_change(&restore, 10), None);
 
     // Normal edits of several files on the same HEAD (below the bulk threshold).
     let edits = TreeSyncDiff {
         changed_files: files(9),
         ..Default::default()
     };
-    assert_eq!(should_recycle_on_tree_change(&edits), None);
+    assert_eq!(should_recycle_on_tree_change(&edits, 10), None);
 
     // `git checkout` removing a namespace.
     let removed = TreeSyncDiff {
@@ -916,14 +916,27 @@ fn tree_sync_recycles_only_on_structural_source_tree_switches() {
         head_changed: true,
         ..Default::default()
     };
-    assert!(should_recycle_on_tree_change(&removed).is_some());
+    assert!(should_recycle_on_tree_change(&removed, 10).is_some());
 
-    // Bulk change (>= 10 files), even without a HEAD move (e.g. `git stash`).
+    // Bulk change (>= threshold files) on an unchanged HEAD (formatter run, `git stash`): the
+    // JVM stays warm and the files reload incrementally.
     let bulk = TreeSyncDiff {
         changed_files: files(10),
         ..Default::default()
     };
-    assert!(should_recycle_on_tree_change(&bulk).is_some());
+    assert_eq!(should_recycle_on_tree_change(&bulk, 10), None);
+
+    // The same bulk change together with a HEAD move (branch switch, rebase, pull) recycles.
+    let bulk_switch = TreeSyncDiff {
+        changed_files: files(10),
+        head_changed: true,
+        ..Default::default()
+    };
+    assert!(should_recycle_on_tree_change(&bulk_switch, 10).is_some());
+    // `.cljember.edn` `:recycle-threshold` moves the boundary; `0` disables the bulk rule.
+    assert_eq!(should_recycle_on_tree_change(&bulk_switch, 11), None);
+    assert!(should_recycle_on_tree_change(&bulk_switch, 3).is_some());
+    assert_eq!(should_recycle_on_tree_change(&bulk_switch, 0), None);
 
     // `git checkout` modifying a defprotocol.
     let proto = TreeSyncDiff {
@@ -932,7 +945,7 @@ fn tree_sync_recycles_only_on_structural_source_tree_switches() {
         protocol_or_type_changed: true,
         ..Default::default()
     };
-    assert!(should_recycle_on_tree_change(&proto).is_some());
+    assert!(should_recycle_on_tree_change(&proto, 10).is_some());
 
     // Hash diff: empty previous state means "never synced" -> no diff.
     let curr: BTreeMap<String, String> = [
@@ -955,7 +968,7 @@ fn tree_sync_recycles_only_on_structural_source_tree_switches() {
     assert!(d.head_changed);
     let same = diff_workspace_hashes(&curr, &curr, Some("x"), Some("y"));
     assert!(same.changed_files.is_empty() && same.deleted_files.is_empty() && same.head_changed);
-    assert_eq!(should_recycle_on_tree_change(&same), None);
+    assert_eq!(should_recycle_on_tree_change(&same, 10), None);
 }
 
 #[test]
@@ -2048,7 +2061,7 @@ fn repl_warm_up_context_emits_compact_repo_map_quickly() {
     assert!(text.contains("aliases: :test | paths: src,test)"));
     assert!(
         text.contains(
-            "demo.core (src/demo/core.clj, 23L) [test: demo.core-test] — defs: 5 (top: inc-val, multi, "
+            "demo.core (src/demo/core.clj, 23L) [test: demo.core-test] - defs: 5 (top: inc-val, multi, "
         ),
         "{text}"
     );
@@ -2057,7 +2070,7 @@ fn repl_warm_up_context_emits_compact_repo_map_quickly() {
     }
     assert!(
         text.contains(
-            "demo.proto (src/demo/proto.cljc, 20L) — protocols: Visitor | multimethods: area | defs: 3"
+            "demo.proto (src/demo/proto.cljc, 20L) - protocols: Visitor | multimethods: area | defs: 3"
         ),
         "{text}"
     );
@@ -2231,9 +2244,104 @@ fn end_to_end_live_failing_deftest_source_is_inlined() {
     );
 }
 
+/// Evaluate a `PreToolUse` payload as if the agent ran inside a `deps.edn` project (`cwd` is
+/// filled in when the payload has none).
+fn pre_bash_in_project(payload: &str) -> Option<String> {
+    static PROJECT: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+    let project = PROJECT.get_or_init(|| {
+        let td = TempDir::new().unwrap();
+        fs::write(td.path().join("deps.edn"), "{}\n").unwrap();
+        fs::create_dir_all(td.path().join("src/app")).unwrap();
+        td
+    });
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return cljember::cli::evaluate_pre_bash_hook(payload);
+    };
+    if let Some(obj) = v.as_object_mut()
+        && !obj.contains_key("cwd")
+    {
+        obj.insert(
+            "cwd".to_string(),
+            serde_json::json!(project.path().join("src/app")),
+        );
+    }
+    cljember::cli::evaluate_pre_bash_hook(&v.to_string())
+}
+
+#[test]
+fn pre_bash_hook_scope_follows_deps_edn_and_supported_options() {
+    let payload = |cwd: &Path, command: &str| {
+        serde_json::json!({
+            "tool_name": "Bash",
+            "cwd": cwd,
+            "tool_input": { "command": command }
+        })
+        .to_string()
+    };
+    let denied = |cwd: &Path, command: &str| {
+        cljember::cli::evaluate_pre_bash_hook(&payload(cwd, command)).is_some()
+    };
+    let project = TempDir::new().unwrap();
+    fs::write(project.path().join("deps.edn"), "{}\n").unwrap();
+    let nested = project.path().join("modules/core");
+    fs::create_dir_all(&nested).unwrap();
+    let plain = TempDir::new().unwrap();
+
+    // Without a `deps.edn` at or above `cwd`, nothing is blocked.
+    for cmd in [
+        "clojure -M:test -m kaocha.runner",
+        "./bin/kaocha",
+        "clojure -X:runner",
+    ] {
+        assert!(!denied(plain.path(), cmd), "no deps.edn: {cmd}");
+    }
+
+    // Inside a project (also from a nested directory): cold runners are blocked, including
+    // `bin/kaocha` and `:runner` aliases.
+    for cmd in [
+        "clojure -M:test -m kaocha.runner",
+        "./bin/kaocha",
+        "bin/kaocha --focus my.app-test",
+        "clojure -M:runner",
+        "clojure -X:runner",
+        "clojure -M:dev:runner",
+        "clj -X:test",
+    ] {
+        assert!(denied(project.path(), cmd), "project root: {cmd}");
+        assert!(denied(&nested, cmd), "nested dir: {cmd}");
+    }
+    let focused = cljember::cli::evaluate_pre_bash_hook(&payload(
+        project.path(),
+        "bin/kaocha --focus my.app-test",
+    ))
+    .unwrap();
+    assert!(
+        focused.contains("cljember test run-namespaces --namespaces my.app-test"),
+        "{focused}"
+    );
+
+    // Options the warm commands do not cover pass through.
+    for cmd in [
+        "clojure -M:test:cljs -m kaocha.runner",
+        "clojure -M:cljs-test",
+        "./bin/kaocha --focus-meta :integration",
+        "bin/kaocha --skip-meta :slow",
+        "bin/kaocha --watch",
+        "clojure -M:test -m kaocha.runner --plugin kaocha.plugin/profiling",
+        "clojure -M:shadow-cljs watch test",
+        "bin/kaocha --print-test-plan",
+    ] {
+        assert!(!denied(project.path(), cmd), "unsupported option: {cmd}");
+    }
+    // Unrelated aliases stay untouched.
+    for cmd in ["clojure -M:dev", "clojure -X:deps tree", "clojure -M:build"] {
+        assert!(!denied(project.path(), cmd), "unrelated: {cmd}");
+    }
+}
+
 #[test]
 fn pre_bash_hook_redirects_cold_test_runners_only() {
-    use cljember::cli::evaluate_pre_bash_hook;
+    let evaluate_pre_bash_hook = pre_bash_in_project;
 
     // Focused kaocha run -> run-namespaces
     let kaocha = serde_json::json!({
@@ -3240,8 +3348,8 @@ fn end_to_end_live_sessions_closed_and_timeouts_interrupted() {
         .unwrap();
     assert_eq!(
         timed_out.status.code(),
-        Some(255),
-        "timed-out eval should keep existing exit code 255; stdout={} stderr={}",
+        Some(254),
+        "a timed-out test namespace is a test outcome, not a host error; stdout={} stderr={}",
         String::from_utf8_lossy(&timed_out.stdout),
         String::from_utf8_lossy(&timed_out.stderr)
     );
@@ -3636,7 +3744,7 @@ fn session_start_context_ranks_primary_src_above_vendored_paths() {
     }
     assert!(
         ctx.contains(
-            "app.analyzer (src/app/analyzer.clj, 2403L) — defs: 2 (top: analyze, analyze-call)"
+            "app.analyzer (src/app/analyzer.clj, 2403L) - defs: 2 (top: analyze, analyze-call)"
         ),
         "{ctx}"
     );
@@ -3648,7 +3756,7 @@ fn session_start_context_ranks_primary_src_above_vendored_paths() {
 
 #[test]
 fn pre_bash_hook_blocks_wrapped_cold_runners_and_omits_bypass_hint() {
-    use cljember::cli::evaluate_pre_bash_hook;
+    let evaluate_pre_bash_hook = pre_bash_in_project;
     let decide = |cmd: &str| {
         evaluate_pre_bash_hook(
             &serde_json::json!({"tool_name": "Bash", "tool_input": {"command": cmd}}).to_string(),
@@ -4011,7 +4119,7 @@ fn end_to_end_live_parallel_run_namespaces_all_and_lazy_reload() {
     assert!(t.contains("STATUS: OK"), "{t}");
     let reload_line = t
         .lines()
-        .find(|l| l.starts_with("reload\tok\t"))
+        .find(|l| l.split_whitespace().take(2).eq(["reload", "ok"]))
         .unwrap_or_else(|| panic!("missing reload ok line:\n{t}"));
     for ns in ["demo.a", "demo.a-test", "demo.b-test", "demo.c-test"] {
         assert!(reload_line.contains(ns), "missing {ns} in:\n{t}");
@@ -5786,7 +5894,6 @@ fn daemon_lifecycle_cleanup() {
         ManagedSessionState, ensure_session, list_sessions, process_start_time, project_hash,
         save_state, stop_session,
     };
-    use std::io::{BufReader, Write};
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, SystemTime};
@@ -5885,30 +5992,65 @@ fn daemon_lifecycle_cleanup() {
         .set_modified(old_time)
         .unwrap();
 
-    // Start a separate mock nREPL for `.nrepl-port`.
-    let disc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let disc_port = disc_listener.local_addr().unwrap().port();
-    let disc_server = std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = disc_listener.accept() {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut r = BufReader::new(stream.try_clone().unwrap());
-            if let Ok(req) = decode_from_reader(&mut r)
-                && let Some(id) = req.get_str("id")
-            {
-                let resp = bencode_dict(&[
-                    ("id", Value::str_val(id)),
-                    ("ops", Value::Dict(BTreeMap::new())),
+    // Start a separate mock nREPL for `.nrepl-port`: a JVM Clojure nREPL running in this project.
+    let disc_dir = fs::canonicalize(root).unwrap();
+    let disc_mock = MockNreplServer::start(move |req| {
+        req.code
+            .as_deref()
+            .is_some_and(|c| c.contains("user.dir"))
+            .then(|| {
+                MockEvalReply::Frames(vec![bencode_dict(&[
+                    ("id", Value::str_val(&req.id)),
+                    (
+                        "value",
+                        Value::str_val(serde_json::to_string(&disc_dir).unwrap()),
+                    ),
                     ("status", Value::List(vec![Value::str_val("done")])),
-                ]);
-                let _ = stream.write_all(&resp);
-                let _ = stream.flush();
-            }
-        }
+                ])])
+            })
     });
+    let disc_port = disc_mock.port();
     fs::write(root.join(".nrepl-port"), disc_port.to_string()).unwrap();
     let (disc_summary, disc_state, _) =
         ensure_session(root, &cfg, None, false, 1800, Duration::from_secs(5)).unwrap();
-    disc_server.join().unwrap();
+
+    // A reachable nREPL that is another runtime, or a JVM running elsewhere, is never shared:
+    // cljember warns and falls back to the managed session.
+    use cljember::daemon::{DotNreplPort, inspect_dot_nrepl_port};
+    let canon_root = fs::canonicalize(root).unwrap();
+    assert_eq!(
+        inspect_dot_nrepl_port(&canon_root),
+        DotNreplPort::Accepted(disc_port)
+    );
+    let elsewhere = TempDir::new().unwrap();
+    let elsewhere_dir = fs::canonicalize(elsewhere.path()).unwrap();
+    fs::write(elsewhere.path().join(".nrepl-port"), disc_port.to_string()).unwrap();
+    match inspect_dot_nrepl_port(&elsewhere_dir) {
+        DotNreplPort::Rejected { port, reason } => {
+            assert_eq!(port, disc_port);
+            assert!(reason.contains("working directory"), "{reason}");
+        }
+        other => panic!("a JVM running in another directory must be rejected: {other:?}"),
+    }
+    let babashka = MockNreplServer::with_describe(
+        bencode_dict(&[(
+            "babashka",
+            Value::Dict(BTreeMap::from([(
+                "version-string".to_string(),
+                Value::str_val("1.4.0"),
+            )])),
+        )]),
+        |_| None,
+    );
+    fs::write(root.join(".nrepl-port"), babashka.port().to_string()).unwrap();
+    match inspect_dot_nrepl_port(&canon_root) {
+        DotNreplPort::Rejected { reason, .. } => {
+            assert!(reason.contains("not a JVM Clojure nREPL"), "{reason}");
+        }
+        other => panic!("a Babashka nREPL must be rejected: {other:?}"),
+    }
+    fs::write(root.join(".nrepl-port"), "1").unwrap();
+    assert_eq!(inspect_dot_nrepl_port(&canon_root), DotNreplPort::Absent);
     fs::remove_file(root.join(".nrepl-port")).unwrap();
 
     assert_eq!(disc_summary.kind, "discovered");
@@ -5929,7 +6071,7 @@ fn daemon_lifecycle_cleanup() {
     unsafe {
         libc::kill(dummy_pid as libc::pid_t, libc::SIGSTOP);
     }
-    let listed = list_sessions().unwrap();
+    let listed = list_sessions(false).unwrap();
     unsafe {
         libc::kill(dummy_pid as libc::pid_t, libc::SIGCONT);
     }
@@ -5962,7 +6104,7 @@ fn daemon_lifecycle_cleanup() {
     fs::write(&log_path, "dead log").unwrap();
     fs::write(&ctx_path, "dead ctx").unwrap();
     fs::write(&graph_path, "{}").unwrap();
-    let after_dead = list_sessions().unwrap();
+    let after_dead = list_sessions(false).unwrap();
     assert!(!after_dead.iter().any(|s| s.pid == Some(999_999_991)));
     for p in [&state_path, &touch_path, &log_path, &ctx_path, &graph_path] {
         assert!(
@@ -6338,7 +6480,7 @@ fn end_to_end_live_parallel_timeout() {
     );
     assert_eq!(code, Some(254), "stdout={stdout}\nstderr={stderr}");
     let j: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(j["Status"], "TEST_FAILED", "{j}");
+    assert_eq!(j["Status"], "TIMEOUT", "{j}");
     let results = j["TestResults"].as_array().unwrap();
     let ok_res = results
         .iter()
@@ -6350,7 +6492,7 @@ fn end_to_end_live_parallel_timeout() {
         .iter()
         .find(|r| r["Namespace"] == "demo.hang-test")
         .unwrap();
-    assert_eq!(hang_res["Status"], "error", "{j}");
+    assert_eq!(hang_res["Status"], "timeout", "{j}");
     assert!(
         hang_res["Output"]
             .as_str()
@@ -7368,19 +7510,23 @@ fn runner_input_guards() {
                                 ("value", Value::str_val("\"none\"")),
                                 ("status", Value::List(vec![Value::str_val("done")])),
                             ])
-                        } else if code.contains("__CLJEMBER_RELOAD_OK__") {
+                        } else if code.contains("cljember.agent/reload-json") {
                             seen_reload_clone.lock().unwrap().push(code.to_string());
                             bencode_dict(&[
                                 ("id", Value::str_val(&id)),
-                                ("value", Value::str_val("\"__CLJEMBER_RELOAD_OK__\"")),
+                                ("value", Value::str_val(agent_reload_ok())),
                                 ("status", Value::List(vec![Value::str_val("done")])),
                             ])
-                        } else if code.contains("clojure.test/run-tests") {
+                        } else if code.contains("cljember.agent/run-test-ns-json") {
                             let mode = test_mode_clone.lock().unwrap().clone();
                             let val = if mode == "assertion_syntax_text" {
-                                "\"failed\\t1\\t0\\t1\\t0\\nFAIL in (a-test)\\nexpected: (= \\\"ok\\\" \\\"Syntax error: bad input\\\")\""
+                                agent_test_json(
+                                    "failed",
+                                    [1, 0, 1, 0],
+                                    "FAIL in (a-test)\nexpected: (= \"ok\" \"Syntax error: bad input\")",
+                                )
                             } else {
-                                "\"ok\\t1\\t1\\t0\\t0\\n\""
+                                agent_test_json("ok", [1, 1, 0, 0], "")
                             };
                             bencode_dict(&[
                                 ("id", Value::str_val(&id)),
@@ -7547,7 +7693,7 @@ fn runner_input_guards() {
     );
     let exprs = seen_reload_exprs.lock().unwrap().join("\n");
     assert!(
-        exprs.contains("remove-ns 'demo.del"),
+        exprs.contains(":removed [demo.del]"),
         "non-existent --paths entry present in prior snapshot must be treated as deleted: {exprs}"
     );
     assert!(
@@ -7555,10 +7701,8 @@ fn runner_input_guards() {
         "unsafe filename stem must never be interpolated into Clojure code: {exprs}"
     );
     assert!(
-        exprs.contains(":read-cond :allow")
-            && exprs.contains("remove-method")
-            && exprs.contains("(resolve 'ext/m)"),
-        "remove-method must enable :read-cond :allow and preserve qualified multimethod symbols: {exprs}"
+        exprs.contains(":remove-methods [[ext/m \":q\"] [m \":k\"]]"),
+        "removed defmethods must reach the reload plan with qualified multimethod symbols and dispatch source text: {exprs}"
     );
 
     // 4. Ordinary assertion failure whose message mentions `"Syntax error"` (`status == "failed"`)
@@ -7679,7 +7823,8 @@ fn runner_input_guards() {
 #[test]
 fn cli_help_and_exit_codes() {
     use clap::CommandFactory;
-    use cljember::cli::{Cli, evaluate_pre_bash_hook};
+    use cljember::cli::Cli;
+    let evaluate_pre_bash_hook = pre_bash_in_project;
 
     let bin = env!("CARGO_BIN_EXE_cljember");
     let td = TempDir::new().unwrap();
@@ -7720,11 +7865,52 @@ fn cli_help_and_exit_codes() {
         .output()
         .unwrap();
     assert_eq!(no_deps.status.code(), Some(255));
-    let no_deps_err = String::from_utf8_lossy(&no_deps.stderr);
+    assert!(
+        no_deps.stderr.is_empty(),
+        "JSON output reports host errors on stdout only"
+    );
+    let no_deps_json: serde_json::Value = serde_json::from_slice(&no_deps.stdout).unwrap();
+    assert_eq!(no_deps_json["SchemaVersion"], 1);
+    assert_eq!(no_deps_json["Status"], "ERROR");
+    assert_eq!(no_deps_json["Kind"], "host");
+    assert_eq!(no_deps_json["ExitCode"], 255);
+    let no_deps_err = no_deps_json["Error"].as_str().unwrap();
     assert!(
         no_deps_err.contains("deps.edn not found") && no_deps_err.contains("Hint:"),
         "{no_deps_err}"
     );
+    // `text` / `table` keep the plain `STATUS: ERROR` report on stderr.
+    let no_deps_text = Command::new(bin)
+        .args([
+            "test",
+            "run-changed",
+            "--output",
+            "text",
+            "--project-dir",
+            empty_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(no_deps_text.status.code(), Some(255));
+    assert!(no_deps_text.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&no_deps_text.stderr)
+            .starts_with("STATUS: ERROR\ndeps.edn not found")
+    );
+    // Argument errors use `Kind: "syntax"` and exit code 252, from clap and from validation.
+    for args in [
+        vec!["test", "run-changed", "--no-such-flag"],
+        vec!["test", "run-changed", "--since", "-x"],
+        vec!["agent", "init-config", "--target", "codex", "--write"],
+    ] {
+        let bad = Command::new(bin).args(&args).output().unwrap();
+        assert_eq!(bad.status.code(), Some(252), "{args:?}");
+        let j: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+        assert_eq!(j["Status"], "ERROR", "{args:?}");
+        assert_eq!(j["Kind"], "syntax", "{args:?}");
+        assert_eq!(j["ExitCode"], 252, "{args:?}");
+        assert!(!j["Error"].as_str().unwrap().is_empty(), "{args:?}");
+    }
 
     let dead_port = Command::new(bin)
         .args([
@@ -7740,7 +7926,7 @@ fn cli_help_and_exit_codes() {
         .output()
         .unwrap();
     assert_eq!(dead_port.status.code(), Some(255));
-    let dead_port_err = String::from_utf8_lossy(&dead_port.stderr);
+    let dead_port_err = String::from_utf8_lossy(&dead_port.stdout);
     assert!(
         dead_port_err.contains("not reachable") && dead_port_err.contains("Hint:"),
         "{dead_port_err}"
@@ -7806,6 +7992,26 @@ fn cli_help_and_exit_codes() {
     );
 }
 
+/// `pr-str` of the JSON document `cljember.agent/run-test-ns-json` returns
+/// (`counts` is `[test, pass, fail, error]`).
+fn agent_test_json(status: &str, counts: [u64; 4], output: &str) -> String {
+    let doc = serde_json::json!({
+        "status": status,
+        "test": counts[0],
+        "pass": counts[1],
+        "fail": counts[2],
+        "error": counts[3],
+        "output": output,
+    })
+    .to_string();
+    serde_json::to_string(&doc).unwrap()
+}
+
+/// `pr-str` of a successful `cljember.agent/reload-json` result.
+fn agent_reload_ok() -> String {
+    serde_json::to_string(r#"{"ok":true,"removed":[],"reloaded":[],"swept":[]}"#).unwrap()
+}
+
 #[derive(Debug, Clone)]
 struct RecordedNreplReq {
     op: String,
@@ -7832,7 +8038,26 @@ struct MockNreplServer {
 }
 
 impl MockNreplServer {
+    /// A mock that describes itself as a JVM Clojure nREPL (`eval` op, `clojure` and `java`
+    /// versions).
     fn start<F>(eval_handler: F) -> Self
+    where
+        F: Fn(&RecordedNreplReq) -> Option<MockEvalReply> + Send + Sync + 'static,
+    {
+        let version = |v: &str| {
+            Value::Dict(BTreeMap::from([(
+                "version-string".to_string(),
+                Value::str_val(v),
+            )]))
+        };
+        Self::with_describe(
+            bencode_dict(&[("clojure", version("1.12.0")), ("java", version("21.0.1"))]),
+            eval_handler,
+        )
+    }
+
+    /// A mock whose `describe` reports the given bencoded `versions` dictionary.
+    fn with_describe<F>(versions: Vec<u8>, eval_handler: F) -> Self
     where
         F: Fn(&RecordedNreplReq) -> Option<MockEvalReply> + Send + Sync + 'static,
     {
@@ -7861,6 +8086,7 @@ impl MockNreplServer {
                 let reqs_conn = Arc::clone(&reqs_accept);
                 let handler_conn = Arc::clone(&handler);
                 let seq_conn = Arc::clone(&sess_seq);
+                let versions_conn = versions.clone();
                 workers.push(std::thread::spawn(move || {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                     let Ok(cloned) = stream.try_clone() else {
@@ -7882,10 +8108,18 @@ impl MockNreplServer {
                         reqs_conn.lock().unwrap().push(rec.clone());
                         match rec.op.as_str() {
                             "describe" => {
+                                let versions =
+                                    decode_from_reader(&mut Cursor::new(versions_conn.clone()))
+                                        .unwrap();
+                                let ops = Value::Dict(BTreeMap::from([(
+                                    "eval".to_string(),
+                                    Value::Dict(BTreeMap::new()),
+                                )]));
                                 let resp = bencode_dict(&[
                                     ("id", Value::str_val(&rec.id)),
-                                    ("ops", Value::Dict(BTreeMap::new())),
+                                    ("ops", ops),
                                     ("status", Value::List(vec![Value::str_val("done")])),
+                                    ("versions", versions),
                                 ]);
                                 if stream.write_all(&resp).is_err() {
                                     break;
@@ -8160,7 +8394,17 @@ fn mock_nrepl_protocol_and_fault_harness() {
         ])
         .output()
         .unwrap();
-    assert_eq!(timeout_out.status.code(), Some(255));
+    assert_eq!(timeout_out.status.code(), Some(254));
+    let j_timeout: serde_json::Value = serde_json::from_slice(&timeout_out.stdout).unwrap();
+    assert_eq!(j_timeout["SchemaVersion"], 1);
+    assert_eq!(j_timeout["Status"], "EVAL_TIMEOUT");
+    assert!(
+        j_timeout["Exception"]
+            .as_str()
+            .unwrap()
+            .contains("timed out after 350 ms"),
+        "{j_timeout}"
+    );
     assert!(
         t0.elapsed() < Duration::from_secs(4),
         "mid-frame timeout must finish promptly without Drop stall: {:?}",
@@ -8248,30 +8492,38 @@ fn mock_nrepl_public_paths_retry_kondo_sessions_and_file_param() {
 
     let mock = MockNreplServer::start(move |req| {
         let code = req.code.as_deref().unwrap_or("");
-        if code.contains("__CLJEMBER_RELOAD_OK__") {
+        if code.contains("cljember.agent/reload-json") {
             return Some(MockEvalReply::Frames(vec![bencode_dict(&[
                 ("id", Value::str_val(&req.id)),
-                ("value", Value::str_val("\"__CLJEMBER_RELOAD_OK__\"")),
+                ("value", Value::str_val(agent_reload_ok())),
                 ("status", Value::List(vec![Value::str_val("done")])),
             ])]));
         }
-        if code.contains("newFixedThreadPool") {
+        if code.contains("cljember.agent/run-test-nses-parallel-json") {
             // Parallel run of [demo.a-test demo.b-test]: a-test passes, b-test fails concurrently.
-            let combined = "ok\t1\t1\t0\t0\n\n<<<CLJEMBER-NS-RESULT>>>\nfailed\t1\t0\t1\t0\nFAIL in (b-test)\nexpected: 1\n  actual: 2";
-            let lit = serde_json::to_string(combined).unwrap();
+            let combined = serde_json::json!([
+                {"status": "ok", "test": 1, "pass": 1, "fail": 0, "error": 0, "output": ""},
+                {"status": "failed", "test": 1, "pass": 0, "fail": 1, "error": 0,
+                 "output": "FAIL in (b-test)\nexpected: 1\n  actual: 2"}
+            ])
+            .to_string();
+            let lit = serde_json::to_string(&combined).unwrap();
             return Some(MockEvalReply::Frames(vec![bencode_dict(&[
                 ("id", Value::str_val(&req.id)),
                 ("value", Value::str_val(&lit)),
                 ("status", Value::List(vec![Value::str_val("done")])),
             ])]));
         }
-        if code.contains("clojure.test/run-tests") {
-            let env = if retry_flag.load(Ordering::SeqCst) {
-                "ok\t1\t1\t0\t0\n"
+        if code.contains("cljember.agent/run-test-ns-json") {
+            let lit = if retry_flag.load(Ordering::SeqCst) {
+                agent_test_json("ok", [1, 1, 0, 0], "")
             } else {
-                "failed\t1\t0\t1\t0\nFAIL in (b-test)\npersistent failure"
+                agent_test_json(
+                    "failed",
+                    [1, 0, 1, 0],
+                    "FAIL in (b-test)\npersistent failure",
+                )
             };
-            let lit = serde_json::to_string(env).unwrap();
             return Some(MockEvalReply::Frames(vec![bencode_dict(&[
                 ("id", Value::str_val(&req.id)),
                 ("value", Value::str_val(&lit)),
@@ -8354,7 +8606,7 @@ fn mock_nrepl_public_paths_retry_kondo_sessions_and_file_param() {
         .requests()
         .into_iter()
         .filter_map(|r| r.code)
-        .filter(|c| c.contains("clojure.test/run-tests") && !c.contains("newFixedThreadPool"))
+        .filter(|c| c.contains("cljember.agent/run-test-ns-json"))
         .collect();
     assert_eq!(serial_evals.len(), 1, "{serial_evals:?}");
     assert!(serial_evals[0].contains("'demo.b-test") && !serial_evals[0].contains("'demo.a-test"));
@@ -8603,11 +8855,46 @@ esac
     assert_eq!(ls_table.status.code(), Some(0));
     let table_txt = String::from_utf8_lossy(&ls_table.stdout);
     assert!(
-        table_txt.contains("Port\tPid\tAliases\tProjectDir")
+        table_txt.contains("Port   Pid")
+            && table_txt.contains("Status  Aliases  ProjectDir")
+            && table_txt.contains("  ready   test")
             && table_txt.contains("ws_a")
-            && table_txt.contains("ws_b"),
-        "{table_txt}"
+            && table_txt.contains("ws_b")
+            && !table_txt.contains('\t'),
+        "table output is column-aligned without tabs: {table_txt}"
     );
+    assert!(
+        sessions.iter().all(|s| s["Status"] == "ready"),
+        "{j_ls_sess}"
+    );
+    assert_eq!(j_ls_sess["SchemaVersion"], 1);
+
+    // `text` is the minimal tab-separated form; `--detail` adds diagnostics columns.
+    let ls_text = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args(["repl", "list-sessions", "--detail", "--output", "text"])
+        .output()
+        .unwrap();
+    assert_eq!(ls_text.status.code(), Some(0));
+    let text_txt = String::from_utf8_lossy(&ls_text.stdout);
+    assert!(
+        text_txt.contains(
+            "Port\tPid\tStatus\tAliases\tProjectDir\tUptimeSec\tIdleSec\tIdleTtlSec\tSyncedFiles\tClojure\tJava\tLogPath"
+        ) && text_txt.contains("\tready\ttest\t")
+            && text_txt.contains("\t1.12.0\t21.0.1\t"),
+        "{text_txt}"
+    );
+    let ls_detail = Command::new(bin)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args(["repl", "list-sessions", "--detail"])
+        .output()
+        .unwrap();
+    let j_detail: serde_json::Value = serde_json::from_slice(&ls_detail.stdout).unwrap();
+    let detail = &j_detail["Sessions"][0]["Detail"];
+    assert_eq!(detail["ClojureVersion"], "1.12.0");
+    assert_eq!(detail["JavaVersion"], "21.0.1");
+    assert!(detail["IdleTtlSec"].is_u64() && detail["LogPath"].is_string());
+    assert!(sessions[0].get("Detail").is_none());
 
     for p in [&proj_a, &proj_b] {
         let _ = Command::new(bin)
@@ -8917,17 +9204,16 @@ fn format_test_count() {
 
     let mock = MockNreplServer::start(move |req| {
         let code = req.code.as_deref().unwrap_or("");
-        if code.contains("__CLJEMBER_RELOAD_OK__") {
+        if code.contains("cljember.agent/reload-json") {
             return Some(MockEvalReply::Frames(vec![bencode_dict(&[
                 ("id", Value::str_val(&req.id)),
-                ("value", Value::str_val("\"__CLJEMBER_RELOAD_OK__\"")),
+                ("value", Value::str_val(agent_reload_ok())),
                 ("status", Value::List(vec![Value::str_val("done")])),
             ])]));
         }
-        if code.contains("clojure.test/run-tests") {
+        if code.contains("cljember.agent/run-test-ns-json") {
             let n = count_clone.load(Ordering::SeqCst);
-            let env = format!("ok\t{n}\t{n}\t0\t0\n");
-            let lit = serde_json::to_string(&env).unwrap();
+            let lit = agent_test_json("ok", [n, n, 0, 0], "");
             return Some(MockEvalReply::Frames(vec![bencode_dict(&[
                 ("id", Value::str_val(&req.id)),
                 ("value", Value::str_val(&lit)),
@@ -8970,7 +9256,8 @@ fn format_test_count() {
     let txt1 = String::from_utf8_lossy(&out1.stdout);
     assert!(
         txt1.contains("(1 test, 1 pass, 0 fail, 0 error)")
-            && txt1.contains("\t1 test, 1 pass, 0 fail, 0 error")
+            && txt1.contains("  1 test, 1 pass, 0 fail, 0 error")
+            && !txt1.contains('\t')
             && !txt1.contains("1 tests"),
         "expected singular `1 test` in table output:\n{txt1}"
     );
@@ -8997,8 +9284,268 @@ fn format_test_count() {
         let txt_n = String::from_utf8_lossy(&out_n.stdout);
         let expected = format!("{n} tests, {n} pass, 0 fail, 0 error");
         assert!(
-            txt_n.contains(&format!("({expected})")) && txt_n.contains(&format!("\t{expected}")),
+            txt_n.contains(&format!("({expected})")) && txt_n.contains(&format!("  {expected}")),
             "expected plural `{expected}` in table output:\n{txt_n}"
         );
+        // A namespace that ran 0 tests keeps `STATUS: OK` and exit code 0 but is called out.
+        assert_eq!(
+            txt_n.contains("WARNING: No test namespace covers: demo.one-test (0 tests ran there)"),
+            n == 0,
+            "{txt_n}"
+        );
     }
+}
+
+/// Runs the CLI against `root` with an isolated runtime directory: (exit code, stdout, stderr).
+fn run_cli(root: &Path, runtime: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_cljember"))
+        .env("XDG_RUNTIME_DIR", runtime)
+        .args(args)
+        .arg("--project-dir")
+        .arg(root)
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn init_config_write_merges_settings_idempotently() {
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    fs::write(root.join("deps.edn"), "{:paths [\"src\"]}").unwrap();
+    let args = ["agent", "init-config", "--write"];
+    let settings = root.join(".claude/settings.json");
+
+    let (code, stdout, stderr) = run_cli(root, runtime.path(), &args);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let created: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    assert!(created["hooks"]["PreToolUse"].is_array(), "{created}");
+
+    // Existing keys and foreign hooks survive the merge.
+    fs::write(
+        &settings,
+        r#"{"model":"keep","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"other-tool"}]}]}}"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_cli(root, runtime.path(), &args);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let merged = fs::read_to_string(&settings).unwrap();
+    let j: serde_json::Value = serde_json::from_str(&merged).unwrap();
+    assert_eq!(j["model"], "keep");
+    assert!(merged.contains("other-tool"), "{merged}");
+    assert!(merged.contains("hook-pre-bash"), "{merged}");
+    assert!(merged.contains("hook-post-edit"), "{merged}");
+
+    // A second write changes nothing.
+    let (code, _, _) = run_cli(root, runtime.path(), &args);
+    assert_eq!(code, Some(0));
+    assert_eq!(fs::read_to_string(&settings).unwrap(), merged);
+
+    // An unreadable settings file is reported and left untouched.
+    fs::write(&settings, "{not json").unwrap();
+    let (code, _, _) = run_cli(root, runtime.path(), &args);
+    assert_eq!(code, Some(255));
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "{not json");
+}
+
+#[test]
+fn project_config_keys_and_kaocha_skips() {
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let resolve = || cljember::deps_edn::resolve_project_config(root, &[], &[]);
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(root.join("deps.edn"), "{:paths [\"src\" \"test\"]}").unwrap();
+    fs::write(
+        root.join(".cljember.edn"),
+        "{:scope :affected :lint false :test-macros [defcheck] :def-macros [s/defn] :recycle-threshold 25}",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests.edn"),
+        "#kaocha/v1 {:kaocha.filter/skip [demo.slow-test demo.unit-test/one-var]\n :tests [{:id :unit :skip [demo.suite-test]}]}",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/macro_test.clj"),
+        "(ns demo.macro-test (:require [demo.dsl :refer [defcheck]]))\n(defcheck c (is true))\n",
+    )
+    .unwrap();
+
+    let cfg = resolve().unwrap();
+    assert_eq!(cfg.scope.as_deref(), Some("affected"));
+    assert_eq!(cfg.lint, Some(false));
+    assert_eq!(cfg.recycle_threshold, Some(25));
+    assert!(cfg.def_macros.def_macros.contains("defn"));
+    assert_eq!(
+        cfg.exclude_test_ns.iter().collect::<Vec<_>>(),
+        ["demo.slow-test", "demo.suite-test"]
+    );
+    let graph = cljember::ns_graph::scan_config_graph(root, &cfg).unwrap();
+    assert!(
+        graph.test_namespaces.contains("demo.macro-test"),
+        "a :test-macros form marks a test namespace"
+    );
+
+    for bad in [
+        "{:scope :everything}",
+        "{:lint :yes}",
+        "{:recycle-threshold -1}",
+    ] {
+        fs::write(root.join(".cljember.edn"), bad).unwrap();
+        let err = resolve().expect_err(bad);
+        assert!(err.contains(".cljember.edn"), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn git_changed_since_revision_and_work_tree_detection() {
+    use cljember::runner::{detect_git_changed_since, is_git_work_tree};
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::write(root.join("deps.edn"), "{:paths [\"src\"]}").unwrap();
+    fs::write(root.join("src/demo/a.clj"), "(ns demo.a)\n").unwrap();
+    fs::write(root.join("src/demo/b.clj"), "(ns demo.b)\n").unwrap();
+    assert!(!is_git_work_tree(root));
+    init_git_repo(root);
+    assert!(is_git_work_tree(root));
+
+    fs::write(root.join("src/demo/a.clj"), "(ns demo.a)\n(def x 1)\n").unwrap();
+    fs::remove_file(root.join("src/demo/b.clj")).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "second"]);
+    let (changed, deleted) = detect_git_changed_since(root, "HEAD~1").unwrap();
+    assert_eq!(changed, ["src/demo/a.clj"]);
+    assert_eq!(deleted, ["src/demo/b.clj"]);
+    assert!(detect_git_changed_since(root, "no-such-rev").is_err());
+}
+
+#[test]
+fn end_to_end_live_eval_contracts_defonce_and_hash_fallback() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some() {
+        return;
+    }
+    if Command::new("clojure").arg("--version").output().is_err() {
+        return;
+    }
+    let td = TempDir::new().unwrap();
+    let root = td.path();
+    let runtime = TempDir::new().unwrap();
+    let _guard = StopGuard {
+        bin: env!("CARGO_BIN_EXE_cljember"),
+        runtime: runtime.path(),
+        pdir: root.to_str().unwrap(),
+    };
+    let run = |args: &[&str]| {
+        let (code, stdout, stderr) = run_cli(root, runtime.path(), args);
+        let j: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{e}: stdout={stdout} stderr={stderr}"));
+        (code, j, stderr)
+    };
+    let eval = |code: &str, extra: &[&str]| {
+        let mut args = vec!["repl", "eval-code", "--code", code];
+        args.extend_from_slice(extra);
+        run(&args)
+    };
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::create_dir_all(root.join("test/demo")).unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :deps {org.clojure/clojure {:mvn/version "1.12.0"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    let core = |state: &str, body: &str| {
+        fs::write(
+            root.join("src/demo/core.clj"),
+            format!("(ns demo.core)\n(defonce state (atom {state}))\n{body}\n"),
+        )
+        .unwrap();
+    };
+    core("1", "(defn v [] 1)\n(defn gone [] :old)");
+    fs::write(
+        root.join("src/demo/lonely.clj"),
+        "(ns demo.lonely)\n(defn w [] 1)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test/demo/core_test.clj"),
+        "(ns demo.core-test (:require [clojure.test :refer [deftest is]] [demo.core :as c]))\n(deftest t (is (pos? (c/v))))\n",
+    )
+    .unwrap();
+
+    // `--ns` requires an unloaded project namespace; an unknown namespace is an EVAL_ERROR.
+    let (code, j, _) = eval("(swap! state + 41)", &["--ns", "demo.core"]);
+    assert_eq!((code, &j["Values"][0]), (Some(0), &"42".into()), "{j}");
+    let (code, j, _) = eval("1", &["--ns", "demo.nowhere"]);
+    assert_eq!(code, Some(254), "{j}");
+    assert_eq!(j["Status"], "EVAL_ERROR", "{j}");
+
+    // `--debug` diagnostics go to stderr only.
+    let (code, j, stderr) = eval("1", &["--debug"]);
+    assert_eq!(code, Some(0), "{j}");
+    assert!(!stderr.trim().is_empty(), "--debug must write to stderr");
+
+    // Outside git, `run-changed` uses the content hashes of the previous sync. A changed
+    // `defonce` keeps its value and is reported.
+    core("7", "(defn v [] 2)\n(defn gone [] :old)");
+    let (code, j, _) = run(&["test", "run-changed", "--scope", "affected"]);
+    assert_eq!(code, Some(0), "{j}");
+    assert_eq!(
+        j["ChangedNamespaces"],
+        serde_json::json!(["demo.core"]),
+        "{j}"
+    );
+    assert_eq!(j["TotalTests"], 1, "{j}");
+    assert!(j["Warnings"].to_string().contains("demo.core/state"), "{j}");
+    let (_, j, _) = eval("@demo.core/state", &[]);
+    assert_eq!(j["Values"][0], "42", "{j}");
+
+    // `--no-sync` evaluates against the loaded code even when the working tree is broken.
+    core("7", "(defn v [] (undefined-fn))\n(defn gone [] :old)");
+    let (code, j, _) = eval("(demo.core/v)", &["--no-sync"]);
+    assert_eq!((code, &j["Values"][0]), (Some(0), &"2".into()), "{j}");
+    let (code, j, _) = eval("(demo.core/v)", &[]);
+    assert_eq!(code, Some(254), "{j}");
+    assert_eq!(j["Status"], "COMPILE_ERROR", "{j}");
+
+    // Through an explicit `--port`, a var the source no longer defines is swept in the JVM
+    // while the `defonce` state survives.
+    core("7", "(defn v [] 3)\n(defn gone [] :old)");
+    let (code, j, _) = eval("(demo.core/v)", &[]);
+    assert_eq!((code, &j["Values"][0]), (Some(0), &"3".into()), "{j}");
+    let port = j["Session"]["Port"].to_string();
+    core("7", "(defn v [] 4)");
+    let external = TempDir::new().unwrap();
+    let (code, stdout, stderr) = run_cli(
+        root,
+        external.path(),
+        &[
+            "test",
+            "run-changed",
+            "--paths",
+            "src/demo/core.clj",
+            "--scope",
+            "affected",
+            "--port",
+            &port,
+        ],
+    );
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("demo.core/gone"), "{stdout}");
+    let (_, j, _) = eval(
+        "[(some? (resolve 'demo.core/gone)) @demo.core/state (demo.core/v)]",
+        &["--no-sync"],
+    );
+    assert_eq!(j["Values"][0], "[false 42 4]", "{j}");
 }

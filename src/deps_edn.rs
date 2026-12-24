@@ -3,6 +3,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
+use crate::ns_graph::DefMacros;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Edn {
     Nil,
@@ -468,6 +470,57 @@ pub struct ProjectConfig {
     pub active_paths: Vec<String>,
     /// Selected local dependency roots checked for deps.edn, relative to the project when possible.
     pub local_roots: Vec<String>,
+    /// `.cljember.edn` `:scope` (`smart`, `affected`, or `direct`): default `test run-changed` scope.
+    pub scope: Option<String>,
+    /// `.cljember.edn` `:lint`: whether `test run-changed` runs `clj-kondo` by default.
+    pub lint: Option<bool>,
+    /// `.cljember.edn` `:test-macros` / `:def-macros`: extra definition forms.
+    pub def_macros: DefMacros,
+    /// `.cljember.edn` `:recycle-threshold`: files changed with a HEAD move that recycle the JVM.
+    pub recycle_threshold: Option<usize>,
+}
+
+/// `skip` / `:kaocha.filter/skip` namespace symbols of a Kaocha `tests.edn` (top level and per
+/// test suite). Var-level skips (`ns/test`) and metadata filters are not namespace exclusions.
+pub fn kaocha_skipped_namespaces(tests_edn: &Edn) -> BTreeSet<String> {
+    fn walk(edn: &Edn, out: &mut BTreeSet<String>, depth: usize) {
+        let edn = match edn {
+            Edn::Tagged(_, inner) => inner.as_ref(),
+            other => other,
+        };
+        if edn.as_map().is_none() {
+            return;
+        }
+        for key in ["skip", "kaocha.filter/skip"] {
+            for item in edn.map_get(key).and_then(Edn::as_seq).unwrap_or_default() {
+                if let Some(sym) = item.as_symbol()
+                    && !sym.contains('/')
+                {
+                    out.insert(sym.to_string());
+                }
+            }
+        }
+        if depth == 0 {
+            for key in ["tests", "kaocha/tests"] {
+                for suite in edn.map_get(key).and_then(Edn::as_seq).unwrap_or_default() {
+                    walk(suite, out, depth + 1);
+                }
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(tests_edn, &mut out, 0);
+    out
+}
+
+fn symbol_set(edn: Option<&Edn>) -> BTreeSet<String> {
+    edn.and_then(Edn::as_seq)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| item.as_symbol().or_else(|| item.as_str()))
+        .map(|s| s.rsplit('/').next().unwrap_or(s).to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 const NON_JVM_ALIAS_MARKERS: &[&str] = &[
@@ -592,6 +645,54 @@ pub fn resolve_project_config(
                 }
             }
         }
+        if let Some(scope) = ed.map_get("scope") {
+            let name = scope
+                .as_keyword()
+                .or_else(|| scope.as_str())
+                .or_else(|| scope.as_symbol())
+                .map(|s| s.trim_start_matches(':').to_string());
+            match name.as_deref() {
+                Some("smart" | "affected" | "direct") => cfg.scope = name,
+                _ => {
+                    return Err(format!(
+                        "invalid :scope in {}: expected :smart, :affected, or :direct",
+                        override_path.display()
+                    ));
+                }
+            }
+        }
+        match ed.map_get("lint") {
+            Some(Edn::Bool(b)) => cfg.lint = Some(*b),
+            Some(_) => {
+                return Err(format!(
+                    "invalid :lint in {}: expected true or false",
+                    override_path.display()
+                ));
+            }
+            None => {}
+        }
+        match ed.map_get("recycle-threshold") {
+            Some(Edn::Int(n)) if *n >= 0 => cfg.recycle_threshold = Some(*n as usize),
+            Some(_) => {
+                return Err(format!(
+                    "invalid :recycle-threshold in {}: expected a non-negative integer (0 disables bulk recycling)",
+                    override_path.display()
+                ));
+            }
+            None => {}
+        }
+        cfg.def_macros = DefMacros {
+            test_macros: symbol_set(ed.map_get("test-macros")),
+            def_macros: symbol_set(ed.map_get("def-macros")),
+        };
+    }
+
+    // Namespaces skipped by a Kaocha `tests.edn` are excluded from test discovery as well.
+    if let Ok(src) = fs::read_to_string(project_dir.join("tests.edn"))
+        && let Ok(tests_edn) = parse_edn(&src)
+    {
+        cfg.exclude_test_ns
+            .extend(kaocha_skipped_namespaces(&tests_edn));
     }
 
     for ex in explicit_excludes {

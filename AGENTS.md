@@ -15,22 +15,35 @@ commits, and documentation in English. Default branch is `master`.
 - **Rust host**:
   - `src/cli.rs`: AWS-CLI grammar (`<cli> [global opts] <command> <subcommand> [--param value ...]`),
     `--output json|text|table`, `file://` values, `help` at every level, exit codes `0/252/254/255`,
-    and the `agent` command family (`agent init-config`, `agent hook-pre-bash` blocking cold
-    `clojure`/`clj`/`java clojure.main` test and script runs, and `agent hook-post-edit`).
-  - `src/code_intel.rs`: Zero-JVM `tree-sitter-clojure` code intelligence (`code slice` 1-hop call
-    graph, `:kw` dataflow, windowed line-numbered source excerpts, and related `deftest`s), cached
-    `repl warm-up --context` project map, failing `deftest` source extraction, and post-edit
-    delimiter/syntax diagnostics.
+    and command dispatch.
+  - `src/output.rs`: `OutputFormat`, `SchemaVersion` JSON reports and the JSON error envelope,
+    column-aligned `table` and tab-separated `text` rendering, and `--debug` stderr diagnostics.
+  - `src/hooks.rs`: The `agent` command family logic: `agent hook-pre-bash` (blocks cold
+    `clojure`/`clj`/`java clojure.main`/`bin/kaocha` test and script runs inside a `deps.edn`
+    project), `agent hook-post-edit`, and the `agent init-config --write` settings merge.
+  - `src/code_intel/`: Zero-JVM `tree-sitter-clojure` code intelligence: `scan` (per-file
+    analysis and project scan), `slice` (`code slice` 1-hop call graph and windowed line-numbered
+    excerpts), `keyword_flow` (`:kw` dataflow), `context` (cached `repl warm-up --context` project
+    map and hub namespaces), and `syntax` (failing `deftest` source extraction and post-edit
+    delimiter/syntax diagnostics).
   - `src/bencode.rs`: Direct TCP Bencode codec and nREPL client (zero JVM/Babashka dependency).
-  - `src/deps_edn.rs`: EDN parser, `.cljember.edn` overrides (`:aliases`, `:env`, `:exclude-test-ns`),
-    deterministic JVM test-alias selection, and shared trailing `-Sdeps` `:__cljember_nrepl`
-    `:main-opts` spawn argument builder.
+  - `src/deps_edn.rs`: EDN parser, `.cljember.edn` overrides (`:aliases`, `:env`,
+    `:exclude-test-ns`, `:scope`, `:lint`, `:test-macros`, `:def-macros`, `:recycle-threshold`),
+    Kaocha `tests.edn` namespace skips, deterministic JVM test-alias selection, and shared trailing
+    `-Sdeps` `:__cljember_nrepl` `:main-opts` spawn argument builder.
   - `src/ns_graph.rs`: Classpath-scoped, `#?(:clj ...)` reader-conditional-aware `tree-sitter-clojure`
     namespace dependency, `deftest`/`defspec`, and top-level AST definition extractor.
-  - `src/daemon.rs`: `.nrepl-port` discovery, managed background nREPL daemon lifecycle in
-    `$XDG_RUNTIME_DIR/cljember/`, manifest hash invalidation, idle TTL watchdog.
-  - `src/runner.rs`: AST-diffed `ns-unmap` + reverse-closure topological reload + bounded
-    affected test execution + `clj-kondo` check.
+  - `src/daemon.rs`: Strict `.nrepl-port` discovery (`eval` op, `clojure`/`java` versions, and
+    `user.dir` match), managed background nREPL daemon lifecycle in `$XDG_RUNTIME_DIR/cljember/`,
+    manifest hash invalidation, idle TTL watchdog, and session listing.
+  - `src/runner/`: `sync` (changed-file detection, workspace hash sync, and AST snapshots),
+    `reload` (reload plan and `cljember.agent` loading), `test_exec` (`test run-changed` and
+    `test run-namespaces`), `eval` (`repl eval-code`), `lint` (`clj-kondo`), and `trace` (ANSI
+    stripping, stack-trace trimming, and stale-protocol detection).
+- **JVM helper (`clj/src/cljember/agent.clj`)**: The `cljember.agent` namespace embedded with
+  `include_str!` and loaded over nREPL: JSON-returning reload, var sweep, test, and eval helpers.
+  Its `clojure.test` suite lives in `clj/test/` and runs with
+  `cljember test run-namespaces --project-dir clj --namespaces cljember.agent-test`.
 
 ## Verification
 

@@ -275,6 +275,8 @@ pub struct NreplClient {
     session: Option<String>,
     next_id: u64,
     poisoned: bool,
+    timeout: Duration,
+    timed_out: bool,
 }
 
 fn send_control_on_fresh_conn(
@@ -326,7 +328,25 @@ impl NreplClient {
             session: None,
             next_id: 1,
             poisoned: false,
+            timeout,
+            timed_out: false,
         })
+    }
+
+    /// Whether the last failed `eval` hit the read timeout (the evaluation was then interrupted).
+    pub fn timed_out(&self) -> bool {
+        self.timed_out
+    }
+
+    /// Read timeout this client was connected with.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Replace a poisoned connection with a fresh one to the same port (new nREPL session).
+    pub fn reconnect(&mut self) -> Result<(), String> {
+        *self = Self::connect(self.port, self.timeout)?;
+        Ok(())
     }
 
     /// Adjust the per-read socket timeout (e.g. for a long batched eval).
@@ -457,6 +477,7 @@ impl NreplClient {
         if self.poisoned {
             return Err("nREPL socket poisoned by prior error".to_string());
         }
+        self.timed_out = false;
         if self.session.is_none() {
             self.clone_session()?;
         }
@@ -489,6 +510,7 @@ impl NreplClient {
                     self.poisoned = true;
                     if err.timed_out {
                         let _ = self.interrupt(&id);
+                        self.timed_out = true;
                     }
                     return Err(err.msg);
                 }
