@@ -18,4 +18,5 @@ jobs:
       - uses: cachix/install-nix-action@v32.1.1
       - run: nix develop --command make check
       - run: nix build
+      - run: nix develop --command ./result/bin/cljember test run-namespaces --project-dir clj --namespaces cljember.agent-test
       - run: nix run . -- --version

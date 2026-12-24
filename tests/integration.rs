@@ -7905,6 +7905,11 @@ fn cli_help_and_exit_codes() {
     ] {
         let bad = Command::new(bin).args(&args).output().unwrap();
         assert_eq!(bad.status.code(), Some(252), "{args:?}");
+        assert!(
+            bad.stderr.is_empty(),
+            "expected empty stderr for {args:?}, got: {}",
+            String::from_utf8_lossy(&bad.stderr)
+        );
         let j: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
         assert_eq!(j["Status"], "ERROR", "{args:?}");
         assert_eq!(j["Kind"], "syntax", "{args:?}");

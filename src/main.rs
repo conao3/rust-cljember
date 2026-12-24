@@ -28,8 +28,8 @@ fn main() -> ExitCode {
                 err.kind(),
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
             );
-            let _ = err.print();
             if is_help_or_version {
+                let _ = err.print();
                 return ExitCode::from(EXIT_OK as u8);
             }
             let args: Vec<String> = std::env::args().skip(1).collect();
@@ -44,6 +44,8 @@ fn main() -> ExitCode {
                         first.trim_start_matches("error: ")
                     )
                 );
+            } else {
+                let _ = err.print();
             }
             return ExitCode::from(EXIT_SYNTAX as u8);
         }
