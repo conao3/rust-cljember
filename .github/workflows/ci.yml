@@ -16,7 +16,38 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32.1.1
+      # leanfran and leankeel are in no binary cache, so reuse the outputs a master run built.
+      # Every step here may fail: the dev shell then builds them as before.
+      - id: tools
+        uses: actions/cache/restore@v6.1.0
+        continue-on-error: true
+        with:
+          path: ~/nix-tools
+          key: nix-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+      - name: Import the locally built dev shell tools
+        if: steps.tools.outputs.cache-hit == 'true'
+        continue-on-error: true
+        run: |
+          xargs nix-store --realise < ~/nix-tools/references > /dev/null
+          nix-store --import < ~/nix-tools/export
       - run: nix develop --command make check
       - run: nix build
       - run: nix develop --command ./result/bin/cljember test run-namespaces --project-dir clj --namespaces cljember.agent-test
       - run: nix run . -- --version
+      - name: Export the locally built dev shell tools
+        id: export
+        if: github.event_name == 'push' && steps.tools.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: |
+          mkdir -p ~/nix-tools
+          nix develop --profile "$RUNNER_TEMP/dev-shell" --command true
+          nix path-info --recursive --sigs "$RUNNER_TEMP/dev-shell" | awk '$2 == "ultimate" { print $1 }' > ~/nix-tools/paths
+          xargs nix-store --query --references < ~/nix-tools/paths | sort -u | grep -vxFf ~/nix-tools/paths > ~/nix-tools/references
+          xargs nix-store --export < ~/nix-tools/paths > ~/nix-tools/export
+      # Only pushes to master write the cache; pull requests can read it but never fill it.
+      - uses: actions/cache/save@v6.1.0
+        if: steps.export.outcome == 'success'
+        continue-on-error: true
+        with:
+          path: ~/nix-tools
+          key: ${{ steps.tools.outputs.cache-primary-key }}

@@ -819,9 +819,10 @@ pub(crate) unsafe fn l_generated_iterateReach(
     let mut x_5: Obj = rt::lean_box(0);
     let mut x_6: u8 = 0;
     let mut x_7: Obj = rt::lean_box(0);
-    let mut x_8: Obj = rt::lean_box(0);
+    let mut x_8: u8 = 0;
     let mut x_9: Obj = rt::lean_box(0);
     let mut x_10: Obj = rt::lean_box(0);
+    let mut x_11: Obj = rt::lean_box(0);
     let mut __blk: u32 = 0;
     'body: loop {
         match __blk {
@@ -835,24 +836,36 @@ pub(crate) unsafe fn l_generated_iterateReach(
                         return x_4;
                     }
                     0 => {
-                        x_7 = rt::lean_unsigned_to_nat(1u32);
-                        x_8 = rt::lean_nat_sub(x_1, x_7);
-                        rt::lean_dec(x_1);
                         rt::lean_inc(x_2);
-                        x_9 = l_generated_expandOnce(x_2, x_3, x_4);
-                        rt::lean_dec(x_4);
-                        {
-                            let t_0 = x_8;
-                            let t_1 = x_2;
-                            let t_2 = x_3;
-                            let t_3 = x_9;
-                            x_1 = t_0;
-                            x_2 = t_1;
-                            x_3 = t_2;
-                            x_4 = t_3;
+                        x_7 = l_generated_expandOnce(x_2, x_3, x_4);
+                        x_8 = l_List_beq___at___00generated_iterateReach_spec__0(x_7, x_4);
+                        match x_8 as u32 {
+                            0 => {
+                                rt::lean_dec(x_4);
+                                x_9 = rt::lean_unsigned_to_nat(1u32);
+                                x_10 = rt::lean_nat_sub(x_1, x_9);
+                                rt::lean_dec(x_1);
+                                {
+                                    let t_0 = x_10;
+                                    let t_1 = x_2;
+                                    let t_2 = x_3;
+                                    let t_3 = x_7;
+                                    x_1 = t_0;
+                                    x_2 = t_1;
+                                    x_3 = t_2;
+                                    x_4 = t_3;
+                                }
+                                __blk = 0;
+                                continue 'body;
+                            }
+                            1 => {
+                                rt::lean_dec(x_7);
+                                rt::lean_dec(x_2);
+                                rt::lean_dec(x_1);
+                                return x_4;
+                            }
+                            _ => rt::lean_internal_panic_unreachable(),
                         }
-                        __blk = 0;
-                        continue 'body;
                     }
                     _ => rt::lean_internal_panic_unreachable(),
                 }
@@ -1041,6 +1054,85 @@ pub(crate) unsafe fn l_generated_stepReach(mut x_1: Obj, mut x_2: Obj, mut x_3: 
             return x_4;
         }
         _ => rt::lean_internal_panic_unreachable(),
+    }
+}
+
+#[allow(
+    dead_code,
+    non_snake_case,
+    unused_mut,
+    unused_assignments,
+    unused_variables,
+    unreachable_code,
+    unused_unsafe,
+    clippy::all
+)]
+pub(crate) unsafe fn l_List_beq___at___00generated_iterateReach_spec__0(
+    mut x_1: Obj,
+    mut x_2: Obj,
+) -> u8 {
+    let mut x_3: u8 = 0;
+    let mut x_4: u8 = 0;
+    let mut x_5: u8 = 0;
+    let mut x_6: Obj = rt::lean_box(0);
+    let mut x_7: Obj = rt::lean_box(0);
+    let mut x_8: Obj = rt::lean_box(0);
+    let mut x_9: Obj = rt::lean_box(0);
+    let mut x_10: u64 = 0;
+    let mut x_11: u64 = 0;
+    let mut x_12: u8 = 0;
+    let mut x_13: u8 = 0;
+    let mut __blk: u32 = 0;
+    'body: loop {
+        match __blk {
+            0 => match rt::lean_obj_tag(x_1) {
+                0 => match rt::lean_obj_tag(x_2) {
+                    0 => {
+                        x_3 = 1u8;
+                        return x_3;
+                    }
+                    1 => {
+                        x_4 = 0u8;
+                        return x_4;
+                    }
+                    _ => rt::lean_internal_panic_unreachable(),
+                },
+                1 => match rt::lean_obj_tag(x_2) {
+                    0 => {
+                        x_5 = 0u8;
+                        return x_5;
+                    }
+                    1 => {
+                        x_6 = rt::lean_ctor_get(x_1, 0);
+                        x_7 = rt::lean_ctor_get(x_1, 1);
+                        x_8 = rt::lean_ctor_get(x_2, 0);
+                        x_9 = rt::lean_ctor_get(x_2, 1);
+                        x_10 = rt::lean_unbox_uint64(x_6);
+                        x_11 = rt::lean_unbox_uint64(x_8);
+                        x_12 = rt::lean_uint64_dec_eq(x_10, x_11);
+                        match x_12 as u32 {
+                            0 => {
+                                return x_12;
+                            }
+                            1 => {
+                                {
+                                    let t_0 = x_7;
+                                    let t_1 = x_9;
+                                    x_1 = t_0;
+                                    x_2 = t_1;
+                                }
+                                __blk = 0;
+                                continue 'body;
+                            }
+                            _ => rt::lean_internal_panic_unreachable(),
+                        }
+                    }
+                    _ => rt::lean_internal_panic_unreachable(),
+                },
+                _ => rt::lean_internal_panic_unreachable(),
+            },
+            _ => rt::lean_internal_panic_unreachable(),
+        }
     }
 }
 

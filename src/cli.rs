@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::code_intel::{
     DEFAULT_CONTEXT_MAX_CHARS, DEFAULT_SLICE_DEPTH, DEFAULT_SLICE_MAX_BYTES,
-    DEFAULT_SLICE_MAX_DEFS, SliceOptions, build_repo_context, code_slice, render_slice_text,
+    DEFAULT_SLICE_MAX_DEFS, SliceOptions, build_repo_context, code_slice, render_slice_text_within,
 };
 use crate::daemon::{list_sessions, stop_session, warm_up};
 use crate::deps_edn::{ProjectConfig, resolve_default_project_dir, resolve_project_config};
@@ -905,7 +905,7 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
                 match output {
                     OutputFormat::Json => print_json(&report),
                     OutputFormat::Table | OutputFormat::Text => {
-                        print!("{}", render_slice_text(&report))
+                        print!("{}", render_slice_text_within(&report, args.max_bytes))
                     }
                 }
                 Ok(if report.status == "OK" {

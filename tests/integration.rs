@@ -5367,23 +5367,30 @@ fn bencode_limits_and_timeout() {
         conn1.flush().unwrap();
 
         // Accept follow-up separate TCP connections for `interrupt` (and `close` on Drop).
-        listener.set_nonblocking(false).unwrap();
-        for _ in 0..2 {
-            if let Ok((mut conn_aux, _)) = listener.accept() {
-                let _ = conn_aux.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut r_aux = BufReader::new(conn_aux.try_clone().unwrap());
-                if let Ok(req_aux) = decode_from_reader(&mut r_aux) {
-                    if let Some(op) = req_aux.get_str("op") {
-                        seen_clone.lock().unwrap().push(op.to_string());
-                    }
-                    if let Some(aux_id) = req_aux.get_str("id") {
-                        let done = bencode_dict(&[
-                            ("id", Value::str_val(aux_id)),
-                            ("status", Value::List(vec![Value::str_val("done")])),
-                        ]);
-                        let _ = conn_aux.write_all(&done);
-                        let _ = conn_aux.flush();
-                    }
+        // Polling with a deadline keeps a missing connection an assertion failure, not a hang.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut accepted = 0;
+        while accepted < 2 && std::time::Instant::now() < deadline {
+            let Ok((mut conn_aux, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            accepted += 1;
+            conn_aux.set_nonblocking(false).unwrap();
+            let _ = conn_aux.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut r_aux = BufReader::new(conn_aux.try_clone().unwrap());
+            if let Ok(req_aux) = decode_from_reader(&mut r_aux) {
+                if let Some(op) = req_aux.get_str("op") {
+                    seen_clone.lock().unwrap().push(op.to_string());
+                }
+                if let Some(aux_id) = req_aux.get_str("id") {
+                    let done = bencode_dict(&[
+                        ("id", Value::str_val(aux_id)),
+                        ("status", Value::List(vec![Value::str_val("done")])),
+                    ]);
+                    let _ = conn_aux.write_all(&done);
+                    let _ = conn_aux.flush();
                 }
             }
         }
@@ -9550,4 +9557,104 @@ fn end_to_end_live_eval_contracts_defonce_and_hash_fallback() {
         &["--no-sync"],
     );
     assert_eq!(j["Values"][0], "[false 42 4]", "{j}");
+}
+
+/// Run `code slice --output text` on a single-file `demo` namespace.
+fn slice_text(src: &str, args: &[&str]) -> String {
+    let td = TempDir::new().unwrap();
+    fs::create_dir_all(td.path().join("src")).unwrap();
+    fs::write(td.path().join("deps.edn"), r#"{:paths ["src"]}"#).unwrap();
+    fs::write(td.path().join("src/demo.clj"), src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cljember"))
+        .args(["code", "slice", "--output", "text", "--project-dir"])
+        .arg(td.path())
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn slice_keeps_same_line_definitions_distinct() {
+    let src = "(ns demo)\n(defn a [] 1) (defn b [] (a))\n(defn c [] [(a) (b)])\n";
+    for symbols in ["a,b", "b,a", "a,b,a"] {
+        let t = slice_text(src, &["--symbols", symbols]);
+        assert!(t.contains("matched 2, graph 2, defs 2"), "{t}");
+        assert!(t.contains("[] | calls: demo/a | called-by: demo/c"), "{t}");
+        assert!(t.contains("called-by: demo/b, demo/c"), "{t}");
+    }
+}
+
+#[test]
+fn slice_resolves_calls_by_lexical_scope() {
+    let calls = |form: &str| {
+        let t = slice_text(
+            &format!("(ns demo)\n(defn helper [& _] 1)\n{form}\n"),
+            &["--symbols", "probe"],
+        );
+        assert!(t.contains("matched 1"), "{t}");
+        t.contains("calls: demo/helper")
+    };
+    for form in [
+        "(defn probe [] [(helper) (let [helper 0] helper)])",
+        "(defn probe [id] (let [helper (helper id)] (str helper)))",
+        "(defn probe [] (if-let [helper nil] helper (helper)))",
+        "(defn probe [m] (let [{:keys [helper] :or {helper (helper)}} m] helper))",
+        "(defn probe ([helper] helper) ([a b] (helper a b)))",
+        "(defn probe [xs] (for [helper (helper xs)] helper))",
+        "(defn probe [] (try 1 (catch Exception helper helper)) (helper))",
+        "(defn probe [] (as-> (helper) helper (inc helper)))",
+        "(defn probe [xs] (mapv (fn [helper] helper) xs) (helper))",
+    ] {
+        assert!(calls(form), "missing call: {form}");
+    }
+    for form in [
+        "(defn probe [helper] (helper))",
+        "(defn probe [{:keys [helper]}] #(helper %))",
+        "(defn probe [[a & helper :as all]] (helper a all))",
+        "(defn probe [m] (let [{helper :h :or {helper 1}} m] (helper)))",
+        "(defn probe [] (letfn [(other [] (helper)) (helper [] 1)] (helper)))",
+        "(defn probe [xs] (for [x xs :let [helper x] :when (helper)] (helper x)))",
+        "(defn probe [xs] (doseq [helper xs] (helper)))",
+        "(defn probe [] (as-> 1 helper (helper)))",
+        "(defn probe [] (try 1 (catch Exception helper (helper))))",
+        "(defn probe [] (fn helper [] (helper)))",
+        "(defn probe [helper] (let [x 1 helper (helper x)] (helper)))",
+    ] {
+        assert!(!calls(form), "shadowed call reported: {form}");
+    }
+}
+
+#[test]
+fn slice_text_stays_within_max_bytes() {
+    let mut src = String::from("(ns demo)\n");
+    for i in 0..180 {
+        src.push_str(&format!(
+            "(defn func-{i:03} [x]\n  (func-{:03} (assoc x :status {i})))\n",
+            (i + 1) % 180
+        ));
+    }
+    let list = |prefix: &str, n: usize| {
+        let names: Vec<String> = (0..n).map(|i| format!("{prefix}-{i:03}")).collect();
+        names.join(",")
+    };
+    let (found, missing) = (list("func", 120), list("no.such/zzz", 60));
+    for query in [
+        ["--symbols", found.as_str()],
+        ["--symbols", missing.as_str()],
+        ["--query", ":status"],
+        ["--ns", "demo"],
+    ] {
+        let full = slice_text(&src, &[&query[..], &["--max-bytes", "1000000"]].concat());
+        for cap in [0, 64, 300, 1000, 2000, 4000, 10240] {
+            let cap_arg = cap.to_string();
+            let t = slice_text(&src, &[&query[..], &["--max-bytes", &cap_arg]].concat());
+            assert!(t.len() <= cap, "{} > {cap}: {t}", t.len());
+            assert!(cap < 300 || t == full || t.contains("| truncated"), "{t}");
+        }
+    }
+    // Elided entries are counted, never dropped silently.
+    let t = slice_text(&src, &["--symbols", &missing, "--max-bytes", "1000"]);
+    assert!(t.contains(";; not found: no.such/zzz-000"), "{t}");
+    assert!(t.contains("+50 more"), "{t}");
 }

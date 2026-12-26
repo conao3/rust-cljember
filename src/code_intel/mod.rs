@@ -16,6 +16,7 @@ pub use context::{
 };
 pub use keyword_flow::{KeyFlow, KeyHit, KeyRole};
 pub use scan::{FileIntel, ProjectIntel, RichDef, analyze_source, intel_paths, scan_project};
+pub(crate) use slice::render_slice_text_within;
 pub use slice::{
     DEFAULT_SLICE_DEPTH, DEFAULT_SLICE_MAX_BYTES, DEFAULT_SLICE_MAX_DEFS, DefSnippet, SliceNode,
     SliceOptions, SliceReport, code_slice, render_slice_text, slice_in,

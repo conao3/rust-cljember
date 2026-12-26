@@ -11,7 +11,9 @@ def iterateReach (fuel : Nat) (nodes : List UInt64) (edges : List (UInt64 × UIn
     (acc : List UInt64) : List UInt64 :=
   match fuel with
   | 0 => acc
-  | fuel' + 1 => iterateReach fuel' nodes edges (expandOnce nodes edges acc)
+  | fuel' + 1 =>
+    let next := expandOnce nodes edges acc
+    if next == acc then acc else iterateReach fuel' nodes edges next
 
 def reverseClosure (nodes : List UInt64) (edges : List (UInt64 × UInt64))
     (changed : List UInt64) : List UInt64 :=
@@ -79,6 +81,20 @@ private theorem expandOnce_mono_set (nodes : List UInt64) (edges : List (UInt64 
   · exact Or.inl (h u hua)
   · exact Or.inr ⟨e, he, he1, h e.2 he2⟩
 
+private theorem iterateReach_fixed (fuel : Nat) (nodes : List UInt64)
+    (edges : List (UInt64 × UInt64)) (acc : List UInt64)
+    (hfix : expandOnce nodes edges acc = acc) :
+    iterateReach fuel nodes edges acc = acc := by
+  cases fuel <;> simp [iterateReach, hfix]
+
+private theorem iterateReach_succ (fuel : Nat) (nodes : List UInt64)
+    (edges : List (UInt64 × UInt64)) (acc : List UInt64) :
+    iterateReach (fuel + 1) nodes edges acc =
+      iterateReach fuel nodes edges (expandOnce nodes edges acc) := by
+  by_cases hfix : expandOnce nodes edges acc = acc
+  case pos => simp [iterateReach_fixed, hfix]
+  case neg => simp [iterateReach, hfix]
+
 private theorem iterateReach_subset_nodes (fuel : Nat) (nodes : List UInt64)
     (edges : List (UInt64 × UInt64)) (acc : List UInt64)
     (hsub : ∀ u ∈ acc, u ∈ nodes) :
@@ -86,6 +102,7 @@ private theorem iterateReach_subset_nodes (fuel : Nat) (nodes : List UInt64)
   induction fuel generalizing acc with
   | zero => exact hsub
   | succ f ih =>
+    rw [iterateReach_succ]
     exact ih (expandOnce nodes edges acc) (expandOnce_subset_nodes nodes edges acc)
 
 private theorem iterateReach_contains_acc (fuel : Nat) (nodes : List UInt64)
@@ -95,6 +112,7 @@ private theorem iterateReach_contains_acc (fuel : Nat) (nodes : List UInt64)
   induction fuel generalizing acc with
   | zero => intro u hu; exact hu
   | succ f ih =>
+    rw [iterateReach_succ]
     intro u hu
     have hu1 := expandOnce_mono_acc nodes edges acc hsub u hu
     exact ih (expandOnce nodes edges acc) (expandOnce_subset_nodes nodes edges acc) u hu1
@@ -106,6 +124,7 @@ private theorem iterateReach_mono (fuel : Nat) (nodes : List UInt64)
   induction fuel generalizing a b with
   | zero => exact h
   | succ f ih =>
+    rw [iterateReach_succ, iterateReach_succ]
     exact ih (expandOnce_mono_set nodes edges h)
 
 private theorem iterateReach_sound (fuel : Nat) (nodes : List UInt64)
@@ -116,6 +135,7 @@ private theorem iterateReach_sound (fuel : Nat) (nodes : List UInt64)
   induction fuel generalizing acc with
   | zero => exact hacc
   | succ f ih =>
+    rw [iterateReach_succ]
     apply ih
     intro u hu
     rcases (mem_expandOnce_iff nodes edges acc u).mp hu with ⟨hun, hor⟩
@@ -163,6 +183,7 @@ private theorem iterateReach_step_eq (nodes : List UInt64) (edges : List (UInt64
   | zero => intro u; rfl
   | succ f ih =>
     intro u
+    rw [iterateReach_succ]
     have heq_set : ∀ x, x ∈ expandOnce nodes edges acc ↔ x ∈ acc := fun x =>
       ⟨hfix x, expandOnce_mono_acc nodes edges acc hsub x⟩
     have hfix' : ∀ x ∈ expandOnce nodes edges (expandOnce nodes edges acc),
@@ -208,6 +229,7 @@ private theorem iterateReach_closed_aux (fuel : Nat) (nodes : List UInt64)
           cases hcx : acc.contains x
           · rfl
           · exact False.elim (hxnot (List.contains_iff_mem.mp hcx))
+      rw [iterateReach_succ]
       exact ih (expandOnce nodes edges acc) (expandOnce_subset_nodes nodes edges acc) (by omega)
     · have hfix : ∀ u ∈ expandOnce nodes edges acc, u ∈ acc := by
         intro u hu

@@ -8,7 +8,7 @@ use tree_sitter::Node;
 use super::scan::{
     FileIntel, ProjectIntel, head_short, line_of, path_rank, split_sym, truncate_chars,
 };
-use super::slice::{FN_LIKE, LET_LIKE, Linker, def_id, is_test_kind};
+use super::slice::{DefId, FN_LIKE, LET_LIKE, Linker, def_id, is_test_kind};
 use crate::ns_graph::{clj_forms, keyword_text, symbol_text};
 
 /// Keyword dataflow of one `:kw` query token (top write/dispatch/read hits).
@@ -49,7 +49,7 @@ pub(super) fn keyword_flows<'a>(
     linker: &mut Linker<'a>,
     keys: &[(KeySpec, String)],
     in_scope: &dyn Fn(&str) -> bool,
-) -> (Vec<KeyFlow>, BTreeSet<(&'a str, usize)>) {
+) -> (Vec<KeyFlow>, BTreeSet<DefId>) {
     let mut boost = BTreeSet::new();
     let mut flows = Vec::new();
     if keys.is_empty() {

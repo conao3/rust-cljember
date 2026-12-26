@@ -12,7 +12,9 @@ leanfran::lean! {
         (acc : List UInt64) : List UInt64 :=
       match fuel with
       | 0 => acc
-      | fuel' + 1 => iterateReach fuel' nodes edges (expandOnce nodes edges acc)
+      | fuel' + 1 =>
+        let next := expandOnce nodes edges acc
+        if next == acc then acc else iterateReach fuel' nodes edges next
 
     def reverseClosure (nodes : List UInt64) (edges : List (UInt64 × UInt64))
         (changed : List UInt64) : List UInt64 :=
@@ -80,6 +82,20 @@ leanfran::lean! {
       · exact Or.inl (h u hua)
       · exact Or.inr ⟨e, he, he1, h e.2 he2⟩
 
+    private theorem iterateReach_fixed (fuel : Nat) (nodes : List UInt64)
+        (edges : List (UInt64 × UInt64)) (acc : List UInt64)
+        (hfix : expandOnce nodes edges acc = acc) :
+        iterateReach fuel nodes edges acc = acc := by
+      cases fuel <;> simp [iterateReach, hfix]
+
+    private theorem iterateReach_succ (fuel : Nat) (nodes : List UInt64)
+        (edges : List (UInt64 × UInt64)) (acc : List UInt64) :
+        iterateReach (fuel + 1) nodes edges acc =
+          iterateReach fuel nodes edges (expandOnce nodes edges acc) := by
+      by_cases hfix : expandOnce nodes edges acc = acc
+      case pos => simp [iterateReach_fixed, hfix]
+      case neg => simp [iterateReach, hfix]
+
     private theorem iterateReach_subset_nodes (fuel : Nat) (nodes : List UInt64)
         (edges : List (UInt64 × UInt64)) (acc : List UInt64)
         (hsub : ∀ u ∈ acc, u ∈ nodes) :
@@ -87,6 +103,7 @@ leanfran::lean! {
       induction fuel generalizing acc with
       | zero => exact hsub
       | succ f ih =>
+        rw [iterateReach_succ]
         exact ih (expandOnce nodes edges acc) (expandOnce_subset_nodes nodes edges acc)
 
     private theorem iterateReach_contains_acc (fuel : Nat) (nodes : List UInt64)
@@ -96,6 +113,7 @@ leanfran::lean! {
       induction fuel generalizing acc with
       | zero => intro u hu; exact hu
       | succ f ih =>
+        rw [iterateReach_succ]
         intro u hu
         have hu1 := expandOnce_mono_acc nodes edges acc hsub u hu
         exact ih (expandOnce nodes edges acc) (expandOnce_subset_nodes nodes edges acc) u hu1
@@ -107,6 +125,7 @@ leanfran::lean! {
       induction fuel generalizing a b with
       | zero => exact h
       | succ f ih =>
+        rw [iterateReach_succ, iterateReach_succ]
         exact ih (expandOnce_mono_set nodes edges h)
 
     private theorem iterateReach_sound (fuel : Nat) (nodes : List UInt64)
@@ -117,6 +136,7 @@ leanfran::lean! {
       induction fuel generalizing acc with
       | zero => exact hacc
       | succ f ih =>
+        rw [iterateReach_succ]
         apply ih
         intro u hu
         rcases (mem_expandOnce_iff nodes edges acc u).mp hu with ⟨hun, hor⟩
@@ -164,6 +184,7 @@ leanfran::lean! {
       | zero => intro u; rfl
       | succ f ih =>
         intro u
+        rw [iterateReach_succ]
         have heq_set : ∀ x, x ∈ expandOnce nodes edges acc ↔ x ∈ acc := fun x =>
           ⟨hfix x, expandOnce_mono_acc nodes edges acc hsub x⟩
         have hfix' : ∀ x ∈ expandOnce nodes edges (expandOnce nodes edges acc),
@@ -209,6 +230,7 @@ leanfran::lean! {
               cases hcx : acc.contains x
               · rfl
               · exact False.elim (hxnot (List.contains_iff_mem.mp hcx))
+          rw [iterateReach_succ]
           exact ih (expandOnce nodes edges acc) (expandOnce_subset_nodes nodes edges acc) (by omega)
         · have hfix : ∀ u ∈ expandOnce nodes edges acc, u ∈ acc := by
             intro u hu
@@ -555,8 +577,7 @@ pub fn plan_reload(
     test_namespaces: &BTreeSet<String>,
     changed_namespaces: &BTreeSet<String>,
 ) -> Result<ReloadPlan, PlanError> {
-    let mut id_to_ns: Vec<String> = all_namespaces.iter().cloned().collect();
-    id_to_ns.sort();
+    let id_to_ns: Vec<String> = all_namespaces.iter().cloned().collect();
     let ns_to_id: BTreeMap<String, u64> = id_to_ns
         .iter()
         .enumerate()
@@ -618,12 +639,11 @@ pub fn topo_sort_subset(
     deps: &BTreeMap<String, BTreeSet<String>>,
     subset: &BTreeSet<String>,
 ) -> Result<Vec<String>, PlanError> {
-    let mut id_to_ns: Vec<String> = subset
+    let id_to_ns: Vec<String> = subset
         .iter()
         .filter(|ns| all_namespaces.contains(*ns))
         .cloned()
         .collect();
-    id_to_ns.sort();
     let ns_to_id: BTreeMap<String, u64> = id_to_ns
         .iter()
         .enumerate()
@@ -652,4 +672,35 @@ pub fn topo_sort_subset(
         .into_iter()
         .filter_map(|id| id_to_ns.get(id as usize).cloned())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generated::{expand_once, reverse_closure};
+
+    /// The early exit must return exactly what running every round returns.
+    #[test]
+    fn reverse_closure_matches_exhaustive_iteration() {
+        let mut state = 1u64;
+        let mut next = |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) % n
+        };
+        for _ in 0..500 {
+            let n = next(12);
+            let nodes: Vec<u64> = (0..n).collect();
+            // IDs up to `n + 1` include unknown nodes; edges may form cycles and self loops.
+            let edges: Vec<_> = (0..next(20)).map(|_| (next(n + 2), next(n + 2))).collect();
+            let changed: Vec<u64> = (0..next(4)).map(|_| next(n + 2)).collect();
+            let mut full: Vec<u64> = nodes
+                .iter()
+                .copied()
+                .filter(|u| changed.contains(u))
+                .collect();
+            for _ in 0..n {
+                full = expand_once(nodes.clone(), edges.clone(), full);
+            }
+            assert_eq!(reverse_closure(nodes, edges, changed), full);
+        }
+    }
 }

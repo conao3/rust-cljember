@@ -57,7 +57,7 @@ fn match_primary_defs<'a>(
     intel: &'a ProjectIntel,
     symbols: &[String],
 ) -> (Vec<(String, &'a RichDef)>, Vec<String>) {
-    let mut seen: BTreeSet<(String, usize)> = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut matched: Vec<(String, &RichDef)> = Vec::new();
     let mut not_found = Vec::new();
     for raw in symbols.iter().filter(|s| !s.trim().is_empty()) {
@@ -79,7 +79,7 @@ fn match_primary_defs<'a>(
             not_found.push(raw.trim().to_string());
         }
         for d in hits {
-            if seen.insert((d.rel_path.clone(), d.start_line)) {
+            if seen.insert(def_id(d)) {
                 matched.push((raw.trim().to_string(), d));
             }
         }
@@ -107,25 +107,6 @@ fn def_matches_target(d: &RichDef, t: &DefTarget, protocol_methods: bool) -> boo
     t.dispatch.is_none() && ns_ok(&d.ns_name)
 }
 
-/// Symbols (`sym_lit` text) referenced in a form, in source order. Strings, comments,
-/// keywords, quoted forms, metadata, and CLJS-only reader-conditional branches are skipped.
-fn collect_symbols<'a>(node: Node<'a>, src: &'a str, out: &mut Vec<&'a str>) {
-    match node.kind() {
-        "sym_lit" => {
-            if let Some(s) = symbol_text(node, src) {
-                out.push(s);
-            }
-        }
-        "str_lit" | "num_lit" | "char_lit" | "nil_lit" | "bool_lit" | "regex_lit" | "comment"
-        | "dis_expr" | "kwd_lit" | "quoting_lit" => {}
-        _ => {
-            for c in clj_forms(node, src) {
-                collect_symbols(c, src, out);
-            }
-        }
-    }
-}
-
 pub(super) const LET_LIKE: &[&str] = &[
     "let",
     "loop",
@@ -151,224 +132,247 @@ pub(super) const FN_LIKE: &[&str] = &[
     "letfn",
 ];
 
-fn insert_unqualified_local<'a>(sym: &'a str, out: &mut BTreeSet<&'a str>) {
-    if sym != "&" && !sym.contains('/') {
-        out.insert(sym);
-    }
+/// Collects the distinct symbols a form references, in source order, resolving locals by
+/// lexical scope. Strings, comments, keywords, quoted forms, metadata, and CLJS-only
+/// reader-conditional branches are skipped.
+struct RefWalker<'a> {
+    src: &'a str,
+    /// Unqualified locals visible at the current position, innermost last.
+    scope: Vec<&'a str>,
+    seen: BTreeSet<&'a str>,
+    out: Vec<String>,
 }
 
-/// Extract unqualified local symbols bound by a Clojure destructuring pattern (`sym`, sequential
-/// `[a & rest :as all]`, or associative `{a :k, :keys [x ns/y :z], :syms [...], :strs [...],
-/// :as m, :or {x (default-fn)}}`), deliberately skipping `:or` value expressions and map lookup keys.
-fn collect_pattern_bindings<'a>(pat: Node<'a>, src: &'a str, out: &mut BTreeSet<&'a str>) {
-    match pat.kind() {
-        "sym_lit" => {
-            if let Some(sym) = symbol_text(pat, src) {
-                insert_unqualified_local(sym, out);
-            }
-        }
-        "vec_lit" => {
-            let items = clj_forms(pat, src);
-            let mut i = 0;
-            while i < items.len() {
-                if keyword_text(items[i], src) == Some(":as") {
-                    if let Some(alias) = items.get(i + 1)
-                        && alias.kind() == "sym_lit"
-                        && let Some(sym) = symbol_text(*alias, src)
-                    {
-                        insert_unqualified_local(sym, out);
-                    }
-                    i += 2;
-                    continue;
+impl<'a> RefWalker<'a> {
+    fn visit(&mut self, node: Node<'a>) {
+        match node.kind() {
+            "sym_lit" => {
+                if let Some(s) = symbol_text(node, self.src)
+                    && !self.scope.contains(&s)
+                    && self.seen.insert(s)
+                {
+                    self.out.push(s.to_string());
                 }
-                if items[i].kind() == "sym_lit" && symbol_text(items[i], src) == Some("&") {
-                    i += 1;
-                    continue;
-                }
-                collect_pattern_bindings(items[i], src, out);
-                i += 1;
             }
+            "str_lit" | "num_lit" | "char_lit" | "nil_lit" | "bool_lit" | "regex_lit"
+            | "comment" | "dis_expr" | "kwd_lit" | "quoting_lit" => {}
+            "list_lit" | "anon_fn_lit" => {
+                let depth = self.scope.len();
+                self.visit_list(&clj_forms(node, self.src));
+                self.scope.truncate(depth);
+            }
+            _ => self.visit_all(&clj_forms(node, self.src)),
         }
-        "map_lit" => {
-            let items = clj_forms(pat, src);
-            for pair in items.chunks(2) {
-                let [k, v] = pair else {
-                    continue;
-                };
-                if let Some(kt) = keyword_text(*k, src) {
-                    let (_, kname) = split_sym(kt.trim_start_matches(':'));
-                    match kname {
-                        "or" => {}
-                        "as" => {
-                            if v.kind() == "sym_lit"
-                                && let Some(sym) = symbol_text(*v, src)
-                            {
-                                insert_unqualified_local(sym, out);
-                            }
-                        }
-                        "keys" | "syms" | "strs" if v.kind() == "vec_lit" => {
-                            for elem in clj_forms(*v, src) {
-                                if elem.kind() == "sym_lit"
-                                    && let Some(s) = symbol_text(elem, src)
-                                {
-                                    let (_, local) = split_sym(s);
-                                    if !local.is_empty() {
-                                        out.insert(local);
-                                    }
-                                } else if let Some(kw) = keyword_text(elem, src) {
-                                    let (_, local) = split_sym(kw.trim_start_matches(':'));
-                                    if !local.is_empty() {
-                                        out.insert(local);
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
+    }
+
+    fn visit_all(&mut self, nodes: &[Node<'a>]) {
+        for n in nodes {
+            self.visit(*n);
+        }
+    }
+
+    /// Visit a call form; locals it binds stay on `scope` until the caller truncates it.
+    fn visit_list(&mut self, items: &[Node<'a>]) {
+        let Some((head_node, args)) = items.split_first() else {
+            return;
+        };
+        self.visit(*head_node);
+        // A local in call position shadows the binding macro of the same name.
+        let head = head_short(items, self.src).filter(|h| !self.scope.contains(h));
+        let binding_vec = args.first().filter(|v| v.kind() == "vec_lit");
+        match (head, binding_vec) {
+            (Some("letfn"), Some(fns)) => {
+                let specs = clj_forms(*fns, self.src);
+                let spec_items: Vec<_> = specs.iter().map(|s| clj_forms(*s, self.src)).collect();
+                for name in spec_items.iter().filter_map(|s| s.first()) {
+                    self.bind(*name);
+                }
+                for tail in spec_items.iter().filter_map(|s| s.get(1..)) {
+                    let depth = self.scope.len();
+                    self.visit_fn_tail(tail);
+                    self.scope.truncate(depth);
+                }
+                self.visit_all(&args[1..]);
+            }
+            (Some(h), Some(bindings)) if LET_LIKE.contains(&h) => {
+                let depth = self.scope.len();
+                let pairs = clj_forms(*bindings, self.src);
+                if h == "with-local-vars" {
+                    // Every var is bound before any initializer runs.
+                    for name in pairs.iter().step_by(2) {
+                        self.bind(*name);
                     }
+                }
+                self.visit_bindings(&pairs, matches!(h, "for" | "doseq"));
+                if matches!(h, "if-let" | "if-some") {
+                    // The else branch does not see the binding.
+                    let (then, other) = args[1..].split_at(1.min(args.len() - 1));
+                    self.visit_all(then);
+                    self.scope.truncate(depth);
+                    self.visit_all(other);
                 } else {
-                    collect_pattern_bindings(*k, src, out);
+                    self.visit_all(&args[1..]);
                 }
             }
-        }
-        _ => {}
-    }
-}
-
-fn collect_let_vec_bindings<'a>(vec_node: Node<'a>, src: &'a str, out: &mut BTreeSet<&'a str>) {
-    for (i, item) in clj_forms(vec_node, src).into_iter().enumerate() {
-        if i % 2 == 0 {
-            collect_pattern_bindings(item, src, out);
-        }
-    }
-}
-
-fn collect_for_vec_bindings<'a>(vec_node: Node<'a>, src: &'a str, out: &mut BTreeSet<&'a str>) {
-    let items = clj_forms(vec_node, src);
-    let mut i = 0;
-    while i + 1 < items.len() {
-        match keyword_text(items[i], src) {
-            Some(":let") => {
-                if items[i + 1].kind() == "vec_lit" {
-                    collect_let_vec_bindings(items[i + 1], src, out);
-                }
-            }
-            Some(_) => {}
-            None => collect_pattern_bindings(items[i], src, out),
-        }
-        i += 2;
-    }
-}
-
-fn collect_fn_tail_bindings<'a>(tail: &[Node<'a>], src: &'a str, out: &mut BTreeSet<&'a str>) {
-    let body: Vec<Node<'a>> = tail
-        .iter()
-        .copied()
-        .skip_while(|n| matches!(n.kind(), "str_lit" | "map_lit"))
-        .collect();
-    let Some(first) = body.first() else {
-        return;
-    };
-    if first.kind() == "vec_lit" {
-        collect_pattern_bindings(*first, src, out);
-        return;
-    }
-    for arity in body {
-        if arity.kind() == "list_lit"
-            && let Some(pv) = clj_forms(arity, src)
-                .first()
-                .copied()
-                .filter(|v| v.kind() == "vec_lit")
-        {
-            collect_pattern_bindings(pv, src, out);
-        }
-    }
-}
-
-/// Unqualified symbols bound anywhere in a form: fn parameters (incl. destructuring),
-/// `let`-like binding patterns, and `for`/`doseq` `:let` bindings.
-fn collect_bound_symbols<'a>(node: Node<'a>, src: &'a str, out: &mut BTreeSet<&'a str>) {
-    if matches!(node.kind(), "list_lit" | "anon_fn_lit") {
-        let items = clj_forms(node, src);
-        match head_short(&items, src) {
-            Some("for" | "doseq") => {
-                if let Some(v) = items.get(1).filter(|v| v.kind() == "vec_lit") {
-                    collect_for_vec_bindings(*v, src, out);
-                }
-            }
-            Some(h) if LET_LIKE.contains(&h) => {
-                if let Some(v) = items.get(1).filter(|v| v.kind() == "vec_lit") {
-                    collect_let_vec_bindings(*v, src, out);
-                }
-            }
-            Some("letfn") => {
-                if let Some(fns_vec) = items.get(1).filter(|v| v.kind() == "vec_lit") {
-                    for fn_spec in clj_forms(*fns_vec, src) {
-                        if fn_spec.kind() == "list_lit" {
-                            let fitems = clj_forms(fn_spec, src);
-                            if let Some(fname) = fitems.first() {
-                                collect_pattern_bindings(*fname, src, out);
-                            }
-                            if fitems.len() > 1 {
-                                collect_fn_tail_bindings(&fitems[1..], src, out);
-                            }
-                        }
-                    }
-                }
-            }
-            Some(h) if FN_LIKE.contains(&h) => {
-                let start = match h {
-                    "defn" | "defn-" | "defmacro" => 2,
-                    "defmethod" => 3,
+            (Some(h), _) if FN_LIKE.contains(&h) && h != "letfn" => {
+                let named = args.first().is_some_and(|n| n.kind() == "sym_lit");
+                let skip = match h {
+                    "defmethod" => 2,
                     "fn" | "fn*" => {
-                        if let Some(name_node) = items.get(1).filter(|n| n.kind() == "sym_lit") {
-                            collect_pattern_bindings(*name_node, src, out);
-                            2
-                        } else {
-                            1
+                        if named {
+                            self.bind(args[0]);
                         }
+                        usize::from(named)
                     }
                     _ => 1,
                 };
-                if start < items.len() {
-                    collect_fn_tail_bindings(&items[start..], src, out);
+                let (prefix, tail) = args.split_at(skip.min(args.len()));
+                self.visit_all(prefix);
+                self.visit_fn_tail(tail);
+            }
+            (Some("as->" | "catch"), _) => {
+                for (i, arg) in args.iter().enumerate() {
+                    if i == 1 && arg.kind() == "sym_lit" {
+                        self.bind(*arg);
+                    } else {
+                        self.visit(*arg);
+                    }
                 }
             }
-            Some("as->" | "catch") => {
-                if let Some(sym_node) = items.get(2).filter(|n| n.kind() == "sym_lit") {
-                    collect_pattern_bindings(*sym_node, src, out);
-                }
-            }
-            _ => {}
+            _ => self.visit_all(args),
         }
     }
-    if matches!(
-        node.kind(),
-        "str_lit" | "comment" | "dis_expr" | "kwd_lit" | "quoting_lit" | "sym_lit"
-    ) {
-        return;
+
+    /// Sequential `pattern init` pairs: an initializer never sees its own pattern's locals.
+    fn visit_bindings(&mut self, items: &[Node<'a>], comprehension: bool) {
+        for pair in items.chunks(2) {
+            if let [pat, init] = pair {
+                let modifier = keyword_text(*pat, self.src).filter(|_| comprehension);
+                if modifier == Some(":let") && init.kind() == "vec_lit" {
+                    self.visit_bindings(&clj_forms(*init, self.src), false);
+                    continue;
+                }
+                self.visit(*init);
+            }
+            self.bind(pair[0]);
+        }
     }
-    for c in clj_forms(node, src) {
-        collect_bound_symbols(c, src, out);
+
+    /// Optional docstring/attribute map, then one `[params] body...` or several arity lists.
+    fn visit_fn_tail(&mut self, tail: &[Node<'a>]) {
+        let body = tail
+            .iter()
+            .position(|n| !matches!(n.kind(), "str_lit" | "map_lit"))
+            .unwrap_or(tail.len());
+        let (attrs, body) = tail.split_at(body);
+        self.visit_all(attrs);
+        if let Some((params, forms)) = body.split_first()
+            && params.kind() == "vec_lit"
+        {
+            self.bind(*params);
+            self.visit_all(forms);
+            return;
+        }
+        for arity in body {
+            let forms = clj_forms(*arity, self.src);
+            match forms.split_first() {
+                Some((params, forms))
+                    if arity.kind() == "list_lit" && params.kind() == "vec_lit" =>
+                {
+                    let depth = self.scope.len();
+                    self.bind(*params);
+                    self.visit_all(forms);
+                    self.scope.truncate(depth);
+                }
+                _ => self.visit(*arity),
+            }
+        }
+    }
+
+    fn bind_local(&mut self, sym: &'a str) {
+        if sym != "&" && !sym.is_empty() && !sym.contains('/') {
+            self.scope.push(sym);
+        }
+    }
+
+    /// Bring the unqualified locals of a destructuring pattern into scope (`sym`, sequential
+    /// `[a & rest :as all]`, or associative `{a :k, :keys [x ns/y :z], :syms [...], :strs [...],
+    /// :as m, :or {x (default-fn)}}`), visiting lookup keys and `:or` defaults as references.
+    fn bind(&mut self, pat: Node<'a>) {
+        match pat.kind() {
+            "sym_lit" => {
+                if let Some(sym) = symbol_text(pat, self.src) {
+                    self.bind_local(sym);
+                }
+            }
+            // `&` and the `:as` keyword bind nothing themselves.
+            "vec_lit" => {
+                for item in clj_forms(pat, self.src) {
+                    self.bind(item);
+                }
+            }
+            "map_lit" => self.bind_map(&clj_forms(pat, self.src)),
+            _ => self.visit(pat),
+        }
+    }
+
+    fn bind_map(&mut self, items: &[Node<'a>]) {
+        let depth = self.scope.len();
+        let mut defaults = Vec::new();
+        for pair in items.chunks(2) {
+            let [k, v] = pair else {
+                continue;
+            };
+            let Some(key) = keyword_text(*k, self.src) else {
+                self.visit(*v);
+                self.bind(*k);
+                continue;
+            };
+            match split_sym(key.trim_start_matches(':')).1 {
+                "or" if v.kind() == "map_lit" => defaults = clj_forms(*v, self.src),
+                "as" => self.bind(*v),
+                "keys" | "syms" | "strs" if v.kind() == "vec_lit" => {
+                    for elem in clj_forms(*v, self.src) {
+                        if let Some(s) =
+                            symbol_text(elem, self.src).or_else(|| keyword_text(elem, self.src))
+                        {
+                            self.bind_local(split_sym(s.trim_start_matches(':')).1);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A default never sees the local it is the default of.
+        for pair in defaults.chunks(2) {
+            let [k, v] = pair else {
+                continue;
+            };
+            let own = symbol_text(*k, self.src);
+            let bound = self.scope.split_off(depth);
+            self.scope
+                .extend(bound.iter().copied().filter(|s| Some(*s) != own));
+            self.visit(*v);
+            self.scope.truncate(depth);
+            self.scope.extend(bound);
+        }
     }
 }
 
 /// Distinct symbols referenced by a definition's source (re-parsed in isolation), excluding
-/// unqualified locals (parameters and `let`-style bindings) that would shadow vars.
+/// unqualified locals (parameters and `let`-style bindings) in the scope where they shadow vars.
 fn def_symbols(parser: &mut Parser, source: &str) -> Vec<String> {
     let Some(tree) = parser.parse(source, None) else {
         return Vec::new();
     };
-    let mut syms = Vec::new();
-    collect_symbols(tree.root_node(), source, &mut syms);
-    let mut bound = BTreeSet::new();
-    collect_bound_symbols(tree.root_node(), source, &mut bound);
-    bound.remove("&");
-    let mut seen = BTreeSet::new();
-    syms.into_iter()
-        .filter(|s| !bound.contains(s))
-        .filter(|s| seen.insert(*s))
-        .map(str::to_string)
-        .collect()
+    let mut walker = RefWalker {
+        src: source,
+        scope: Vec::new(),
+        seen: BTreeSet::new(),
+        out: Vec::new(),
+    };
+    walker.visit_all(&clj_forms(tree.root_node(), source));
+    walker.out
 }
 
 pub(super) fn is_core_ns(ns: &str) -> bool {
@@ -544,8 +548,12 @@ fn query_terms(q: &str) -> Vec<(String, bool)> {
     out
 }
 
-pub(super) fn def_id(d: &RichDef) -> (&str, usize) {
-    (d.rel_path.as_str(), d.start_line)
+/// Identity of a scanned form: its address in the `ProjectIntel` every lookup borrows from, so
+/// definitions sharing a line stay distinct. Use for membership only; the order is arbitrary.
+pub(super) type DefId = *const RichDef;
+
+pub(super) fn def_id(d: &RichDef) -> DefId {
+    d
 }
 
 pub(super) fn is_test_kind(d: &RichDef) -> bool {
@@ -661,7 +669,7 @@ pub(super) struct Linker<'a> {
     pub(super) file_by_path: BTreeMap<&'a str, &'a FileIntel>,
     pub(super) index: BTreeMap<(String, String), &'a RichDef>,
     pub(super) parser: Parser,
-    pub(super) symbols: BTreeMap<(&'a str, usize), Vec<String>>,
+    pub(super) symbols: BTreeMap<DefId, Vec<String>>,
 }
 
 impl<'a> Linker<'a> {
@@ -1130,7 +1138,7 @@ pub fn slice_in(intel: &ProjectIntel, opts: &SliceOptions) -> Result<SliceReport
     let in_scope = |ns: &str| ns_prefix.is_none_or(|p| ns.starts_with(p));
     let mut linker = Linker::new(intel)?;
     let (keyword_flow, key_boost) = keyword_flows(intel, &mut linker, &keys, &in_scope);
-    let mut seen: BTreeSet<(&str, usize)> = BTreeSet::new();
+    let mut seen: BTreeSet<DefId> = BTreeSet::new();
     let mut seeds: Vec<(&RichDef, i64)> = Vec::new();
     let mut not_found = Vec::new();
     let mut fuzzy = Vec::new();
@@ -1362,7 +1370,7 @@ pub fn slice_in(intel: &ProjectIntel, opts: &SliceOptions) -> Result<SliceReport
     ];
 
     let mut bodies: Vec<(&RichDef, &str)> = body_seeds.iter().map(|d| (*d, "seed")).collect();
-    let mut body_seen: BTreeSet<(&str, usize)> = body_seeds.iter().map(|d| def_id(d)).collect();
+    let mut body_seen: BTreeSet<DefId> = body_seeds.iter().map(|d| def_id(d)).collect();
     let mut frontier = body_seeds.clone();
     for hop in 0..depth {
         let mut next = Vec::new();
@@ -1542,4 +1550,45 @@ pub fn render_slice_text(r: &SliceReport) -> String {
         out.push_str(&format!(";; not found: {}\n", r.not_found.join(", ")));
     }
     out
+}
+
+/// Shorten `xs` to its first `keep` entries plus a `+N more` marker.
+fn elide(xs: &mut Vec<String>, keep: usize) {
+    if xs.len() > keep + 1 {
+        let more = xs.len() - keep;
+        xs.truncate(keep);
+        xs.push(format!("+{more} more"));
+    }
+}
+
+/// `render_slice_text` within `max_bytes`. A report that fits is rendered unchanged; otherwise
+/// echoed symbols are elided first, then related tests, definitions, keyword-flow hits, and
+/// call-graph nodes are dropped from the end. A budget below the summary lines cuts the text.
+pub(crate) fn render_slice_text_within(r: &SliceReport, max_bytes: usize) -> String {
+    let mut out = render_slice_text(r);
+    if out.len() <= max_bytes {
+        return out;
+    }
+    let mut r = r.clone();
+    r.truncated = true;
+    elide(&mut r.symbols, 3);
+    elide(&mut r.not_found, 10);
+    elide(&mut r.fuzzy, 10);
+    loop {
+        out = render_slice_text(&r);
+        if out.len() <= max_bytes {
+            return out;
+        }
+        if r.tests.pop().is_some() || r.defs.pop().is_some() {
+            continue;
+        }
+        if let Some(flow) = r.keyword_flow.iter_mut().rfind(|f| !f.hits.is_empty()) {
+            flow.hits.pop();
+        } else if r.graph.len() > 1 {
+            r.graph.pop();
+        } else {
+            out.truncate(out.floor_char_boundary(max_bytes));
+            return out;
+        }
+    }
 }
