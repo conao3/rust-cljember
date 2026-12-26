@@ -59,12 +59,16 @@ pub fn ensure_agent(client: &mut NreplClient) -> Result<(), String> {
 
 /// Connect to the session's nREPL, wait for the background preload, and load the helper namespace.
 pub(super) fn connect_client(
-    port: u16,
+    session: &crate::daemon::SessionSummary,
     timeout_ms: u64,
     warnings: &mut Vec<String>,
 ) -> Result<NreplClient, String> {
     let t0 = Instant::now();
-    let mut client = NreplClient::connect(port, Duration::from_millis(timeout_ms))?;
+    let mut client = NreplClient::connect_session(
+        session.port,
+        session.socket.as_deref(),
+        Duration::from_millis(timeout_ms),
+    )?;
     await_preload(&mut client, timeout_ms, warnings)?;
     ensure_agent(&mut client)?;
     debug_phase("connect", t0);

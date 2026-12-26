@@ -5732,6 +5732,7 @@ fn concurrent_session_attach() {
 
     // 2. Concurrent atomic save_state and load_state must never observe partial/unparseable JSON.
     let sample_state = ManagedSessionState {
+        socket: None,
         project_dir: canon.to_string_lossy().into_owned(),
         pid: std::process::id(),
         pid_start_time: cljember::daemon::process_start_time(std::process::id()),
@@ -5829,20 +5830,15 @@ fn concurrent_session_attach() {
     .unwrap();
     fs::set_permissions(&fake_clj, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let orig_path = std::env::var_os("PATH").unwrap_or_default();
-    struct PathGuard(std::ffi::OsString);
-    impl Drop for PathGuard {
-        fn drop(&mut self) {
-            unsafe { std::env::set_var("PATH", &self.0) };
-        }
-    }
-    let _path_guard = PathGuard(orig_path.clone());
-    let mut new_path = std::ffi::OsString::from(fake_bin_dir.path().as_os_str());
-    new_path.push(":");
-    new_path.push(&orig_path);
-    unsafe { std::env::set_var("PATH", &new_path) };
-
-    let cfg = resolve_project_config(root, &[], &[]).unwrap();
+    // Only the mock daemon should see this executable. Other tests probe
+    // for a real Clojure CLI concurrently.
+    let mut cfg = resolve_project_config(root, &[], &[]).unwrap();
+    let path = format!(
+        "{}:{}",
+        fake_bin_dir.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    cfg.extra_env.insert("PATH".into(), path);
     let attach_barrier = Arc::new(Barrier::new(6));
     let pids: Vec<u32> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..6)
@@ -5965,6 +5961,7 @@ fn daemon_lifecycle_cleanup() {
     let paused_port = paused_listener.local_addr().unwrap().port();
 
     let managed_st = ManagedSessionState {
+        socket: None,
         project_dir: canon.to_string_lossy().into_owned(),
         pid: dummy_pid,
         pid_start_time: process_start_time(dummy_pid),

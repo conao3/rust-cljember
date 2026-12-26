@@ -52,6 +52,8 @@ pub struct RunChangedReport {
     pub changed_namespaces: Vec<String>,
     pub reloaded_namespaces: Vec<String>,
     pub unmapped_symbols: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub affected_suites: BTreeMap<String, BTreeSet<String>>,
     pub affected_test_namespaces: Vec<String>,
     /// Affected test namespaces that directly test a changed namespace (run first)
     pub direct_test_namespaces: Vec<String>,
@@ -367,6 +369,7 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
                 changed_namespaces: changed_ns.into_iter().collect(),
                 reloaded_namespaces: Vec::new(),
                 unmapped_symbols: Vec::new(),
+                affected_suites: BTreeMap::new(),
                 affected_test_namespaces: Vec::new(),
                 direct_test_namespaces: Vec::new(),
                 skipped_test_namespaces: Vec::new(),
@@ -400,7 +403,13 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
     };
     debug_phase("lint", t_lint);
 
-    let (direct_tests, indirect_tests) = partition_direct_tests(&plan.affected_tests, &changed_ns);
+    let impact = cfg.kaocha.select(
+        &opts.project_dir,
+        &graph,
+        &plan.affected_tests,
+        &cfg.def_macros.test_macros,
+    );
+    let (direct_tests, indirect_tests) = partition_direct_tests(&impact.namespaces, &changed_ns);
     let (run_direct, indirect_tests, mut skipped_tests) =
         select_scoped_tests(scope, direct_tests.clone(), indirect_tests);
     // Only the tests that may run are force-(re)loaded; skipped ones reload only if loaded.
@@ -459,7 +468,7 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
         ));
     }
 
-    let mut client = connect_client(session.port, opts.timeout_ms, &mut warnings)?;
+    let mut client = connect_client(&session, opts.timeout_ms, &mut warnings)?;
     let reload_out = reload_via_nrepl(
         &mut client,
         Some(&graph),
@@ -480,7 +489,7 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
     let mut test_results = Vec::new();
     let t_test = Instant::now();
     if reload_err.is_none() {
-        test_results = run_tests_serial(&mut client, &run_direct, raw_cap)?;
+        test_results = run_selected(&mut client, &run_direct, &impact.restricted, raw_cap)?;
         let direct_failed = test_results.iter().any(|r| r.status != "ok");
         if indirect_tests.is_empty() {
             // Nothing else to run.
@@ -490,7 +499,7 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
                 indirect_tests.len()
             ));
             skipped_tests.extend(indirect_tests);
-        } else if indirect_tests.len() > 1 {
+        } else if indirect_tests.len() > 1 && impact.restricted.is_empty() {
             test_results.extend(run_tests_parallel_with_retry(
                 &mut client,
                 &indirect_tests,
@@ -499,7 +508,12 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
                 &mut warnings,
             )?);
         } else {
-            test_results.extend(run_tests_serial(&mut client, &indirect_tests, raw_cap)?);
+            test_results.extend(run_selected(
+                &mut client,
+                &indirect_tests,
+                &impact.restricted,
+                raw_cap,
+            )?);
         }
     }
     let test_ms = t_test.elapsed().as_millis() as u64;
@@ -595,7 +609,8 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
         changed_namespaces: changed_ns.into_iter().collect(),
         reloaded_namespaces: reload_order,
         unmapped_symbols,
-        affected_test_namespaces: plan.affected_tests,
+        affected_suites: impact.suites,
+        affected_test_namespaces: impact.namespaces,
         direct_test_namespaces: direct_tests,
         skipped_test_namespaces: skipped_tests,
         reload_duration_ms: reload_ms,
@@ -698,7 +713,7 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
     let _ = (opts.max_length, opts.max_depth);
     let explicit_set: BTreeSet<String> = namespaces.iter().cloned().collect();
     let closure = graph.as_ref().map(|g| forward_closure(g, &namespaces));
-    let mut client = connect_client(session.port, opts.timeout_ms, &mut warnings)?;
+    let mut client = connect_client(&session, opts.timeout_ms, &mut warnings)?;
     let mut reload = plan_and_reload_namespaces(
         &mut client,
         &opts.project_dir,
@@ -721,6 +736,7 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
             changed_namespaces: reload.changed_namespaces,
             reloaded_namespaces: Vec::new(),
             unmapped_symbols: Vec::new(),
+            affected_suites: BTreeMap::new(),
             affected_test_namespaces: namespaces,
             direct_test_namespaces: Vec::new(),
             skipped_test_namespaces: Vec::new(),
@@ -762,14 +778,7 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
             run_tests_serial(&mut client, &namespaces, raw_cap)?
         }
     } else {
-        let mut out = Vec::new();
-        for ns in &namespaces {
-            out.extend(match vars_by_ns.get(ns) {
-                Some(vars) => run_test_vars(&mut client, ns, vars, raw_cap)?,
-                None => run_tests_serial(&mut client, std::slice::from_ref(ns), raw_cap)?,
-            });
-        }
-        out
+        run_selected(&mut client, &namespaces, &vars_by_ns, raw_cap)?
     };
     let test_ms = t_test.elapsed().as_millis() as u64;
     debug_log(format!("phase test: {test_ms} ms"));
@@ -844,6 +853,7 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
         changed_namespaces: reload.changed_namespaces,
         reloaded_namespaces: reload_list,
         unmapped_symbols: reload.unmapped_symbols,
+        affected_suites: BTreeMap::new(),
         affected_test_namespaces: namespaces,
         direct_test_namespaces: Vec::new(),
         skipped_test_namespaces: Vec::new(),
@@ -1055,6 +1065,25 @@ pub(super) fn fallback_error_output(resp: &crate::bencode::EvalResponse) -> Stri
 /// Run test namespaces one at a time (in order) in the warm JVM. A namespace exceeding the
 /// client timeout is interrupted and reported with status `timeout`; the remaining namespaces
 /// run on a fresh connection.
+fn run_selected(
+    client: &mut NreplClient,
+    namespaces: &[String],
+    vars_by_ns: &BTreeMap<String, Vec<String>>,
+    raw_cap: usize,
+) -> Result<Vec<TestNsResult>, String> {
+    if vars_by_ns.is_empty() {
+        return run_tests_serial(client, namespaces, raw_cap);
+    }
+    let mut out = Vec::new();
+    for ns in namespaces {
+        out.extend(match vars_by_ns.get(ns) {
+            Some(vars) => run_test_vars(client, ns, vars, raw_cap)?,
+            None => run_tests_serial(client, std::slice::from_ref(ns), raw_cap)?,
+        });
+    }
+    Ok(out)
+}
+
 fn run_tests_serial(
     client: &mut NreplClient,
     test_namespaces: &[String],

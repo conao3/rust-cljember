@@ -45,7 +45,7 @@ Exit codes:
   0    Success (all requested checks/evaluations passed)
   252  CLI syntax or argument validation error
   254  Target Clojure error (test failure, timeout, compile/eval error, lint error, or no slice match)
-  255  Host or environment error (missing deps.edn, unreachable port, daemon spawn failure)
+  255  Host or environment error (missing project manifest, unreachable endpoint, daemon spawn failure)
 
 Environment variables:
   XDG_RUNTIME_DIR           Private runtime directory for managed nREPL state, logs, and caches
@@ -110,7 +110,7 @@ pub enum ScopeArg {
 /// Shared `--project-dir` and comma/space-delimited `--aliases` options across subcommands.
 #[derive(Debug, Clone, Args)]
 pub struct ProjectAliasesArgs {
-    /// Project root directory containing `deps.edn` (walks up from `.` when omitted)
+    /// Project root directory containing deps.edn, project.clj or bb.edn (walks up from `.` when omitted)
     #[arg(long, default_value = ".")]
     pub project_dir: PathBuf,
 
@@ -537,12 +537,12 @@ struct InitConfigReport {
     settings_changed: Option<bool>,
 }
 
-/// Project config for tree-sitter code commands; falls back to `src`/`test` without `deps.edn`.
+/// Project config for tree-sitter code commands; falls back to `src`/`test` without a manifest.
 fn code_config(
     project_dir: &std::path::Path,
     aliases: &[String],
 ) -> Result<ProjectConfig, (i32, String)> {
-    if !project_dir.join("deps.edn").is_file() {
+    if crate::deps_edn::project_manifest(project_dir).is_none() {
         return Ok(ProjectConfig {
             active_paths: ["src", "test"]
                 .into_iter()
@@ -857,7 +857,11 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
                                             .map(|p| p.to_string())
                                             .unwrap_or_else(|| "-".to_string())
                                     ),
-                                    format!("port {}", report.port),
+                                    report
+                                        .socket
+                                        .as_ref()
+                                        .map(|p| format!("socket {}", p.display()))
+                                        .unwrap_or_else(|| format!("port {}", report.port)),
                                     format!("{} ms", report.elapsed_ms),
                                 ]],
                                 output
@@ -1000,7 +1004,7 @@ fn dispatch(mut cli: Cli) -> Result<i32, (i32, String)> {
 
 /// One-line warm nREPL status for `warm-up --context`.
 fn warm_up_status_line(args: &WarmUpArgs, cfg: &ProjectConfig) -> String {
-    if args.project.project_dir.join("deps.edn").is_file() {
+    if crate::deps_edn::project_manifest(&args.project.project_dir).is_some() {
         match warm_up(
             &args.project.project_dir,
             cfg,
@@ -1008,7 +1012,13 @@ fn warm_up_status_line(args: &WarmUpArgs, cfg: &ProjectConfig) -> String {
             args.wait,
             std::time::Duration::from_millis(args.timeout_ms),
         ) {
-            Ok(r) => format!("warm nREPL: {} (port {})", r.action, r.port),
+            Ok(r) => format!(
+                "warm nREPL: {} ({})",
+                r.action,
+                r.socket
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| format!("port {}", r.port))
+            ),
             Err(e) => format!(
                 "warm nREPL unavailable: {}",
                 e.lines()
@@ -1020,6 +1030,6 @@ fn warm_up_status_line(args: &WarmUpArgs, cfg: &ProjectConfig) -> String {
             ),
         }
     } else {
-        "warm nREPL: skipped (no deps.edn)".to_string()
+        "warm nREPL: skipped (no project manifest)".to_string()
     }
 }

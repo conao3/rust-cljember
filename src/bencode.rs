@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Maximum byte-string payload accepted from a Bencode peer (64 MiB).
@@ -268,10 +271,64 @@ pub struct EvalResponse {
     pub truncated: bool,
 }
 
+#[derive(Clone)]
+enum Endpoint {
+    Tcp(u16),
+    Unix(PathBuf),
+}
+
+trait Socket: Read + Write + Send {
+    fn read_timeout(&self) -> io::Result<Option<Duration>>;
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+}
+
+macro_rules! impl_socket {
+    ($stream:ty) => {
+        impl Socket for $stream {
+            fn read_timeout(&self) -> io::Result<Option<Duration>> {
+                <$stream>::read_timeout(self)
+            }
+            fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
+                <$stream>::set_read_timeout(self, t)
+            }
+        }
+    };
+}
+impl_socket!(TcpStream);
+impl_socket!(UnixStream);
+
+impl Endpoint {
+    fn open(&self, timeout: Duration) -> Result<Box<dyn Socket>, String> {
+        let stream: Box<dyn Socket> = match self {
+            Self::Tcp(port) => {
+                let addr = SocketAddr::from(([127, 0, 0, 1], *port));
+                let stream = TcpStream::connect_timeout(&addr, timeout)
+                    .map_err(|e| format!("failed to connect to nREPL on {addr}: {e}"))?;
+                stream
+                    .set_write_timeout(Some(timeout))
+                    .map_err(|e| e.to_string())?;
+                Box::new(stream)
+            }
+            Self::Unix(path) => {
+                let stream = UnixStream::connect(path).map_err(|e| {
+                    format!("failed to connect to nREPL on {}: {e}", path.display())
+                })?;
+                stream
+                    .set_write_timeout(Some(timeout))
+                    .map_err(|e| e.to_string())?;
+                Box::new(stream)
+            }
+        };
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| e.to_string())?;
+        Ok(stream)
+    }
+}
+
 pub struct NreplClient {
-    port: u16,
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    endpoint: Endpoint,
+    reader: BufReader<Box<dyn Socket>>,
     session: Option<String>,
     next_id: u64,
     poisoned: bool,
@@ -280,16 +337,12 @@ pub struct NreplClient {
 }
 
 fn send_control_on_fresh_conn(
-    port: u16,
+    endpoint: &Endpoint,
     msg: BTreeMap<String, Value>,
     id: &str,
     timeout: Duration,
 ) -> Result<(), String> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("failed to connect control nREPL socket on 127.0.0.1:{port}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let mut stream = endpoint.open(timeout)?;
     let mut buf = Vec::new();
     Value::Dict(msg).encode(&mut buf);
     stream
@@ -309,22 +362,29 @@ fn send_control_on_fresh_conn(
 
 impl NreplClient {
     pub fn connect(port: u16, timeout: Duration) -> Result<Self, String> {
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let stream = TcpStream::connect_timeout(&addr, timeout)
-            .map_err(|e| format!("failed to connect to nREPL on 127.0.0.1:{port}: {e}"))?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|e| format!("failed to set read timeout: {e}"))?;
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|e| format!("failed to set write timeout: {e}"))?;
-        let writer = stream
-            .try_clone()
-            .map_err(|e| format!("failed to clone nREPL socket: {e}"))?;
+        Self::open(Endpoint::Tcp(port), timeout)
+    }
+
+    pub fn connect_unix(path: impl AsRef<Path>, timeout: Duration) -> Result<Self, String> {
+        Self::open(Endpoint::Unix(path.as_ref().to_owned()), timeout)
+    }
+
+    pub(crate) fn connect_session(
+        port: u16,
+        socket: Option<&Path>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        match socket {
+            Some(path) => Self::connect_unix(path, timeout),
+            None => Self::connect(port, timeout),
+        }
+    }
+
+    fn open(endpoint: Endpoint, timeout: Duration) -> Result<Self, String> {
+        let stream = endpoint.open(timeout)?;
         Ok(Self {
-            port,
+            endpoint,
             reader: BufReader::new(stream),
-            writer,
             session: None,
             next_id: 1,
             poisoned: false,
@@ -343,9 +403,9 @@ impl NreplClient {
         self.timeout
     }
 
-    /// Replace a poisoned connection with a fresh one to the same port (new nREPL session).
+    /// Replace a poisoned connection with a fresh one to the same endpoint (new nREPL session).
     pub fn reconnect(&mut self) -> Result<(), String> {
-        *self = Self::connect(self.port, self.timeout)?;
+        *self = Self::open(self.endpoint.clone(), self.timeout)?;
         Ok(())
     }
 
@@ -367,9 +427,10 @@ impl NreplClient {
         let mut buf = Vec::new();
         Value::Dict(msg).encode(&mut buf);
         if let Err(e) = self
-            .writer
+            .reader
+            .get_mut()
             .write_all(&buf)
-            .and_then(|()| self.writer.flush())
+            .and_then(|()| self.reader.get_mut().flush())
         {
             self.poisoned = true;
             return Err(format!("nREPL write error: {e}"));
@@ -438,7 +499,7 @@ impl NreplClient {
         msg.insert("id".to_string(), Value::str_val(id.clone()));
         msg.insert("session".to_string(), Value::str_val(sess));
         msg.insert("interrupt-id".to_string(), Value::str_val(interrupt_id));
-        send_control_on_fresh_conn(self.port, msg, &id, Duration::from_secs(2))
+        send_control_on_fresh_conn(&self.endpoint, msg, &id, Duration::from_secs(2))
     }
 
     pub fn close_session(&mut self) -> Result<(), String> {
@@ -451,7 +512,7 @@ impl NreplClient {
         msg.insert("id".to_string(), Value::str_val(id.clone()));
         msg.insert("session".to_string(), Value::str_val(sess));
         if self.poisoned {
-            return send_control_on_fresh_conn(self.port, msg, &id, Duration::from_secs(1));
+            return send_control_on_fresh_conn(&self.endpoint, msg, &id, Duration::from_secs(1));
         }
         self.send(msg)?;
         let prev_timeout = self.reader.get_ref().read_timeout().ok().flatten();

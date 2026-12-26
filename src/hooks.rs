@@ -6,8 +6,8 @@ use crate::deps_edn::discover_project_root;
 
 /// Evaluate a Claude Code `PreToolUse` JSON payload for `Bash`.
 /// Returns a JSON decision string only when the payload `cwd` (or the process working directory)
-/// lies inside a `deps.edn` project and the command invokes a cold Clojure test runner or script
-/// that can run on the warm `cljember` nREPL instead. Commands outside a `deps.edn` project and
+/// lies inside a Clojure project and the command invokes a cold Clojure test runner or script
+/// that can run on the warm `cljember` nREPL instead. Commands outside a Clojure project and
 /// commands using options `cljember` does not cover (ClojureScript aliases, Kaocha metadata
 /// filters, watch mode, plugins) pass through untouched.
 pub fn evaluate_pre_bash_hook(stdin_json: &str) -> Option<String> {
@@ -26,7 +26,7 @@ pub fn evaluate_pre_bash_hook(stdin_json: &str) -> Option<String> {
         .and_then(|c| c.as_str())
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())?;
-    if !inside_deps_edn_project(&cwd) {
+    if !inside_project(&cwd) {
         return None;
     }
     let replacement = detect_cold_clojure_test_replacement(command)?;
@@ -118,9 +118,10 @@ pub fn evaluate_post_edit_hook(stdin_json: &str) -> Option<String> {
     )
 }
 
-/// Whether `dir` or one of its ancestors holds a `deps.edn`.
-fn inside_deps_edn_project(dir: &Path) -> bool {
-    discover_project_root(dir).is_some_and(|root| root.join("deps.edn").is_file())
+/// Whether `dir` or one of its ancestors holds a Clojure project manifest.
+fn inside_project(dir: &Path) -> bool {
+    discover_project_root(dir)
+        .is_some_and(|root| crate::deps_edn::project_manifest(&root).is_some())
 }
 
 fn is_clojure_syntax_file(path: &str) -> bool {

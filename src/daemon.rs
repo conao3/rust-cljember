@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::bencode::NreplClient;
-use crate::deps_edn::{ProjectConfig, build_nrepl_spawn_args_with_main_opts, jvm_boot_flags};
+use crate::deps_edn::{ProjectConfig, jvm_boot_flags};
 use crate::ns_graph::{DefInfo, ProjectNsGraph};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -53,6 +53,8 @@ pub struct ManagedSessionState {
     #[serde(default)]
     pub pid_start_time: Option<String>,
     pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
     pub aliases: Vec<String>,
     pub manifest_hash: String,
     pub started_at_ms: u64,
@@ -80,6 +82,8 @@ pub struct ManagedSessionState {
 pub struct SessionSummary {
     pub kind: String,
     pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
     pub pid: Option<u32>,
     pub aliases: Vec<String>,
     pub cold_started: bool,
@@ -249,7 +253,13 @@ fn hash_optional_file(hasher: &mut Sha256, label: &str, path: &Path) {
 
 pub fn compute_manifest_hash(project_dir: &Path, config: &ProjectConfig) -> String {
     let mut hasher = Sha256::new();
-    for rel in ["deps.edn", "tests.edn", ".cljember.edn"] {
+    for rel in [
+        "deps.edn",
+        "project.clj",
+        "bb.edn",
+        "tests.edn",
+        ".cljember.edn",
+    ] {
         hash_optional_file(&mut hasher, rel, &project_dir.join(rel));
     }
     hasher.update((config.local_roots.len() as u64).to_le_bytes());
@@ -394,6 +404,15 @@ pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
+    // A container init may leave exited JVMs unreaped. kill(pid, 0) still
+    // succeeds for zombies, which cannot serve or own a live socket.
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+        && let Some((_, rest)) = stat.rsplit_once(')')
+        && rest.trim_start().starts_with('Z')
+    {
+        return false;
+    }
     let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
     if rc == 0 {
         return true;
@@ -497,6 +516,9 @@ fn probe_nrepl(port: u16, timeout: Duration) -> bool {
 }
 
 fn hydrate_state_paths(rdir: &Path, hash: &str, st: &mut ManagedSessionState) {
+    if st.socket.is_some() {
+        st.socket = Some(rdir.join(format!("{hash}.sock")));
+    }
     st.log_path = rdir
         .join(format!("{hash}.log"))
         .to_string_lossy()
@@ -641,8 +663,41 @@ fn lock_project_exec_in(rdir: &Path, hash: &str) -> Result<ProjectExecLock, Stri
     })
 }
 
+// Called under the project lock. Refuse to unlink anything except a refused
+// socket in the private runtime directory, even if the state file is missing.
+fn remove_stale_socket(path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_socket() {
+        return Err(Error::new(ErrorKind::AlreadyExists, "not a socket"));
+    }
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => Err(Error::new(ErrorKind::AddrInUse, "socket is active")),
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+            let current = fs::symlink_metadata(path)?;
+            if (current.dev(), current.ino()) != (meta.dev(), meta.ino()) {
+                return Err(Error::other("socket replaced"));
+            }
+            fs::remove_file(path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn socket_ready(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket() && m.mode() & 0o777 == 0o600)
+        && NreplClient::connect_unix(path, Duration::from_secs(2))
+            .and_then(|mut c| c.describe())
+            .is_ok()
+}
+
 /// Remove runtime files associated with `hash` once the managed daemon is confirmed stopped.
 fn cleanup_project_runtime_files(rdir: &Path, hash: &str, remove_locks: bool) {
+    let _ = remove_stale_socket(&rdir.join(format!("{hash}.sock")));
     for suffix in ["json", "touch", "log", "context.txt"] {
         let _ = fs::remove_file(rdir.join(format!("{hash}.{suffix}")));
     }
@@ -704,10 +759,11 @@ fn read_log_head_and_tail_for_port(path: &Path) -> Option<u16> {
     parse_port_from_log(&tail)
 }
 
-/// Poll a booting daemon's log until it announces a reachable nREPL port.
-fn wait_for_daemon_port(
+/// Wait for a reachable UNIX socket or the TCP port announced in the log.
+fn wait_for_daemon_endpoint(
     pid: u32,
     log_path: &Path,
+    socket: Option<&Path>,
     mut child: Option<&mut Child>,
     timeout: Duration,
 ) -> Result<u16, String> {
@@ -726,7 +782,11 @@ fn wait_for_daemon_port(
                 "managed nREPL daemon (pid {pid}) exited while booting. Log:\n{log_tail}"
             ));
         }
-        if let Some(p) = read_log_head_and_tail_for_port(log_path)
+        if let Some(path) = socket {
+            if socket_ready(path) {
+                return Ok(0);
+            }
+        } else if let Some(p) = read_log_head_and_tail_for_port(log_path)
             && probe_nrepl(p, Duration::from_secs(2))
         {
             return Ok(p);
@@ -864,9 +924,27 @@ fn spawn_daemon(
         .replace('"', "\\\"");
     let ttl_ms = idle_ttl_sec.saturating_mul(1000);
     let preload = preload_expr(&crate::code_intel::hub_namespaces(canon, config, 2));
+    let socket = config
+        .unix_socket
+        .then(|| rdir.join(format!("{hash}.sock")));
+    let (bind, announce) = if let Some(path) = &socket {
+        remove_stale_socket(path).map_err(|e| format!("cannot prepare {}: {e}", path.display()))?;
+        let name = serde_json::to_string(path).map_err(|e| e.to_string())?;
+        (
+            format!(":socket {name}"),
+            format!(
+                r#"(java.nio.file.Files/setPosixFilePermissions (.toPath (java.io.File. {name})) (java.nio.file.attribute.PosixFilePermissions/fromString "rw-------")) (println "nREPL UNIX socket ready")"#
+            ),
+        )
+    } else {
+        (
+            r#":bind "127.0.0.1" :port 0"#.into(),
+            r#"(println (str "nREPL server started on port " (:port s)))"#.into(),
+        )
+    };
     let boot_expr = format!(
         "(require (quote nrepl.server)) \
-         (let [s (nrepl.server/start-server :bind \"127.0.0.1\" :port 0) \
+         (let [s (nrepl.server/start-server {bind}) \
                tf (java.io.File. \"{touch_escaped}\") \
                sf (java.io.File. \"{state_escaped}\") \
                lf (java.io.File. \"{log_escaped}\") \
@@ -878,7 +956,7 @@ fn spawn_daemon(
                                \"pid\" (object-array 0))) \
                         (catch Throwable _ \
                           (re-find #\"^\\d+\" (.getName (java.lang.management.ManagementFactory/getRuntimeMXBean)))))] \
-           (println (str \"nREPL server started on port \" (:port s))) \
+           {announce} \
            (flush) \
            (when (.exists tf) (.setLastModified tf (System/currentTimeMillis))) \
            {preload} \
@@ -907,7 +985,7 @@ fn spawn_daemon(
         "[\"-e\" {}]",
         serde_json::to_string(&boot_expr).map_err(|e| format!("boot expr encode error: {e}"))?
     );
-    let spawn_args = build_nrepl_spawn_args_with_main_opts(&config.aliases, &main_opts_edn);
+    let spawn_args = crate::deps_edn::daemon_spawn_args(config, &main_opts_edn)?;
 
     let log_file = OpenOptions::new()
         .create(true)
@@ -930,8 +1008,12 @@ fn spawn_daemon(
     for (k, v) in &config.extra_env {
         cmd.env(k, v);
     }
+    let unix = config.unix_socket;
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
+            if unix {
+                libc::umask(0o077);
+            }
             libc::setsid();
             Ok(())
         });
@@ -950,6 +1032,7 @@ fn spawn_daemon(
         pid,
         pid_start_time,
         port: 0,
+        socket,
         aliases: config.aliases.clone(),
         manifest_hash,
         started_at_ms: now_ms(),
@@ -971,9 +1054,9 @@ fn spawn_daemon(
 
 /// Status of a managed daemon recorded in the runtime state relative to the current manifest.
 enum ManagedStatus {
-    /// Alive, matching manifest, and reachable on `state.port`.
+    /// Alive, matching manifest, and reachable on the configured endpoint.
     Ready(ManagedSessionState),
-    /// Alive, matching manifest, still booting (`port == 0`).
+    /// Alive, matching manifest, still booting.
     Booting(ManagedSessionState),
     /// No usable daemon (none recorded, stale, or mismatched; stale ones are killed), plus an
     /// optional warning explaining why a previously running daemon was restarted.
@@ -1013,12 +1096,22 @@ fn classify_managed(
         return Ok(ManagedStatus::Absent(None));
     };
     let alive = is_managed_daemon_alive(&st);
-    let matching = st.manifest_hash == manifest_hash && st.aliases == config.aliases;
+    let matching = st.manifest_hash == manifest_hash
+        && st.aliases == config.aliases
+        && st.socket.is_some() == config.unix_socket;
     if !fresh_session && alive && matching {
-        if st.port == 0 {
+        if let Some(path) = &st.socket {
+            if socket_ready(path) {
+                return Ok(ManagedStatus::Ready(st));
+            }
+            if !path.exists() || fs::symlink_metadata(path).is_ok_and(|m| m.mode() & 0o777 != 0o600)
+            {
+                return Ok(ManagedStatus::Booting(st));
+            }
+        } else if st.port == 0 {
             return Ok(ManagedStatus::Booting(st));
         }
-        if probe_nrepl(st.port, Duration::from_secs(2)) {
+        if st.port > 0 && probe_nrepl(st.port, Duration::from_secs(2)) {
             return Ok(ManagedStatus::Ready(st));
         }
     }
@@ -1046,6 +1139,7 @@ fn classify_managed(
     let _ = fs::remove_file(state_path);
     let _ = fs::remove_file(&st.touch_path);
     let _ = fs::remove_file(&st.log_path);
+    let _ = remove_stale_socket(&rdir.join(format!("{hash}.sock")));
     Ok(ManagedStatus::Absent(restart_warning))
 }
 
@@ -1094,6 +1188,7 @@ pub fn ensure_session_with_warnings(
             SessionSummary {
                 kind: "external".to_string(),
                 port,
+                socket: None,
                 pid: None,
                 aliases: config.aliases.clone(),
                 cold_started: false,
@@ -1106,7 +1201,7 @@ pub fn ensure_session_with_warnings(
     }
 
     // 2. Existing .nrepl-port in project directory (unless --fresh-session)
-    let dot_port = if fresh_session {
+    let dot_port = if fresh_session || config.unix_socket {
         DotNreplPort::Absent
     } else {
         inspect_dot_nrepl_port(&canon)
@@ -1119,6 +1214,7 @@ pub fn ensure_session_with_warnings(
             SessionSummary {
                 kind: "discovered".to_string(),
                 port,
+                socket: None,
                 pid: None,
                 aliases: config.aliases.clone(),
                 cold_started: false,
@@ -1153,6 +1249,7 @@ pub fn ensure_session_with_warnings(
                 SessionSummary {
                     kind: "managed".to_string(),
                     port: st.port,
+                    socket: st.socket.clone(),
                     pid: Some(st.pid),
                     aliases: st.aliases.clone(),
                     cold_started: false,
@@ -1184,7 +1281,13 @@ pub fn ensure_session_with_warnings(
 
     // 4. Wait (outside the lock) for the booting daemon to announce its port, then attach.
     let log_path = PathBuf::from(&st.log_path);
-    let port = match wait_for_daemon_port(st.pid, &log_path, child.as_mut(), startup_timeout) {
+    let port = match wait_for_daemon_endpoint(
+        st.pid,
+        &log_path,
+        st.socket.as_deref(),
+        child.as_mut(),
+        startup_timeout,
+    ) {
         Ok(p) => p,
         Err(e) => {
             let _lock = lock_project(&rdir, &hash)?;
@@ -1198,6 +1301,7 @@ pub fn ensure_session_with_warnings(
             {
                 let _ = fs::remove_file(&state_path);
                 let _ = fs::remove_file(&st.touch_path);
+                let _ = remove_stale_socket(&rdir.join(format!("{hash}.sock")));
             }
             return Err(e);
         }
@@ -1221,6 +1325,7 @@ pub fn ensure_session_with_warnings(
         SessionSummary {
             kind: "managed".to_string(),
             port,
+            socket: st.socket.clone(),
             pid: Some(st.pid),
             aliases: st.aliases.clone(),
             cold_started,
@@ -1240,6 +1345,8 @@ pub struct WarmUpReport {
     pub action: String,
     pub pid: Option<u32>,
     pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
     pub log_path: Option<String>,
     pub project_dir: String,
     pub elapsed_ms: u64,
@@ -1272,6 +1379,7 @@ pub fn warm_up(
             action: "ready".to_string(),
             pid: session.pid,
             port: session.port,
+            socket: session.socket,
             log_path: state.map(|s| s.log_path),
             project_dir: session.project_dir,
             elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -1284,13 +1392,18 @@ pub fn warm_up(
     let state_path = rdir.join(format!("{hash}.json"));
     let project_dir_str = canon.to_string_lossy().into_owned();
 
-    match inspect_dot_nrepl_port(&canon) {
+    match if config.unix_socket {
+        DotNreplPort::Absent
+    } else {
+        inspect_dot_nrepl_port(&canon)
+    } {
         DotNreplPort::Accepted(port) => {
             return Ok(WarmUpReport {
                 status: "OK".to_string(),
                 action: "discovered".to_string(),
                 pid: None,
                 port,
+                socket: None,
                 log_path: None,
                 project_dir: project_dir_str,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -1339,6 +1452,7 @@ pub fn warm_up(
         action: action.to_string(),
         pid: Some(st.pid),
         port: st.port,
+        socket: st.socket.clone(),
         log_path: Some(st.log_path),
         project_dir: project_dir_str,
         elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -1403,6 +1517,8 @@ pub struct SessionDetail {
 pub struct ListedSession {
     pub kind: String,
     pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
     pub pid: Option<u32>,
     /// `ready` (answers `describe`), `booting` (no port announced yet), or `unresponsive`
     /// (process alive but the nREPL port does not answer).
@@ -1425,11 +1541,15 @@ fn describe_version(desc: &crate::bencode::Value, key: &str) -> Option<String> {
 }
 
 fn listed_session(st: ManagedSessionState, detail: bool) -> ListedSession {
-    let desc = (st.port > 0)
-        .then(|| NreplClient::connect(st.port, Duration::from_millis(500)).ok())
+    let booting = st.port == 0 && st.socket.as_ref().is_none_or(|p| !p.exists());
+    let desc = (!booting)
+        .then(|| {
+            NreplClient::connect_session(st.port, st.socket.as_deref(), Duration::from_millis(500))
+                .ok()
+        })
         .flatten()
         .and_then(|mut c| c.describe().ok());
-    let status = if st.port == 0 {
+    let status = if booting {
         "booting"
     } else if desc.is_some() {
         "ready"
@@ -1455,6 +1575,7 @@ fn listed_session(st: ManagedSessionState, detail: bool) -> ListedSession {
     ListedSession {
         kind: "managed".to_string(),
         port: st.port,
+        socket: st.socket.clone(),
         pid: Some(st.pid),
         status: status.to_string(),
         aliases: st.aliases,
@@ -1533,4 +1654,51 @@ pub fn stop_session(project_dir: &Path) -> Result<bool, String> {
     };
     cleanup_project_runtime_files(&rdir, &hash, true);
     Ok(was_alive)
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    #[test]
+    fn readiness_requires_private_permissions_and_a_describe_reply() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(!socket_ready(&path));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let server = thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let request =
+                crate::bencode::decode_from_reader(&mut std::io::BufReader::new(&client)).unwrap();
+            assert_eq!(request.get_str("op"), Some("describe"));
+            let mut response = vec![];
+            request.encode(&mut response);
+            client.write_all(&response).unwrap();
+        });
+        assert!(socket_ready(&path));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cleanup_only_unlinks_stale_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sock");
+        remove_stale_socket(&path).unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
+        assert!(remove_stale_socket(&path).is_err());
+        assert!(path.exists());
+        drop(listener);
+        remove_stale_socket(&path).unwrap();
+        assert!(!path.exists());
+        fs::write(&path, "keep").unwrap();
+        assert!(remove_stale_socket(&path).is_err());
+        let link = dir.path().join("link");
+        symlink(&path, &link).unwrap();
+        assert!(remove_stale_socket(&link).is_err());
+        assert_eq!(fs::read_to_string(link).unwrap(), "keep");
+    }
 }

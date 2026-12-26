@@ -160,7 +160,12 @@ pub fn compact_ns_list(names: &[String], max: usize) -> String {
 pub fn render_sessions(sessions: &[ListedSession], output: OutputFormat, detail: bool) -> String {
     let mut out = String::from("STATUS: OK\n");
     let dash = |v: Option<String>| v.unwrap_or_else(|| "-".to_string());
-    let mut header = vec!["Port", "Pid", "Status", "Aliases", "ProjectDir"];
+    let endpoint = if sessions.iter().any(|s| s.socket.is_some()) {
+        "Endpoint"
+    } else {
+        "Port"
+    };
+    let mut header = vec![endpoint, "Pid", "Status", "Aliases", "ProjectDir"];
     if detail {
         header.extend([
             "UptimeSec",
@@ -175,7 +180,10 @@ pub fn render_sessions(sessions: &[ListedSession], output: OutputFormat, detail:
     let mut rows = vec![row(&header)];
     for s in sessions {
         let mut cells = vec![
-            s.port.to_string(),
+            s.socket
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| s.port.to_string()),
             dash(s.pid.map(|p| p.to_string())),
             s.status.clone(),
             s.aliases.join(","),
@@ -239,9 +247,14 @@ pub fn render_run_changed(report: &RunChangedReport, output: OutputFormat) -> St
     };
     let _ = writeln!(
         out,
-        "Session: {} nREPL :{} (aliases: {}, {}) | Changed: {} ns | Reloaded: {} ns | Tests: {} ns{} ({}, {} pass, {} fail, {} error) | {} ms",
+        "Session: {} nREPL {} (aliases: {}, {}) | Changed: {} ns | Reloaded: {} ns | Tests: {} ns{} ({}, {} pass, {} fail, {} error) | {} ms",
         report.session.kind,
-        report.session.port,
+        report
+            .session
+            .socket
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!(":{}", report.session.port)),
         alias_desc,
         warm_desc,
         report.changed_namespaces.len(),
@@ -254,6 +267,13 @@ pub fn render_run_changed(report: &RunChangedReport, output: OutputFormat) -> St
         report.total_error,
         report.elapsed_ms
     );
+    for (suite, vars) in &report.affected_suites {
+        let _ = writeln!(
+            out,
+            "Affected suite {suite}: {}",
+            vars.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
     let reload_status = if report.error_message.is_some() {
         "error"
     } else {

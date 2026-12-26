@@ -13,12 +13,12 @@
 
 # cljember
 
-CLI coding agents (Claude Code, Codex, and Gemini CLI) hit two bottlenecks on Clojure `deps.edn` repositories:
+CLI coding agents (Claude Code, Codex, and Gemini CLI) hit two bottlenecks on Clojure repositories:
 
 1. **Cold JVM startup on every test run**: On [`metosin/malli`](https://github.com/metosin/malli), a cold `kaocha.runner` full suite takes **29.7 s**, and even a single focused namespace takes **8.1 s** cold.
 2. **Multi-thousand-line file exploration and delimiter errors**: Monolith files such as `malli.core` (3,154 lines) and `honey.sql` (2,997 lines) burn turns and output tokens under `cat`, `grep`, and `sed`, and multi-hunk edits frequently leave mismatched parentheses.
 
-Existing REPL bridges either launch a separate MCP server JVM (adding extra round-trips and tool-schema tokens) or require manual nREPL startup and port wiring (which agents skip, falling back to cold `clojure` runs). **cljember** (Clojure + ember) solves both in one zero-config native binary with **0 MCP schema tokens**: run one command from anywhere inside a `deps.edn` repository to keep a project nREPL warm, reload changed namespaces in verified topological order, run affected tests, and lint with `clj-kondo`:
+Existing REPL bridges either launch a separate MCP server JVM (adding extra round-trips and tool-schema tokens) or require manual nREPL startup and port wiring (which agents skip, falling back to cold `clojure` runs). **cljember** (Clojure + ember) solves both in one zero-config native binary with **0 MCP schema tokens**: run one command from anywhere inside a Clojure project to keep a project nREPL warm, reload changed namespaces in verified topological order, run affected tests, and lint with `clj-kondo`:
 
 ```sh
 cljember test run-changed --output table
@@ -162,7 +162,7 @@ Without `--write`, merge the emitted hooks into `.claude/settings.json` (or `~/.
 What each hook does:
 
 - **`SessionStart` (`repl warm-up --context`)**: Emits the 3-command guide and cached project map (`6 to 8 ms` warm) while spawning the background nREPL and preloading high-fan-in hub namespaces (`malli.core`, etc.).
-- **`PreToolUse` (`agent hook-pre-bash`)**: Active only when the hook payload `cwd` lies inside a `deps.edn` project. There it blocks cold `clojure`, `clj`, `java ... clojure.main`, and `bin/kaocha` test runners (`-M`/`-X`/`-T` alias chains naming a `test`, `runner`, or `kaocha` alias, `kaocha.runner`, `cognitect.test-runner`, and `clj-test-runner`) and script evaluations (`-i`/`--init`, `clojure.main` `.clj`/`.cljc` files, and `clojure.main -e`), including inside `timeout`, `env`, `eval`, or `bash -c` wrappers, redirecting the agent to warm `cljember` commands. Commands using options the warm commands do not cover pass through: ClojureScript aliases (`:cljs`, shadow-cljs), Kaocha `--focus-meta` / `--skip-meta`, `--watch`, `--plugin`, and introspection flags. Prefix a command with `CLJEMBER_ALLOW_COLD_TEST=1` when a cold JVM is strictly required.
+- **`PreToolUse` (`agent hook-pre-bash`)**: Active only when the hook payload `cwd` lies inside a Clojure project. There it blocks cold `clojure`, `clj`, `java ... clojure.main`, and `bin/kaocha` test runners (`-M`/`-X`/`-T` alias chains naming a `test`, `runner`, or `kaocha` alias, `kaocha.runner`, `cognitect.test-runner`, and `clj-test-runner`) and script evaluations (`-i`/`--init`, `clojure.main` `.clj`/`.cljc` files, and `clojure.main -e`), including inside `timeout`, `env`, `eval`, or `bash -c` wrappers, redirecting the agent to warm `cljember` commands. Commands using options the warm commands do not cover pass through: ClojureScript aliases (`:cljs`, shadow-cljs), Kaocha `--focus-meta` / `--skip-meta`, `--watch`, `--plugin`, and introspection flags. Prefix a command with `CLJEMBER_ALLOW_COLD_TEST=1` when a cold JVM is strictly required.
 - **`PostToolUse` (`agent hook-post-edit`)**: Emits 0 tokens when valid; on delimiter or syntax errors in modified Clojure files, prints `file:line:col` and a 5-line snippet before any JVM compile.
 
 For Codex or Gemini CLI, pass `--target codex` or `--target gemini` to `cljember agent init-config`.
@@ -238,7 +238,17 @@ Three multi-file commits spanning 2 to 6 edited files across `babashka/sci` (43 
 
 ### Project configuration (`.cljember.edn`)
 
-`cljember` works out of the box with zero configuration by inspecting `deps.edn` and selecting JVM test aliases automatically. When a repository needs explicit defaults, add an optional `.cljember.edn` file at the project root:
+From the current directory, cljember walks up to the nearest project manifest. In one directory, precedence is `deps.edn`, `project.clj`, then `bb.edn`. Use `--project-dir` to select a root explicitly.
+
+| Manifest | Source and test roots |
+| --- | --- |
+| `deps.edn` | tools.deps paths and selected JVM test aliases |
+| `project.clj` | Top-level `:source-paths` and `:test-paths` in `defproject` |
+| `bb.edn` | `:paths` and optional `:test-paths` |
+
+Leiningen and Babashka path declarations use literal vectors of strings. Missing source and test keys default to `["src"]` and `["test"]`, respectively. Empty vectors disable the corresponding defaults. Only paths inside the project are scanned. The managed JVM uses Clojure CLI with these additional paths. Build forms, Leiningen profiles, Babashka tasks and their dependency resolution are outside the static path reader. Use an existing JVM nREPL with `--port` when the build tool must supply the classpath.
+
+When a repository needs explicit defaults, add an optional `.cljember.edn` file at the project root:
 
 ```clojure
 {:aliases [:test :dev]
@@ -254,6 +264,7 @@ Three multi-file commits spanning 2 to 6 edited files across `babashka/sci` (43 
 Supported keys (all optional):
 
 - **`:aliases`**: Vector of keywords or strings activating `deps.edn` aliases when `--aliases` is not passed on the command line. Changing `.cljember.edn` automatically invalidates and restarts the managed background daemon.
+- **`:transport`** selects `:tcp` (default) or `:unix` for the managed daemon. With `{:transport :unix}`, use a JDK with UNIX domain socket support (16 or later). The daemon listens on a project-specific `.sock` file under the runtime directory with mode `0600`. Session JSON gives its path in `Socket` with `Port` set to zero. The daemon ignores `.nrepl-port` in UNIX mode. An explicit `--port` still selects TCP. Startup and shutdown clean up stale sockets and preserve active listeners and other file types.
 - **`:env`**: Map of string environment variables exported to the spawned managed nREPL JVM.
 - **`:exclude-test-ns`**: Vector of namespace symbols or strings excluded from test discovery, `test run-changed`, and `test run-namespaces --all` (merged with CLI `--exclude-namespaces`).
 - **`:scope`**: `:smart`, `:affected`, or `:direct`: the `test run-changed` scope used when `--scope` is not passed.
@@ -262,11 +273,21 @@ Supported keys (all optional):
 - **`:def-macros`**: Symbols of project macros that define a var like `def` (`(defcomponent name ...)`), so their definitions are tracked for removal and redefinition.
 - **`:recycle-threshold`**: Number of source files that, changed together with a `git HEAD` move, recycle the managed JVM (default `10`; `0` disables this rule).
 
-Namespaces listed under `:skip` / `:kaocha.filter/skip` in a Kaocha `tests.edn` (top level or per test suite) are excluded from test discovery as well. Var-level skips and metadata filters are not read.
+### Kaocha suite selection
+
+`test run-changed` maps affected test namespaces to suites in `tests.edn` by their test file paths. For example, an edit to a dependency of `orders.core-test` selects its unit tests except `slow`.
+
+```clojure
+#kaocha/v1
+{:tests [{:id :unit :test-paths ["test"] :skip [orders.core-test/slow]}
+         {:id :integration :test-paths ["integration"] :focus [orders.db-test]}]}
+```
+
+Each suite adds its `:test-paths` (default `["test"]`) to the scan. Global and suite `:focus` and `:skip` lists accept namespace symbols and qualified test vars. Namespaced keys `:kaocha/tests`, `:kaocha.testable/id`, `:kaocha/test-paths` and `:kaocha.filter/focus` and `:kaocha.filter/skip` are also recognized. JSON `AffectedSuites` maps suite IDs to affected vars before scope and fail-fast decisions. Overlapping suites run each selected test once. Use `--scope affected` to include indirect tests. Execution uses `clojure.test`. Kaocha plugins, namespace regexes and metadata filters are outside this selection model.
 
 ### Attaching to an existing `.nrepl-port`
 
-When `--port <port>` is passed, `cljember` attaches to that nREPL unconditionally. Without `--port`, a `.nrepl-port` file in the project root (for example from CIDER, Calva, or Conjure) is used only when the server behind it passes all of these checks:
+When `--port <port>` is passed, `cljember` attaches to that nREPL unconditionally. In TCP mode without `--port`, a `.nrepl-port` file in the project root (for example from CIDER, Calva, or Conjure) is used only when the server behind it passes all of these checks:
 
 1. `describe` lists the `eval` op.
 2. `describe` reports both `clojure` and `java` versions, which rules out Babashka, shadow-cljs, and other runtimes.
@@ -300,8 +321,8 @@ The scanner follows nested `:local/root` directories with readable `deps.edn` fi
 
 ### Session and analysis details
 
-- **Zero-config nREPL injection**: Injects a trailing `:__cljember_nrepl` alias via `-Sdeps` after JVM test aliases. Because `tools.deps` prioritizes the trailing `:main-opts`, existing test runners (`:test-runner`, `:runner`, and `:kaocha`) do not hijack nREPL startup. Managed lock, cache, and state files live under `$XDG_RUNTIME_DIR/cljember/` (`0600`/`0700` permissions) without writing `.nrepl-port` into the working tree, and `cljember` walks up parent directories to locate `deps.edn`.
-- **Git-aware workspace sync and recovery**: Tracks SHA-256 hashes of `.clj` and `.cljc` files alongside `git HEAD`, `deps.edn`, `tests.edn`, and `.cljember.edn`. `git restore` reloads reverted code incrementally; clean `git commit` preserves the warm JVM; a `git HEAD` move that deletes namespaces, changes a `defprotocol`, or changes 10+ files (`:recycle-threshold`) recycles the managed daemon, while bulk edits on an unchanged HEAD (a formatter run) reload incrementally. `test run-changed --since <rev>` adds the files changed since a git revision, and outside a git repository `test run-changed` falls back to the content hashes recorded at the previous sync of the managed session. A stale protocol error during `test run-changed` or `test run-namespaces` triggers one automatic managed-JVM recycle and retry; `repl eval-code` never re-runs code and instead warns with the `--fresh-session` hint.
+- **Zero-config nREPL injection**: Injects a trailing `:__cljember_nrepl` alias via `-Sdeps` after JVM test aliases. Because `tools.deps` prioritizes the trailing `:main-opts`, existing test runners (`:test-runner`, `:runner`, and `:kaocha`) do not hijack nREPL startup. Managed lock, cache, and state files live under `$XDG_RUNTIME_DIR/cljember/` (`0600`/`0700` permissions) without writing `.nrepl-port` into the working tree, and `cljember` walks up parent directories to locate the project manifest.
+- **Git-aware workspace sync and recovery**: Tracks SHA-256 hashes of `.clj` and `.cljc` files alongside `git HEAD`, `deps.edn`, `project.clj`, `bb.edn`, `tests.edn`, and `.cljember.edn`. `git restore` reloads reverted code incrementally; clean `git commit` preserves the warm JVM; a `git HEAD` move that deletes namespaces, changes a `defprotocol`, or changes 10+ files (`:recycle-threshold`) recycles the managed daemon, while bulk edits on an unchanged HEAD (a formatter run) reload incrementally. `test run-changed --since <rev>` adds the files changed since a git revision, and outside a git repository `test run-changed` falls back to the content hashes recorded at the previous sync of the managed session. A stale protocol error during `test run-changed` or `test run-namespaces` triggers one automatic managed-JVM recycle and retry; `repl eval-code` never re-runs code and instead warns with the `--fresh-session` hint.
 - **JVM-side helper namespace and var sweep**: Reloads, test runs, and evaluations call a small `cljember.agent` namespace (only `clojure.core`, `clojure.string`, and `clojure.test`) that is loaded into the JVM once per helper version and answers with JSON. During a reload it marks the vars that came from the namespace's own file and are missing from the current source; vars the reload did not define again are unmapped and the namespace is loaded once more, so deleted `deftest`s stop running and code still referring to a deleted var fails to compile. A changed `defonce` keeps its value and produces a warning.
 - **Disposable SHA-256 parse cache**: Test and evaluation commands reuse cached namespace metadata and definition fingerprints when SHA-256 content matches, rebuild dependency edges on each run, and leave the last successful JVM snapshot intact if a reload fails.
 - **Parallel smart test execution**: Defaults to `--scope smart` (direct tests first, falling back to affected reverse dependents for internal namespaces without direct tests). Multi-namespace and `--all` runs execute across 2 to 8 threads, deferring unchanged test reloads; any namespace failing under parallel contention (`with-redefs` or shared mutable state) reruns serially, and persistent failures inline the failing `deftest` body. Full tiered JIT (C1 + C2) is enabled by default (`CLJEMBER_FAST_BOOT=1` opts into C1-only JIT).
@@ -326,7 +347,7 @@ With `--output json`, exit codes `252` and `255` print an error object on stdout
   "Status": "ERROR",
   "Kind": "host",
   "ExitCode": 255,
-  "Error": "deps.edn not found in /work/app\nHint: pass `--project-dir <path-to-clojure-repo>` or `cd` into a directory containing `deps.edn`."
+  "Error": "deps.edn not found in /work/app (also checked project.clj and bb.edn)\nHint: pass `--project-dir <path-to-clojure-repo>` or cd into a project."
 }
 ```
 
@@ -357,7 +378,7 @@ Per-namespace `TestResults[].Status` is `ok`, `failed`, `exception` (load failur
 | `test` | `run-changed` | Reload changed namespaces (from Git status, `--since <rev>`, or explicit `--paths` files/directories) and reverse dependents, run scoped tests (`--scope smart\|direct\|affected`, `--exclude-namespaces`, `--full-trace`), and lint with `clj-kondo` (`--no-lint`) |
 | `test` | `run-namespaces` | Reload changed source dependencies in dependency order and run explicit `--namespaces`, `--vars <ns/test>`, or `--all` in parallel (`--exclude-namespaces`, `--force-reload`, `--full-trace`) |
 | `agent` | `init-config` | Emit 0-MCP-token agent instructions and hooks (`--target claude\|codex\|gemini`); `--write` merges the Claude Code hooks into `<project-dir>/.claude/settings.json` |
-| `agent` | `hook-pre-bash` | Claude Code `PreToolUse(Bash)` hook redirecting cold `clojure`, `clj`, `java clojure.main`, and `bin/kaocha` test and script runs inside a `deps.edn` project to warm `cljember` commands |
+| `agent` | `hook-pre-bash` | Claude Code `PreToolUse(Bash)` hook redirecting cold `clojure`, `clj`, `java clojure.main`, and `bin/kaocha` test and script runs inside a Clojure project to warm `cljember` commands |
 | `agent` | `hook-post-edit` | Claude Code `PostToolUse(Write\|Edit\|Bash)` Tree-sitter syntax and delimiter checker |
 
 ## Verified Planner
@@ -369,10 +390,8 @@ The dependency-closure and topological reload planner in [`src/planner.rs`](src/
 
 ## Limits and Roadmap
 
-- Targets Clojure `deps.edn` projects (including `:local/root` multi-module workspaces); Leiningen `project.clj` and Babashka `bb.edn` are planned. Of a Kaocha `tests.edn`, only namespace `:skip` lists are read.
 - Test namespaces that mutate the process working directory (such as parts of `babashka/fs`) can be excluded via `.cljember.edn` `:exclude-test-ns` or `--exclude-namespaces`.
 - Editing a root namespace containing `defprotocol` or global instrumentation (such as `malli.core`) and running 30+ dependent test namespaces in one JVM can trigger stale extension interference; managed sessions recycle automatically on protocol errors during test commands, or pass `--fresh-session` explicitly.
-- The nREPL transport is TCP on `127.0.0.1`; UNIX domain sockets (JDK 16+) are not supported.
 - A `defonce`-style var created by a project macro that is not listed in `:def-macros` loses its value when its definition is removed from the source and the namespace reloads.
 
 An archived historical grant proposal draft from the early prototype phase is kept in [`docs/clojurists-together-proposal.md`](docs/clojurists-together-proposal.md).

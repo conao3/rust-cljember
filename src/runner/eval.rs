@@ -111,7 +111,7 @@ fn open_eval_session(
     )?;
     debug_session(&session);
     debug_phase("session", t_session);
-    let mut client = connect_client(session.port, timeout_ms, &mut warnings)?;
+    let mut client = connect_client(&session, timeout_ms, &mut warnings)?;
     let project_namespaces = graph
         .as_ref()
         .map(|g| g.all_namespaces.clone())

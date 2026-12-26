@@ -464,10 +464,14 @@ pub fn parse_edn(input: &str) -> Result<Edn, String> {
 
 #[derive(Debug, Clone, Default)]
 pub struct ProjectConfig {
+    pub unix_socket: bool,
+    pub kaocha: crate::kaocha::Config,
     pub aliases: Vec<String>,
     pub extra_env: BTreeMap<String, String>,
     pub exclude_test_ns: BTreeSet<String>,
     pub active_paths: Vec<String>,
+    /// Project paths absent from the tools.deps classpath.
+    pub extra_classpath: Vec<String>,
     /// Selected local dependency roots checked for deps.edn, relative to the project when possible.
     pub local_roots: Vec<String>,
     /// `.cljember.edn` `:scope` (`smart`, `affected`, or `direct`): default `test run-changed` scope.
@@ -480,37 +484,9 @@ pub struct ProjectConfig {
     pub recycle_threshold: Option<usize>,
 }
 
-/// `skip` / `:kaocha.filter/skip` namespace symbols of a Kaocha `tests.edn` (top level and per
-/// test suite). Var-level skips (`ns/test`) and metadata filters are not namespace exclusions.
+/// Namespace symbols excluded globally or by every Kaocha suite.
 pub fn kaocha_skipped_namespaces(tests_edn: &Edn) -> BTreeSet<String> {
-    fn walk(edn: &Edn, out: &mut BTreeSet<String>, depth: usize) {
-        let edn = match edn {
-            Edn::Tagged(_, inner) => inner.as_ref(),
-            other => other,
-        };
-        if edn.as_map().is_none() {
-            return;
-        }
-        for key in ["skip", "kaocha.filter/skip"] {
-            for item in edn.map_get(key).and_then(Edn::as_seq).unwrap_or_default() {
-                if let Some(sym) = item.as_symbol()
-                    && !sym.contains('/')
-                {
-                    out.insert(sym.to_string());
-                }
-            }
-        }
-        if depth == 0 {
-            for key in ["tests", "kaocha/tests"] {
-                for suite in edn.map_get(key).and_then(Edn::as_seq).unwrap_or_default() {
-                    walk(suite, out, depth + 1);
-                }
-            }
-        }
-    }
-    let mut out = BTreeSet::new();
-    walk(tests_edn, &mut out, 0);
-    out
+    crate::kaocha::Config::parse(tests_edn).excluded_namespaces()
 }
 
 fn symbol_set(edn: Option<&Edn>) -> BTreeSet<String> {
@@ -597,21 +573,73 @@ fn parse_stable_clojure_version(ver: &str) -> Option<(u32, u32, u32)> {
     }
 }
 
+pub fn project_manifest(dir: &Path) -> Option<PathBuf> {
+    ["deps.edn", "project.clj", "bb.edn"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+// Normalize literal path declarations without loading a build tool or evaluating forms.
+fn project_manifest_data(path: &Path) -> Result<Edn, String> {
+    let src =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let data = parse_edn(&src)?;
+    let (manifest, keys) = match path.file_name().and_then(|s| s.to_str()) {
+        Some("project.clj") => {
+            let Some([head, _, _, options @ ..]) = data.as_seq() else {
+                return Err("expected defproject in project.clj".into());
+            };
+            let (pairs, remainder) = options.as_chunks::<2>();
+            if head.as_symbol() != Some("defproject") || !remainder.is_empty() {
+                return Err("invalid defproject in project.clj".into());
+            }
+            (
+                Edn::Map(
+                    pairs
+                        .iter()
+                        .map(|pair| (pair[0].clone(), pair[1].clone()))
+                        .collect(),
+                ),
+                ["source-paths", "test-paths"],
+            )
+        }
+        Some("bb.edn") if data.as_map().is_some() => (data, ["paths", "test-paths"]),
+        Some("bb.edn") => return Err("expected a map in bb.edn".into()),
+        _ => return Ok(data),
+    };
+    let mut paths = Vec::new();
+    for (key, default) in keys.into_iter().zip(["src", "test"]) {
+        match manifest.map_get(key) {
+            None => paths.push(Edn::Str(default.into())),
+            Some(Edn::Vec(xs)) if xs.iter().all(|x| x.as_str().is_some()) => {
+                paths.extend_from_slice(xs)
+            }
+            _ => {
+                return Err(format!(
+                    "expected a literal vector of strings for :{key} in {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let mut entries = vec![(Edn::Keyword("paths".into()), Edn::Vec(paths))];
+    if let Some(deps) = manifest.map_get("deps") {
+        entries.push((Edn::Keyword("deps".into()), deps.clone()));
+    }
+    Ok(Edn::Map(entries))
+}
+
 pub fn resolve_project_config(
     project_dir: &Path,
     explicit_aliases: &[String],
     explicit_excludes: &[String],
 ) -> Result<ProjectConfig, String> {
-    let deps_path = project_dir.join("deps.edn");
-    if !deps_path.is_file() {
-        return Err(format!(
-            "deps.edn not found in {}\nHint: pass `--project-dir <path-to-clojure-repo>` or `cd` into a directory containing `deps.edn`.",
-            project_dir.display()
-        ));
-    }
-    let deps_src = fs::read_to_string(&deps_path)
-        .map_err(|e| format!("failed to read {}: {e}", deps_path.display()))?;
-    let deps_edn = parse_edn(&deps_src)?;
+    let deps_path = project_manifest(project_dir).ok_or_else(|| format!(
+        "deps.edn not found in {} (also checked project.clj and bb.edn)\nHint: pass `--project-dir <path-to-clojure-repo>` or cd into a project.",
+        project_dir.display()
+    ))?;
+    let deps_edn = project_manifest_data(&deps_path)?;
 
     let mut cfg = ProjectConfig::default();
 
@@ -622,6 +650,12 @@ pub fn resolve_project_config(
         let s = fs::read_to_string(&override_path)
             .map_err(|e| format!("failed to read {}: {e}", override_path.display()))?;
         let ed = parse_edn(&s)?;
+        cfg.unix_socket = match ed.map_get("transport") {
+            None => false,
+            Some(Edn::Keyword(k)) if k == "tcp" => false,
+            Some(Edn::Keyword(k)) if k == "unix" => true,
+            _ => return Err("invalid :transport in .cljember.edn: expected :tcp or :unix".into()),
+        };
         if let Some(xs) = ed.map_get("aliases").and_then(Edn::as_seq) {
             for item in xs {
                 if let Some(kw) = item.as_keyword() {
@@ -691,8 +725,8 @@ pub fn resolve_project_config(
     if let Ok(src) = fs::read_to_string(project_dir.join("tests.edn"))
         && let Ok(tests_edn) = parse_edn(&src)
     {
-        cfg.exclude_test_ns
-            .extend(kaocha_skipped_namespaces(&tests_edn));
+        cfg.kaocha = crate::kaocha::Config::parse(&tests_edn);
+        cfg.exclude_test_ns.extend(cfg.kaocha.excluded_namespaces());
     }
 
     for ex in explicit_excludes {
@@ -795,6 +829,22 @@ pub fn resolve_project_config(
         .collect();
     resolve_classpath(&project_root, &deps_edn, &active_aliases, &mut cfg);
 
+    if !deps_path.ends_with("deps.edn") {
+        cfg.extra_classpath.clone_from(&cfg.active_paths);
+    }
+    for suite in &mut cfg.kaocha.suites {
+        suite.paths = suite
+            .paths
+            .iter()
+            .filter_map(|p| project_scan_path(&project_root, &project_root.join(p)))
+            .collect();
+        for path in &suite.paths {
+            if !cfg.active_paths.contains(path) {
+                cfg.extra_classpath.push(path.clone());
+                cfg.active_paths.push(path.clone());
+            }
+        }
+    }
     Ok(cfg)
 }
 
@@ -1002,12 +1052,28 @@ pub fn jvm_boot_flags() -> Vec<String> {
 /// Build the `clojure` CLI arguments (`[jvm_boot_flags..., "-Sdeps", <edn>, "-M:<aliases>:__cljember_nrepl"]`)
 /// that inject `nrepl/nrepl` and a trailing `:__cljember_nrepl` `:main-opts` vector so existing
 /// project test-runner aliases cannot hijack nREPL startup.
+pub(crate) fn daemon_spawn_args(cfg: &ProjectConfig, opts: &str) -> Result<Vec<String>, String> {
+    if cfg.extra_classpath.is_empty() {
+        return Ok(build_nrepl_spawn_args_with_main_opts(&cfg.aliases, opts));
+    }
+    let paths = serde_json::to_string(&cfg.extra_classpath).map_err(|e| e.to_string())?;
+    Ok(spawn_args(
+        &cfg.aliases,
+        opts,
+        &format!(":extra-paths {paths} "),
+    ))
+}
+
 pub fn build_nrepl_spawn_args_with_main_opts(
     aliases: &[String],
     main_opts_edn: &str,
 ) -> Vec<String> {
+    spawn_args(aliases, main_opts_edn, "")
+}
+
+fn spawn_args(aliases: &[String], main_opts_edn: &str, extra_paths: &str) -> Vec<String> {
     let sdeps = format!(
-        "{{:aliases {{:__cljember_nrepl {{:extra-deps {{nrepl/nrepl {{:mvn/version \"{NREPL_MVN_VERSION}\"}}}} :main-opts {main_opts_edn}}}}}}}"
+        "{{:aliases {{:__cljember_nrepl {{{extra_paths}:extra-deps {{nrepl/nrepl {{:mvn/version \"{NREPL_MVN_VERSION}\"}}}} :main-opts {main_opts_edn}}}}}}}"
     );
     let mut alias_flag = String::from("-M");
     for a in aliases {
@@ -1024,7 +1090,7 @@ pub fn build_nrepl_spawn_args(aliases: &[String]) -> Vec<String> {
     build_nrepl_spawn_args_with_main_opts(aliases, r#"["-m" "nrepl.cmdline" "--port" "0"]"#)
 }
 
-/// Nearest ancestor of `start` (itself included) holding a `deps.edn`, else the nearest one
+/// Nearest ancestor of `start` (itself included) holding a project manifest, else the nearest one
 /// holding `.git`; `None` when neither exists up to the filesystem root.
 pub fn discover_project_root(start: &Path) -> Option<PathBuf> {
     let start = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
@@ -1034,13 +1100,17 @@ pub fn discover_project_root(start: &Path) -> Option<PathBuf> {
             .find(|dir| dir.join(marker).exists())
             .map(Path::to_path_buf)
     };
-    find("deps.edn").or_else(|| find(".git"))
+    start
+        .ancestors()
+        .find(|dir| project_manifest(dir).is_some())
+        .map(Path::to_path_buf)
+        .or_else(|| find(".git"))
 }
 
 /// `--project-dir` to use: an explicit (non-`.`) value as given; for the default `.` without a
-/// `./deps.edn`, the nearest ancestor project root (see [`discover_project_root`]), else `.`.
+/// local manifest, the nearest ancestor project root (see [`discover_project_root`]), else `.`.
 pub fn resolve_default_project_dir(project_dir: &Path) -> PathBuf {
-    if project_dir != Path::new(".") || project_dir.join("deps.edn").is_file() {
+    if project_dir != Path::new(".") || project_manifest(project_dir).is_some() {
         return project_dir.to_path_buf();
     }
     match discover_project_root(project_dir) {

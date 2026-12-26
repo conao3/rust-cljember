@@ -308,9 +308,13 @@ pub(super) fn debug_config(project_dir: &Path, cfg: &ProjectConfig) {
 /// `--debug`: attached nREPL session.
 pub(super) fn debug_session(session: &SessionSummary) {
     debug_log(format!(
-        "session: {} nREPL port {} pid {} ({})",
+        "session: {} nREPL {} pid {} ({})",
         session.kind,
-        session.port,
+        session
+            .socket
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("port {}", session.port)),
         session
             .pid
             .map(|p| p.to_string())
