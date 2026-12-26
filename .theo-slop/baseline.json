@@ -1,0 +1,70 @@
+{
+  "base": "8f81e7dd6b636aa413cfca590661f94fcc60530b",
+  "command": "LEANFRAN_OFFLINE=1 cargo +1.100.1 test --locked -- --test-threads=2",
+  "platform": [
+    "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "binary: rustc",
+    "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
+    "commit-date: 2026-11-25",
+    "host: x86_64-unknown-linux-gnu",
+    "release: 1.100.1",
+    "LLVM version: 23.1.5"
+  ],
+  "conditions": "Warm debug build after --no-run. Wall time includes Cargo and doctests. Clojure CLI unavailable, so guarded live tests return early and are counted as passed by libtest.",
+  "runs": [
+    {
+      "wall_ms": 3543.007787,
+      "exit": 0,
+      "passed": 89,
+      "failed": 0,
+      "ignored": 0,
+      "failures": []
+    },
+    {
+      "wall_ms": 3531.501182,
+      "exit": 0,
+      "passed": 89,
+      "failed": 0,
+      "ignored": 0,
+      "failures": []
+    },
+    {
+      "wall_ms": 3557.485458,
+      "exit": 0,
+      "passed": 89,
+      "failed": 0,
+      "ignored": 0,
+      "failures": []
+    },
+    {
+      "wall_ms": 3588.311706,
+      "exit": 0,
+      "passed": 89,
+      "failed": 0,
+      "ignored": 0,
+      "failures": []
+    },
+    {
+      "wall_ms": 3594.995372,
+      "exit": 0,
+      "passed": 89,
+      "failed": 0,
+      "ignored": 0,
+      "failures": []
+    }
+  ],
+  "median_ms": 3557.485458,
+  "flakes": [],
+  "early_returns_per_run": 22,
+  "non_live_tests_per_run": 67,
+  "counts_by_suite": {
+    "lib": 9,
+    "integration": 75,
+    "expansion": 5,
+    "main": 0,
+    "doctests": 0
+  },
+  "prebuild_seconds": 18.33,
+  "network": "CARGO_NET_OFFLINE=true",
+  "limitations": "No Nix or Clojure CLI in VM. No local Nix checks, live JVM assertions or Lean proof builds."
+}

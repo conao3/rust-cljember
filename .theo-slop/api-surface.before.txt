@@ -1,0 +1,1760 @@
+cljember 8f81e7dd6b636aa413cfca590661f94fcc60530b
+Linux x86_64, default features. Rustdoc declarations, inherent methods, trait implementations (excluding blanket and auto impls), reexports, JVM helpers and CLI help.
+
+cljember::bencode::MAX_BENCODE_DEPTH
+pub const MAX_BENCODE_DEPTH: usize = 64;
+
+cljember::bencode::MAX_BENCODE_STRING_LEN
+pub const MAX_BENCODE_STRING_LEN: usize = _; // 67_108_864usize
+
+cljember::bencode::MAX_BENCODE_TOKEN_LEN
+pub const MAX_BENCODE_TOKEN_LEN: usize = 32;
+
+cljember::bencode::Value
+pub enum Value { Int(i64), Bytes(Vec<u8>), List(Vec<Value>), Dict(BTreeMap<String, Value>), }
+  impl Value
+  pub fn str_val(s: impl Into<String>) -> Self
+  pub fn as_str(&self) -> Option<&str>
+  pub fn as_list(&self) -> Option<&[Value]>
+  pub fn as_dict(&self) -> Option<&BTreeMap<String, Value>>
+  pub fn get_str(&self, key: &str) -> Option<&str>
+  pub fn encode(&self, out: &mut Vec<u8>)
+  impl Clone for Value
+  impl Debug for Value
+  impl Eq for Value
+  impl PartialEq for Value
+  impl StructuralPartialEq for Value
+
+cljember::bencode::decode_from_reader
+pub fn decode_from_reader<R: BufRead>(r: &mut R) -> Result<Value, String>
+
+cljember::bencode
+
+cljember::bencode::EvalResponse
+pub struct EvalResponse { pub values: Vec<String>, pub stdout: String, pub stderr: String, pub ns: Option<String>, pub ex: Option<String>, pub root_ex: Option<String>, pub status: BTreeSet<String>, pub truncated: bool, }
+  impl Clone for EvalResponse
+  impl Debug for EvalResponse
+
+cljember::bencode::NreplClient
+pub struct NreplClient { /* private fields */ }
+  impl NreplClient
+  pub fn connect(port: u16, timeout: Duration) -> Result<Self, String>
+  pub fn connect_unix( path: impl AsRef<Path>, timeout: Duration, ) -> Result<Self, String>
+  pub fn timed_out(&self) -> bool
+  pub fn timeout(&self) -> Duration
+  pub fn reconnect(&mut self) -> Result<(), String>
+  pub fn set_read_timeout(&mut self, timeout: Duration) -> Result<(), String>
+  pub fn describe(&mut self) -> Result<Value, String>
+  pub fn clone_session(&mut self) -> Result<String, String>
+  pub fn interrupt(&mut self, interrupt_id: &str) -> Result<(), String>
+  pub fn close_session(&mut self) -> Result<(), String>
+  pub fn eval( &mut self, code: &str, ns: Option<&str>, max_bytes: usize, ) -> Result<EvalResponse, String>
+  impl Drop for NreplClient
+
+cljember::cli::EXIT_HOST_ERROR
+pub const EXIT_HOST_ERROR: i32 = 255;
+
+cljember::cli::EXIT_OK
+pub const EXIT_OK: i32 = 0;
+
+cljember::cli::EXIT_SYNTAX
+pub const EXIT_SYNTAX: i32 = 252;
+
+cljember::cli::EXIT_TARGET_ERROR
+pub const EXIT_TARGET_ERROR: i32 = 254;
+
+cljember::cli::AgentSubcommand
+pub enum AgentSubcommand { InitConfig(InitConfigArgs), HookPreBash, HookPostEdit, }
+  impl Debug for AgentSubcommand
+  impl FromArgMatches for AgentSubcommand
+  impl Subcommand for AgentSubcommand
+
+cljember::cli::AgentTarget
+pub enum AgentTarget { Claude, Codex, Gemini, }
+  impl Clone for AgentTarget
+  impl Copy for AgentTarget
+  impl Debug for AgentTarget
+  impl Eq for AgentTarget
+  impl PartialEq for AgentTarget
+  impl StructuralPartialEq for AgentTarget
+  impl ValueEnum for AgentTarget
+
+cljember::cli::CodeSubcommand
+pub enum CodeSubcommand { Slice(SliceArgs), }
+  impl Debug for CodeSubcommand
+  impl FromArgMatches for CodeSubcommand
+  impl Subcommand for CodeSubcommand
+
+cljember::cli::ReplSubcommand
+pub enum ReplSubcommand { EvalCode(EvalCodeArgs), ListSessions(ListSessionsArgs), StopSession(StopSessionArgs), WarmUp(WarmUpArgs), }
+  impl Debug for ReplSubcommand
+  impl FromArgMatches for ReplSubcommand
+  impl Subcommand for ReplSubcommand
+
+cljember::cli::ScopeArg
+pub enum ScopeArg { Smart, Affected, Direct, }
+  impl Clone for ScopeArg
+  impl Copy for ScopeArg
+  impl Debug for ScopeArg
+  impl Eq for ScopeArg
+  impl PartialEq for ScopeArg
+  impl StructuralPartialEq for ScopeArg
+  impl ValueEnum for ScopeArg
+
+cljember::cli::TestSubcommand
+pub enum TestSubcommand { RunChanged(RunChangedArgs), RunNamespaces(RunNamespacesArgs), }
+  impl Debug for TestSubcommand
+  impl FromArgMatches for TestSubcommand
+  impl Subcommand for TestSubcommand
+
+cljember::cli::TopCommand
+pub enum TopCommand { Test { subcommand: TestSubcommand, }, Repl { subcommand: ReplSubcommand, }, Code { subcommand: CodeSubcommand, }, Agent { subcommand: AgentSubcommand, }, }
+  impl Debug for TopCommand
+  impl FromArgMatches for TopCommand
+  impl Subcommand for TopCommand
+
+cljember::cli::error_kind
+pub fn error_kind(code: i32) -> &'static str
+
+cljember::cli::resolve_file_param
+pub fn resolve_file_param(raw: &str) -> Result<String, String>
+
+cljember::cli::run
+pub fn run(cli: Cli) -> i32
+
+cljember::cli
+pub use crate::hooks::evaluate_post_edit_hook;
+pub use crate::hooks::evaluate_pre_bash_hook;
+pub use crate::output::OutputFormat;
+pub use crate::output::compact_ns_list;
+pub use crate::output::format_test_count;
+
+cljember::cli::Cli
+pub struct Cli { pub output: OutputFormat, pub debug: bool, pub no_debug: bool, pub no_color: bool, pub color: bool, pub command: TopCommand, }
+  impl Args for Cli
+  impl CommandFactory for Cli
+  impl Debug for Cli
+  impl FromArgMatches for Cli
+  impl Parser for Cli
+
+cljember::cli::EvalCodeArgs
+pub struct EvalCodeArgs { pub code: String, pub ns: Option<String>, pub no_sync: bool, pub project: ProjectAliasesArgs, pub session: SessionConnectArgs, pub timeout_ms: u64, pub limits: PrintLimitArgs, pub full_trace: bool, }
+  impl Args for EvalCodeArgs
+  impl Debug for EvalCodeArgs
+  impl FromArgMatches for EvalCodeArgs
+
+cljember::cli::InitConfigArgs
+pub struct InitConfigArgs { pub target: AgentTarget, pub project_dir: PathBuf, pub write: bool, }
+  impl Args for InitConfigArgs
+  impl Debug for InitConfigArgs
+  impl FromArgMatches for InitConfigArgs
+
+cljember::cli::ListSessionsArgs
+pub struct ListSessionsArgs { pub detail: bool, }
+  impl Args for ListSessionsArgs
+  impl Debug for ListSessionsArgs
+  impl FromArgMatches for ListSessionsArgs
+
+cljember::cli::PrintLimitArgs
+pub struct PrintLimitArgs { pub max_length: u64, pub max_depth: u64, pub max_bytes: usize, }
+  impl Args for PrintLimitArgs
+  impl Clone for PrintLimitArgs
+  impl Debug for PrintLimitArgs
+  impl FromArgMatches for PrintLimitArgs
+
+cljember::cli::ProjectAliasesArgs
+pub struct ProjectAliasesArgs { pub project_dir: PathBuf, pub aliases: Vec<String>, }
+  impl Args for ProjectAliasesArgs
+  impl Clone for ProjectAliasesArgs
+  impl Debug for ProjectAliasesArgs
+  impl FromArgMatches for ProjectAliasesArgs
+
+cljember::cli::RunChangedArgs
+pub struct RunChangedArgs { pub project: ProjectAliasesArgs, pub paths: Vec<String>, pub since: Option<String>, pub exclude_namespaces: Vec<String>, pub lint: bool, pub no_lint: bool, pub session: SessionConnectArgs, pub timeout_ms: u64, pub limits: TestLimitArgs, pub scope: Option<ScopeArg>, pub no_fail_fast: bool, pub full_trace: bool, }
+  impl Args for RunChangedArgs
+  impl Debug for RunChangedArgs
+  impl FromArgMatches for RunChangedArgs
+
+cljember::cli::RunNamespacesArgs
+pub struct RunNamespacesArgs { pub namespaces: Vec<String>, pub all: bool, pub exclude_namespaces: Vec<String>, pub vars: Vec<String>, pub project: ProjectAliasesArgs, pub force_reload: bool, pub session: SessionConnectArgs, pub timeout_ms: u64, pub limits: TestLimitArgs, pub full_trace: bool, }
+  impl Args for RunNamespacesArgs
+  impl Debug for RunNamespacesArgs
+  impl FromArgMatches for RunNamespacesArgs
+
+cljember::cli::SessionConnectArgs
+pub struct SessionConnectArgs { pub fresh_session: bool, pub no_fresh_session: bool, pub port: Option<u16>, pub idle_ttl_sec: u64, }
+  impl Args for SessionConnectArgs
+  impl Clone for SessionConnectArgs
+  impl Debug for SessionConnectArgs
+  impl FromArgMatches for SessionConnectArgs
+
+cljember::cli::SliceArgs
+pub struct SliceArgs { pub query: Option<String>, pub symbols: Vec<String>, pub ns: Option<String>, pub depth: usize, pub max_defs: usize, pub max_bytes: usize, pub no_tests: bool, pub project: ProjectAliasesArgs, }
+  impl Args for SliceArgs
+  impl Debug for SliceArgs
+  impl FromArgMatches for SliceArgs
+
+cljember::cli::StopSessionArgs
+pub struct StopSessionArgs { pub project_dir: PathBuf, }
+  impl Args for StopSessionArgs
+  impl Debug for StopSessionArgs
+  impl FromArgMatches for StopSessionArgs
+
+cljember::cli::TestLimitArgs
+pub struct TestLimitArgs { pub max_length: u64, pub max_depth: u64, pub max_bytes: usize, }
+  impl Args for TestLimitArgs
+  impl Clone for TestLimitArgs
+  impl Debug for TestLimitArgs
+  impl FromArgMatches for TestLimitArgs
+
+cljember::cli::WarmUpArgs
+pub struct WarmUpArgs { pub project: ProjectAliasesArgs, pub idle_ttl_sec: u64, pub quiet: bool, pub wait: bool, pub timeout_ms: u64, pub context: bool, pub max_chars: usize, }
+  impl Args for WarmUpArgs
+  impl Debug for WarmUpArgs
+  impl FromArgMatches for WarmUpArgs
+
+cljember::code_intel::AGENT_WORKFLOW
+pub const AGENT_WORKFLOW: &str = "\ cljember workflow (3 commands; use instead of rg/cat/sed/grep -n over .clj files and cold `clojure`/`java` JVM runs): 1. Explore (no JVM): `cljember code slice --query \"<terms>\" --output text` (call graph, `:kw` flow, line-numbered windowed defs & tests; for large files (>300 lines) or cross-file search; `--symbols 'ns/fn'` (single quotes) for a full body, `--ns <ns>` for a namespace; native `Read` is fine for small files) 2. Eval (warm REPL): `cljember repl eval-code --code '<expr>' --output table` (auto-reloads changed namespaces in topological order first; do NOT write `:reload` / `:reload-all`) 3. Verify (warm nREPL): `cljember test run-changed --output table` (default after every edit: topological reload + affected tests + clj-kondo) | `cljember test run-namespaces --namespaces <ns> [--vars <ns/test>] --output table` (specific tests) Edit `.clj`/`.cljc` files with native `Edit`/`Write` (delimiters are checked automatically after every edit). ";
+
+cljember::code_intel::DEFAULT_CONTEXT_MAX_CHARS
+pub const DEFAULT_CONTEXT_MAX_CHARS: usize = 4000;
+
+cljember::code_intel::DEFAULT_SLICE_DEPTH
+pub const DEFAULT_SLICE_DEPTH: usize = 1;
+
+cljember::code_intel::DEFAULT_SLICE_MAX_BYTES
+pub const DEFAULT_SLICE_MAX_BYTES: usize = _; // 10_240usize
+
+cljember::code_intel::DEFAULT_SLICE_MAX_DEFS
+pub const DEFAULT_SLICE_MAX_DEFS: usize = 10;
+
+cljember::code_intel::KeyRole
+pub enum KeyRole { Write, Read, Dispatch, Other, }
+  impl KeyRole
+  pub fn as_str(self) -> &'static str
+  impl Clone for KeyRole
+  impl Copy for KeyRole
+  impl Debug for KeyRole
+  impl Eq for KeyRole
+  impl Ord for KeyRole
+  impl PartialEq for KeyRole
+  impl PartialOrd for KeyRole
+  impl StructuralPartialEq for KeyRole
+
+cljember::code_intel::analyze_source
+pub fn analyze_source( rel_path: &str, src: &str, ) -> Result<Option<FileIntel>, String>
+
+cljember::code_intel::build_repo_context
+pub fn build_repo_context( project_dir: &Path, cfg: &ProjectConfig, max_chars: usize, ) -> Result<String, String>
+
+cljember::code_intel::code_slice
+pub fn code_slice( project_dir: &Path, cfg: &ProjectConfig, opts: &SliceOptions, ) -> Result<SliceReport, String>
+
+cljember::code_intel::delimiter_balance
+pub fn delimiter_balance(src: &str) -> DelimiterBalance
+
+cljember::code_intel::failing_test_names
+pub fn failing_test_names(output: &str) -> Vec<String>
+
+cljember::code_intel::failing_test_snippets
+pub fn failing_test_snippets( file: &FileIntel, output: &str, ) -> Vec<FailingTestSnippet>
+
+cljember::code_intel::hub_namespaces
+pub fn hub_namespaces( project_dir: &Path, cfg: &ProjectConfig, limit: usize, ) -> Vec<String>
+
+cljember::code_intel::intel_paths
+pub fn intel_paths(project_dir: &Path, cfg: &ProjectConfig) -> Vec<String>
+
+cljember::code_intel::render_repo_context
+pub fn render_repo_context( project_dir: &Path, cfg: &ProjectConfig, intel: &ProjectIntel, max_chars: usize, ) -> String
+
+cljember::code_intel::render_slice_text
+pub fn render_slice_text(r: &SliceReport) -> String
+
+cljember::code_intel::scan_project
+pub fn scan_project( project_dir: &Path, cfg: &ProjectConfig, ) -> Result<ProjectIntel, String>
+
+cljember::code_intel::slice_in
+pub fn slice_in( intel: &ProjectIntel, opts: &SliceOptions, ) -> Result<SliceReport, String>
+
+cljember::code_intel::syntax_diagnostics
+pub fn syntax_diagnostics(src: &str) -> Result<Option<String>, String>
+
+cljember::code_intel::syntax_error_report
+pub fn syntax_error_report( src: &str, ) -> Result<Option<SyntaxErrorReport>, String>
+
+cljember::code_intel
+pub use crate::ns_graph::RequireSpec;
+
+cljember::code_intel::DefSnippet
+pub struct DefSnippet { pub namespace: String, pub name: String, pub kind: String, pub dispatch: Option<String>, pub file: String, pub start_line: usize, pub end_line: usize, pub relation: String, pub truncated: bool, pub windowed: bool, pub source: String, }
+  impl Clone for DefSnippet
+  impl Debug for DefSnippet
+  impl Serialize for DefSnippet
+
+cljember::code_intel::DelimiterBalance
+pub struct DelimiterBalance { pub counts: [(usize, usize); 3], pub unclosed: Vec<(char, usize, usize)>, pub unexpected: Vec<(char, usize, usize)>, }
+  impl Clone for DelimiterBalance
+  impl Debug for DelimiterBalance
+  impl Default for DelimiterBalance
+  impl Eq for DelimiterBalance
+  impl PartialEq for DelimiterBalance
+  impl StructuralPartialEq for DelimiterBalance
+
+cljember::code_intel::FailingTestSnippet
+pub struct FailingTestSnippet { pub test_name: String, pub file: String, pub start_line: usize, pub end_line: usize, pub source: String, }
+  impl Clone for FailingTestSnippet
+  impl Debug for FailingTestSnippet
+  impl Serialize for FailingTestSnippet
+
+cljember::code_intel::FileIntel
+pub struct FileIntel { pub rel_path: String, pub ns_name: String, pub line_count: usize, pub requires: Vec<RequireSpec>, pub aliases: BTreeMap<String, String>, pub refers: BTreeMap<String, (String, String)>, pub defs: Vec<RichDef>, pub impls: Vec<RichDef>, pub is_test: bool, }
+  impl Clone for FileIntel
+  impl Debug for FileIntel
+  impl Default for FileIntel
+
+cljember::code_intel::KeyFlow
+pub struct KeyFlow { pub key: String, pub write_count: usize, pub read_count: usize, pub dispatch_count: usize, pub other_count: usize, pub hits: Vec<KeyHit>, }
+  impl Clone for KeyFlow
+  impl Debug for KeyFlow
+  impl Serialize for KeyFlow
+
+cljember::code_intel::KeyHit
+pub struct KeyHit { pub namespace: String, pub def_name: String, pub file: String, pub line: usize, pub role: String, pub snippet: String, pub def_start_line: usize, pub def_end_line: usize, }
+  impl Clone for KeyHit
+  impl Debug for KeyHit
+  impl Eq for KeyHit
+  impl PartialEq for KeyHit
+  impl Serialize for KeyHit
+  impl StructuralPartialEq for KeyHit
+
+cljember::code_intel::ProjectIntel
+pub struct ProjectIntel { pub files: Vec<FileIntel>, }
+  impl ProjectIntel
+  pub fn file_for_ns(&self, ns: &str) -> Option<&FileIntel>
+  impl Clone for ProjectIntel
+  impl Debug for ProjectIntel
+  impl Default for ProjectIntel
+
+cljember::code_intel::RichDef
+pub struct RichDef { pub ns_name: String, pub rel_path: String, pub kind: String, pub name: String, pub dispatch: Option<String>, pub start_line: usize, pub end_line: usize, pub signature: String, pub source: String, pub protocol_methods: Vec<String>, pub target_ns: Option<String>, pub doc: Option<String>, }
+  impl Clone for RichDef
+  impl Debug for RichDef
+
+cljember::code_intel::SliceNode
+pub struct SliceNode { pub namespace: String, pub name: String, pub kind: String, pub dispatch: Option<String>, pub params: String, pub file: String, pub start_line: usize, pub end_line: usize, pub score: i64, pub callees: Vec<String>, pub callers: Vec<String>, }
+  impl Clone for SliceNode
+  impl Debug for SliceNode
+  impl Serialize for SliceNode
+
+cljember::code_intel::SliceOptions
+pub struct SliceOptions { pub query: Option<String>, pub symbols: Vec<String>, pub ns_prefix: Option<String>, pub depth: usize, pub max_defs: usize, pub max_bytes: usize, pub with_tests: bool, }
+  impl Clone for SliceOptions
+  impl Debug for SliceOptions
+  impl Default for SliceOptions
+
+cljember::code_intel::SliceReport
+pub struct SliceReport {pub status: String, pub query: String, pub terms: Vec<String>, pub symbols: Vec<String>, pub ns: Option<String>, pub total_matched: usize, pub truncated: bool, pub keyword_flow: Vec<KeyFlow>, pub graph: Vec<SliceNode>, pub defs: Vec<DefSnippet>, pub tests: Vec<DefSnippet>, pub not_found: Vec<String>, pub fuzzy: Vec<String>, }
+  impl Clone for SliceReport
+  impl Debug for SliceReport
+  impl Serialize for SliceReport
+
+cljember::code_intel::SyntaxErrorReport
+pub struct SyntaxErrorReport { pub line: usize, pub col: usize, pub message: String, pub snippet: String, }
+  impl Clone for SyntaxErrorReport
+  impl Debug for SyntaxErrorReport
+  impl Eq for SyntaxErrorReport
+  impl PartialEq for SyntaxErrorReport
+  impl StructuralPartialEq for SyntaxErrorReport
+
+cljember::daemon::BULK_TREE_CHANGE_THRESHOLD
+pub const BULK_TREE_CHANGE_THRESHOLD: usize = 10;
+
+cljember::daemon::DotNreplPort
+pub enum DotNreplPort { Absent, Accepted(u16), Rejected { port: u16, reason: String, }, }
+  impl Clone for DotNreplPort
+  impl Debug for DotNreplPort
+  impl Eq for DotNreplPort
+  impl PartialEq for DotNreplPort
+  impl StructuralPartialEq for DotNreplPort
+
+cljember::daemon::compute_manifest_hash
+pub fn compute_manifest_hash( project_dir: &Path, config: &ProjectConfig, ) -> String
+
+cljember::daemon::compute_workspace_file_hashes
+pub fn compute_workspace_file_hashes( project_dir: &Path, graph: &ProjectNsGraph, ) -> BTreeMap<String, String>
+
+cljember::daemon::current_git_head
+pub fn current_git_head(project_dir: &Path) -> Option<String>
+
+cljember::daemon::diff_workspace_hashes
+pub fn diff_workspace_hashes( prev: &BTreeMap<String, String>, curr: &BTreeMap<String, String>, prev_head: Option<&str>, curr_head: Option<&str>, ) -> TreeSyncDiff
+
+cljember::daemon::ensure_session
+pub fn ensure_session( project_dir: &Path, config: &ProjectConfig, port_override: Option<u16>, fresh_session: bool, idle_ttl_sec: u64, startup_timeout: Duration, ) -> Result<(SessionSummary, Option<ManagedSessionState>, PathBuf), String>
+
+cljember::daemon::ensure_session_with_warnings
+pub fn ensure_session_with_warnings( project_dir: &Path, config: &ProjectConfig, port_override: Option<u16>, fresh_session: bool, idle_ttl_sec: u64, startup_timeout: Duration, warnings: &mut Vec<String>, ) -> Result<(SessionSummary, Option<ManagedSessionState>, PathBuf), String>
+
+cljember::daemon::inspect_dot_nrepl_port
+pub fn inspect_dot_nrepl_port(canon: &Path) -> DotNreplPort
+
+cljember::daemon::is_managed_daemon_alive
+pub fn is_managed_daemon_alive(st: &ManagedSessionState) -> bool
+
+cljember::daemon::is_managed_daemon_alive_with
+pub fn is_managed_daemon_alive_with( st: &ManagedSessionState, start_time_fn: impl FnMut(u32) -> Option<String>, probe_fn: impl FnMut(u16) -> bool, ) -> bool
+
+cljember::daemon::is_pid_alive
+pub fn is_pid_alive(pid: u32) -> bool
+
+cljember::daemon::kill_pid
+pub fn kill_pid(pid: u32)
+
+cljember::daemon::list_sessions
+pub fn list_sessions(detail: bool) -> Result<Vec<ListedSession>, String>
+
+cljember::daemon::load_state
+pub fn load_state( project_dir: &Path, ) -> Result<(PathBuf, Option<ManagedSessionState>), String>
+
+cljember::daemon::lock_project_exec
+pub fn lock_project_exec(project_dir: &Path) -> Result<ProjectExecLock, String>
+
+cljember::daemon::now_ms
+pub fn now_ms() -> u64
+
+cljember::daemon::parse_port_from_log
+pub fn parse_port_from_log(content: &str) -> Option<u16>
+
+cljember::daemon::preload_expr
+pub fn preload_expr(namespaces: &[String]) -> String
+
+cljember::daemon::process_start_time
+pub fn process_start_time(pid: u32) -> Option<String>
+
+cljember::daemon::project_hash
+pub fn project_hash(project_dir: &Path) -> Result<(PathBuf, String), String>
+
+cljember::daemon::read_log_tail
+pub fn read_log_tail(path: &Path, max_bytes: usize) -> String
+
+cljember::daemon::runtime_dir
+pub fn runtime_dir() -> Result<PathBuf, String>
+
+cljember::daemon::save_state
+pub fn save_state( state_path: &Path, state: &ManagedSessionState, ) -> Result<(), String>
+
+cljember::daemon::save_state_if_current
+pub fn save_state_if_current( project_dir: &Path, state_path: &Path, state: &ManagedSessionState, ) -> Result<bool, String>
+
+cljember::daemon::should_recycle_on_tree_change
+pub fn should_recycle_on_tree_change( diff: &TreeSyncDiff, bulk_threshold: usize, ) -> Option<String>
+
+cljember::daemon::stop_session
+pub fn stop_session(project_dir: &Path) -> Result<bool, String>
+
+cljember::daemon::touch_activity
+pub fn touch_activity(touch_path: &str)
+
+cljember::daemon::warm_up
+pub fn warm_up( project_dir: &Path, config: &ProjectConfig, idle_ttl_sec: u64, wait: bool, startup_timeout: Duration, ) -> Result<WarmUpReport, String>
+
+cljember::daemon
+
+cljember::daemon::ListedSession
+pub struct ListedSession { pub kind: String, pub port: u16, pub socket: Option<PathBuf>, pub pid: Option<u32>, pub status: String, pub aliases: Vec<String>, pub cold_started: bool, pub startup_ms: u64, pub project_dir: String, pub detail: Option<SessionDetail>, }
+  impl Clone for ListedSession
+  impl Debug for ListedSession
+  impl Serialize for ListedSession
+
+cljember::daemon::ManagedSessionState
+pub struct ManagedSessionState {pub project_dir: String, pub pid: u32, pub pid_start_time: Option<String>, pub port: u16, pub socket: Option<PathBuf>, pub aliases: Vec<String>, pub manifest_hash: String, pub started_at_ms: u64, pub last_used_ms: u64, pub idle_ttl_sec: u64, pub log_path: String, pub touch_path: String, pub ast_snapshots: BTreeMap<String, BTreeMap<String, StoredDef>>, pub git_head: Option<String>, pub file_hashes: BTreeMap<String, String>, pub dirty_test_ns: BTreeSet<String>, }
+  impl Clone for ManagedSessionState
+  impl Debug for ManagedSessionState
+  impl<'de> Deserialize<'de> for ManagedSessionState
+  impl Serialize for ManagedSessionState
+
+cljember::daemon::ProjectExecLock
+pub struct ProjectExecLock { /* private fields */ }
+
+cljember::daemon::SessionDetail
+pub struct SessionDetail { pub uptime_sec: u64, pub idle_sec: u64, pub idle_ttl_sec: u64, pub synced_files: usize, pub git_head: Option<String>, pub clojure_version: Option<String>, pub java_version: Option<String>, pub log_path: String, }
+  impl Clone for SessionDetail
+  impl Debug for SessionDetail
+  impl Serialize for SessionDetail
+
+cljember::daemon::SessionSummary
+pub struct SessionSummary { pub kind: String, pub port: u16, pub socket: Option<PathBuf>, pub pid: Option<u32>, pub aliases: Vec<String>, pub cold_started: bool, pub startup_ms: u64, pub project_dir: String, }
+  impl Clone for SessionSummary
+  impl Debug for SessionSummary
+  impl Serialize for SessionSummary
+
+cljember::daemon::StoredDef
+pub struct StoredDef { pub kind: String, pub name: String, pub fingerprint: String, }
+  impl Clone for StoredDef
+  impl Debug for StoredDef
+  impl<'de> Deserialize<'de> for StoredDef
+  impl From<&DefInfo> for StoredDef
+  impl From<&StoredDef> for DefInfo
+  impl Serialize for StoredDef
+
+cljember::daemon::TreeSyncDiff
+pub struct TreeSyncDiff { pub changed_files: Vec<String>, pub deleted_files: Vec<String>, pub head_changed: bool, pub protocol_or_type_changed: bool, }
+  impl Clone for TreeSyncDiff
+  impl Debug for TreeSyncDiff
+  impl Default for TreeSyncDiff
+  impl Eq for TreeSyncDiff
+  impl PartialEq for TreeSyncDiff
+  impl StructuralPartialEq for TreeSyncDiff
+
+cljember::daemon::WarmUpReport
+pub struct WarmUpReport { pub status: String, pub action: String, pub pid: Option<u32>, pub port: u16, pub socket: Option<PathBuf>, pub log_path: Option<String>, pub project_dir: String, pub elapsed_ms: u64, pub warnings: Vec<String>, }
+  impl Clone for WarmUpReport
+  impl Debug for WarmUpReport
+  impl Serialize for WarmUpReport
+
+cljember::deps_edn::NREPL_MVN_VERSION
+pub const NREPL_MVN_VERSION: &str = "1.3.1";
+
+cljember::deps_edn::Edn
+pub enum Edn { Nil, Bool(bool), Int(i64), Float(String), Char(char), Str(String), Keyword(String), Symbol(String), List(Vec<Edn>), Vec(Vec<Edn>), Set(Vec<Edn>), Map(Vec<(Edn, Edn)>), Tagged(String, Box<Edn>), }
+  impl Edn
+  pub fn as_map(&self) -> Option<&[(Edn, Edn)]>
+  pub fn map_get(&self, key_kw: &str) -> Option<&Edn>
+  pub fn as_seq(&self) -> Option<&[Edn]>
+  pub fn as_str(&self) -> Option<&str>
+  pub fn as_keyword(&self) -> Option<&str>
+  pub fn as_symbol(&self) -> Option<&str>
+  impl Clone for Edn
+  impl Debug for Edn
+  impl PartialEq for Edn
+  impl StructuralPartialEq for Edn
+
+cljember::deps_edn::build_nrepl_spawn_args
+pub fn build_nrepl_spawn_args(aliases: &[String]) -> Vec<String>
+
+cljember::deps_edn::build_nrepl_spawn_args_with_main_opts
+pub fn build_nrepl_spawn_args_with_main_opts( aliases: &[String], main_opts_edn: &str, ) -> Vec<String>
+
+cljember::deps_edn::discover_project_root
+pub fn discover_project_root(start: &Path) -> Option<PathBuf>
+
+cljember::deps_edn::jvm_boot_flags
+pub fn jvm_boot_flags() -> Vec<String>
+
+cljember::deps_edn::kaocha_skipped_namespaces
+pub fn kaocha_skipped_namespaces(tests_edn: &Edn) -> BTreeSet<String>
+
+cljember::deps_edn::parse_edn
+pub fn parse_edn(input: &str) -> Result<Edn, String>
+
+cljember::deps_edn::project_manifest
+pub fn project_manifest(dir: &Path) -> Option<PathBuf>
+
+cljember::deps_edn::resolve_default_project_dir
+pub fn resolve_default_project_dir(project_dir: &Path) -> PathBuf
+
+cljember::deps_edn::resolve_project_config
+pub fn resolve_project_config( project_dir: &Path, explicit_aliases: &[String], explicit_excludes: &[String], ) -> Result<ProjectConfig, String>
+
+cljember::deps_edn
+
+cljember::deps_edn::ProjectConfig
+pub struct ProjectConfig { pub unix_socket: bool, pub kaocha: Config, pub aliases: Vec<String>, pub extra_env: BTreeMap<String, String>, pub exclude_test_ns: BTreeSet<String>, pub active_paths: Vec<String>, pub extra_classpath: Vec<String>, pub local_roots: Vec<String>, pub scope: Option<String>, pub lint: Option<bool>, pub def_macros: DefMacros, pub recycle_threshold: Option<usize>, }
+  impl Clone for ProjectConfig
+  impl Debug for ProjectConfig
+  impl Default for ProjectConfig
+
+cljember::hooks::claude_hooks_config
+pub fn claude_hooks_config() -> Value
+
+cljember::hooks::evaluate_post_edit_hook
+pub fn evaluate_post_edit_hook(stdin_json: &str) -> Option<String>
+
+cljember::hooks::evaluate_pre_bash_hook
+pub fn evaluate_pre_bash_hook(stdin_json: &str) -> Option<String>
+
+cljember::hooks::merge_claude_hooks
+pub fn merge_claude_hooks(settings: &mut Value) -> Result<bool, String>
+
+cljember::hooks::write_claude_settings
+pub fn write_claude_settings( project_dir: &Path, ) -> Result<(PathBuf, bool), String>
+
+cljember::hooks
+
+cljember
+
+cljember::kaocha
+
+cljember::kaocha::Config
+pub struct Config { pub suites: Vec<Suite>, /* private fields */ }
+  impl Config
+  pub fn parse(ed: &Edn) -> Self
+  pub fn excluded_namespaces(&self) -> BTreeSet<String>
+  pub fn select( &self, root: &Path, graph: &ProjectNsGraph, affected: &[String], macros: &BTreeSet<String>, ) -> Impact
+  impl Clone for Config
+  impl Debug for Config
+  impl Default for Config
+
+cljember::kaocha::Impact
+pub struct Impact { pub namespaces: Vec<String>, pub suites: BTreeMap<String, BTreeSet<String>>, pub restricted: BTreeMap<String, Vec<String>>, }
+  impl Debug for Impact
+  impl Default for Impact
+
+cljember::kaocha::Suite
+pub struct Suite { pub id: String, pub paths: Vec<String>, /* private fields */ }
+  impl Clone for Suite
+  impl Debug for Suite
+
+cljember::ns_graph::diff_defs
+pub fn diff_defs( prev: &BTreeMap<String, DefInfo>, curr: &BTreeMap<String, DefInfo>, ) -> AstDiff
+
+cljember::ns_graph::parse_clojure_file
+pub fn parse_clojure_file( path: &Path, src: &str, ) -> Result<Option<FileNsInfo>, String>
+
+cljember::ns_graph::scan_config_graph
+pub fn scan_config_graph( project_dir: &Path, cfg: &ProjectConfig, ) -> Result<ProjectNsGraph, String>
+
+cljember::ns_graph::scan_project_graph
+pub fn scan_project_graph( project_dir: &Path, active_paths: &[String], exclude_test_ns: &BTreeSet<String>, ) -> Result<ProjectNsGraph, String>
+
+cljember::ns_graph::scan_project_graph_with
+pub fn scan_project_graph_with( project_dir: &Path, active_paths: &[String], exclude_test_ns: &BTreeSet<String>, macros: &DefMacros, ) -> Result<ProjectNsGraph, String>
+
+cljember::ns_graph
+
+cljember::ns_graph::AstDiff
+pub struct AstDiff { pub unmap_syms: Vec<String>, pub remove_methods: Vec<(String, String)>, pub protocol_or_type_changed: bool, pub has_defonce: bool, pub changed_defonce: Vec<String>, }
+  impl Clone for AstDiff
+  impl Debug for AstDiff
+  impl Default for AstDiff
+
+cljember::ns_graph::DefInfo
+pub struct DefInfo { pub kind: String, pub name: String, pub fingerprint: String, }
+  impl Clone for DefInfo
+  impl Debug for DefInfo
+  impl<'de> Deserialize<'de> for DefInfo
+  impl Eq for DefInfo
+  impl From<&DefInfo> for StoredDef
+  impl From<&StoredDef> for DefInfo
+  impl PartialEq for DefInfo
+  impl Serialize for DefInfo
+  impl StructuralPartialEq for DefInfo
+
+cljember::ns_graph::DefMacros
+pub struct DefMacros { pub test_macros: BTreeSet<String>, pub def_macros: BTreeSet<String>, }
+  impl DefMacros
+  pub fn is_empty(&self) -> bool
+  impl Clone for DefMacros
+  impl Debug for DefMacros
+  impl Default for DefMacros
+  impl Eq for DefMacros
+  impl PartialEq for DefMacros
+  impl StructuralPartialEq for DefMacros
+
+cljember::ns_graph::FileNsInfo
+pub struct FileNsInfo { pub path: PathBuf, pub ns_name: String, pub requires: BTreeSet<String>, pub imports: BTreeSet<String>, pub has_tests: bool, pub defs: BTreeMap<String, DefInfo>, }
+  impl Clone for FileNsInfo
+  impl Debug for FileNsInfo
+  impl<'de> Deserialize<'de> for FileNsInfo
+  impl Serialize for FileNsInfo
+
+cljember::ns_graph::ProjectNsGraph
+pub struct ProjectNsGraph { pub file_hashes: BTreeMap<String, String>, pub existing_file_hashes: BTreeMap<String, String>, pub syntax_error_files: BTreeSet<String>, pub broken_ns_by_rel_path: BTreeMap<String, String>, pub files_by_ns: BTreeMap<String, FileNsInfo>, pub ns_by_rel_path: BTreeMap<String, String>, pub all_namespaces: BTreeSet<String>, pub deps: BTreeMap<String, BTreeSet<String>>, pub test_namespaces: BTreeSet<String>, pub warnings: Vec<String>, }
+  impl Clone for ProjectNsGraph
+  impl Debug for ProjectNsGraph
+  impl Default for ProjectNsGraph
+
+cljember::ns_graph::RequireSpec
+pub struct RequireSpec { pub ns: String, pub alias: Option<String>, pub refer: Vec<String>, pub refer_all: bool, pub exclude: BTreeSet<String>, pub rename: BTreeMap<String, String>, pub alias_only: bool, }
+  impl Clone for RequireSpec
+  impl Debug for RequireSpec
+  impl Default for RequireSpec
+  impl<'de> Deserialize<'de> for RequireSpec
+  impl Eq for RequireSpec
+  impl PartialEq for RequireSpec
+  impl Serialize for RequireSpec
+  impl StructuralPartialEq for RequireSpec
+
+cljember::output::SCHEMA_VERSION
+pub const SCHEMA_VERSION: u32 = 1;
+
+cljember::output::OutputFormat
+pub enum OutputFormat { Json, Text, Table, }
+  impl Clone for OutputFormat
+  impl Copy for OutputFormat
+  impl Debug for OutputFormat
+  impl Eq for OutputFormat
+  impl PartialEq for OutputFormat
+  impl StructuralPartialEq for OutputFormat
+  impl ValueEnum for OutputFormat
+
+cljember::output::compact_ns_list
+pub fn compact_ns_list(names: &[String], max: usize) -> String
+
+cljember::output::debug_enabled
+pub fn debug_enabled() -> bool
+
+cljember::output::debug_log
+pub fn debug_log(msg: impl AsRef<str>)
+
+cljember::output::debug_phase
+pub fn debug_phase(name: &str, started: Instant)
+
+cljember::output::error_json
+pub fn error_json(kind: &str, exit_code: i32, error: &str) -> String
+
+cljember::output::format_test_count
+pub fn format_test_count(n: u64) -> String
+
+cljember::output::print_error
+pub fn print_error( output: OutputFormat, kind: &str, exit_code: i32, error: &str, )
+
+cljember::output::print_eval
+pub fn print_eval(report: &EvalReport, output: OutputFormat)
+
+cljember::output::print_json
+pub fn print_json<T: Serialize>(report: &T)
+
+cljember::output::print_run_changed
+pub fn print_run_changed(report: &RunChangedReport, output: OutputFormat)
+
+cljember::output::render_rows
+pub fn render_rows(rows: &[Vec<String>], output: OutputFormat) -> String
+
+cljember::output::render_run_changed
+pub fn render_run_changed( report: &RunChangedReport, output: OutputFormat, ) -> String
+
+cljember::output::render_sessions
+pub fn render_sessions( sessions: &[ListedSession], output: OutputFormat, detail: bool, ) -> String
+
+cljember::output::set_debug
+pub fn set_debug(enabled: bool)
+
+cljember::output::to_versioned_json
+pub fn to_versioned_json<T: Serialize>(report: &T) -> String
+
+cljember::output
+
+cljember::planner::PlanError
+pub enum PlanError { CycleDetected { namespaces: Vec<String>, }, }
+  impl Clone for PlanError
+  impl Debug for PlanError
+  impl Eq for PlanError
+  impl PartialEq for PlanError
+  impl StructuralPartialEq for PlanError
+
+cljember::planner::plan_reload
+pub fn plan_reload( all_namespaces: &BTreeSet<String>, deps: &BTreeMap<String, BTreeSet<String>>, test_namespaces: &BTreeSet<String>, changed_namespaces: &BTreeSet<String>, ) -> Result<ReloadPlan, PlanError>
+
+cljember::planner::topo_sort_subset
+pub fn topo_sort_subset( all_namespaces: &BTreeSet<String>, deps: &BTreeMap<String, BTreeSet<String>>, subset: &BTreeSet<String>, ) -> Result<Vec<String>, PlanError>
+
+cljember::planner::generated::affected_tests
+pub fn affected_tests( nodes: Vec<u64>, edges: Vec<(u64, u64)>, test_nodes: Vec<u64>, changed: Vec<u64>, ) -> Vec<u64>
+
+cljember::planner::generated::expand_once
+pub fn expand_once( nodes: Vec<u64>, edges: Vec<(u64, u64)>, acc: Vec<u64>, ) -> Vec<u64>
+
+cljember::planner::generated::is_ready
+pub fn is_ready(remaining: Vec<u64>, edges: Vec<(u64, u64)>, u: u64) -> bool
+
+cljember::planner::generated::iterate_reach
+pub fn iterate_reach( fuel: Nat, nodes: Vec<u64>, edges: Vec<(u64, u64)>, acc: Vec<u64>, ) -> Vec<u64>
+
+cljember::planner::generated::order_respects_edges
+pub fn order_respects_edges(order: Vec<u64>, edges: Vec<(u64, u64)>) -> bool
+
+cljember::planner::generated::reverse_closure
+pub fn reverse_closure( nodes: Vec<u64>, edges: Vec<(u64, u64)>, changed: Vec<u64>, ) -> Vec<u64>
+
+cljember::planner::generated::step_reach
+pub fn step_reach(edges: Vec<(u64, u64)>, acc: Vec<u64>, u: u64) -> bool
+
+cljember::planner::generated::topo_loop
+pub fn topo_loop( fuel: Nat, remaining: Vec<u64>, edges: Vec<(u64, u64)>, acc: Vec<u64>, ) -> Option<Vec<u64>>
+
+cljember::planner::generated::topo_sort
+pub fn topo_sort(nodes: Vec<u64>, edges: Vec<(u64, u64)>) -> Option<Vec<u64>>
+
+cljember::planner::generated
+
+cljember::planner::generated::lean::affected_tests
+pub fn affected_tests( nodes: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, test_nodes: impl IntoLean<List<u64>>, changed: impl IntoLean<List<u64>>, ) -> Lean<List<u64>>
+
+cljember::planner::generated::lean::expand_once
+pub fn expand_once( nodes: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, acc: impl IntoLean<List<u64>>, ) -> Lean<List<u64>>
+
+cljember::planner::generated::lean::is_ready
+pub fn is_ready( remaining: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, u: impl IntoLean<u64>, ) -> Lean<bool>
+
+cljember::planner::generated::lean::iterate_reach
+pub fn iterate_reach( fuel: impl IntoLean<Nat>, nodes: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, acc: impl IntoLean<List<u64>>, ) -> Lean<List<u64>>
+
+cljember::planner::generated::lean::order_respects_edges
+pub fn order_respects_edges( order: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, ) -> Lean<bool>
+
+cljember::planner::generated::lean::reverse_closure
+pub fn reverse_closure( nodes: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, changed: impl IntoLean<List<u64>>, ) -> Lean<List<u64>>
+
+cljember::planner::generated::lean::step_reach
+pub fn step_reach( edges: impl IntoLean<List<(u64, u64)>>, acc: impl IntoLean<List<u64>>, u: impl IntoLean<u64>, ) -> Lean<bool>
+
+cljember::planner::generated::lean::topo_loop
+pub fn topo_loop( fuel: impl IntoLean<Nat>, remaining: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, acc: impl IntoLean<List<u64>>, ) -> Lean<Option<List<u64>>>
+
+cljember::planner::generated::lean::topo_sort
+pub fn topo_sort( nodes: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, ) -> Lean<Option<List<u64>>>
+
+cljember::planner::generated::lean
+
+cljember::planner::generated::local::affected_tests
+pub fn affected_tests( nodes: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, test_nodes: impl IntoLean<List<u64>>, changed: impl IntoLean<List<u64>>, ) -> Local<List<u64>>
+
+cljember::planner::generated::local::expand_once
+pub fn expand_once( nodes: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, acc: impl IntoLean<List<u64>>, ) -> Local<List<u64>>
+
+cljember::planner::generated::local::is_ready
+pub fn is_ready( remaining: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, u: impl IntoLean<u64>, ) -> Local<bool>
+
+cljember::planner::generated::local::iterate_reach
+pub fn iterate_reach( fuel: impl IntoLean<Nat>, nodes: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, acc: impl IntoLean<List<u64>>, ) -> Local<List<u64>>
+
+cljember::planner::generated::local::order_respects_edges
+pub fn order_respects_edges( order: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, ) -> Local<bool>
+
+cljember::planner::generated::local::reverse_closure
+pub fn reverse_closure( nodes: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, changed: impl IntoLean<List<u64>>, ) -> Local<List<u64>>
+
+cljember::planner::generated::local::step_reach
+pub fn step_reach( edges: impl IntoLean<List<(u64, u64)>>, acc: impl IntoLean<List<u64>>, u: impl IntoLean<u64>, ) -> Local<bool>
+
+cljember::planner::generated::local::topo_loop
+pub fn topo_loop( fuel: impl IntoLean<Nat>, remaining: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, acc: impl IntoLean<List<u64>>, ) -> Local<Option<List<u64>>>
+
+cljember::planner::generated::local::topo_sort
+pub fn topo_sort( nodes: impl IntoLean<List<u64>>, edges: impl IntoLean<List<(u64, u64)>>, ) -> Local<Option<List<u64>>>
+
+cljember::planner::generated::local
+
+cljember::planner
+
+cljember::planner::ReloadPlan
+pub struct ReloadPlan { pub reload_order: Vec<String>, pub affected_tests: Vec<String>, }
+  impl Clone for ReloadPlan
+  impl Debug for ReloadPlan
+  impl Eq for ReloadPlan
+  impl PartialEq for ReloadPlan
+  impl StructuralPartialEq for ReloadPlan
+
+cljember::runner::AUTO_RECYCLE_WARNING
+pub const AUTO_RECYCLE_WARNING: &str = "Auto-recycled warm JVM after stale protocol error and retried.";
+
+cljember::runner::MANUAL_RELOAD_WARNING
+pub const MANUAL_RELOAD_WARNING: &str = "Note: cljember already auto-reloads changed namespaces in topological order before eval-code; omit :reload / :reload-all to avoid breaking defprotocol/defrecord instances.";
+
+cljember::runner::STALE_PROTOCOL_EVAL_WARNING
+pub const STALE_PROTOCOL_EVAL_WARNING: &str = "Stale protocol/record instances: the warm JVM holds objects created before a defprotocol/defrecord/deftype reload. The code was evaluated once and the JVM was kept; re-create those instances or rerun with --fresh-session to restart the JVM.";
+
+cljember::runner::TestScope
+pub enum TestScope { Smart, Affected, Direct, }
+  impl Clone for TestScope
+  impl Copy for TestScope
+  impl Debug for TestScope
+  impl Eq for TestScope
+  impl PartialEq for TestScope
+  impl StructuralPartialEq for TestScope
+
+cljember::runner::agent_version
+pub fn agent_version() -> String
+
+cljember::runner::code_requests_manual_reload
+pub fn code_requests_manual_reload(code: &str) -> bool
+
+cljember::runner::detect_git_changed_files
+pub fn detect_git_changed_files( project_dir: &Path, ) -> Result<(Vec<String>, Vec<String>), String>
+
+cljember::runner::detect_git_changed_since
+pub fn detect_git_changed_since( project_dir: &Path, since: &str, ) -> Result<(Vec<String>, Vec<String>), String>
+
+cljember::runner::ensure_agent
+pub fn ensure_agent(client: &mut NreplClient) -> Result<(), String>
+
+cljember::runner::execute_eval
+pub fn execute_eval(opts: &EvalOptions) -> Result<EvalReport, String>
+
+cljember::runner::execute_run_changed
+pub fn execute_run_changed( opts: &RunChangedOptions, ) -> Result<RunChangedReport, String>
+
+cljember::runner::execute_run_namespaces
+pub fn execute_run_namespaces( opts: &RunNamespacesOptions, ) -> Result<RunChangedReport, String>
+
+cljember::runner::forward_closure
+pub fn forward_closure( graph: &ProjectNsGraph, roots: &[String], ) -> BTreeSet<String>
+
+cljember::runner::group_vars_by_ns
+pub fn group_vars_by_ns( vars: &[String], ) -> Result<BTreeMap<String, Vec<String>>, String>
+
+cljember::runner::is_git_work_tree
+pub fn is_git_work_tree(project_dir: &Path) -> bool
+
+cljember::runner::is_load_error_text
+pub fn is_load_error_text(text: &str) -> bool
+
+cljember::runner::is_stale_protocol_error
+pub fn is_stale_protocol_error(text: &str) -> bool
+
+cljember::runner::is_symbol_like
+pub fn is_symbol_like(s: &str) -> bool
+
+cljember::runner::is_valid_namespace_symbol
+pub fn is_valid_namespace_symbol(s: &str) -> bool
+
+cljember::runner::is_valid_resolvable_symbol
+pub fn is_valid_resolvable_symbol(s: &str) -> bool
+
+cljember::runner::is_valid_var_symbol
+pub fn is_valid_var_symbol(s: &str) -> bool
+
+cljember::runner::normalize_explicit_paths
+pub fn normalize_explicit_paths( project_dir: &Path, paths: &[String], ) -> Vec<String>
+
+cljember::runner::partition_direct_tests
+pub fn partition_direct_tests( affected_tests: &[String], changed_ns: &BTreeSet<String>, ) -> (Vec<String>, Vec<String>)
+
+cljember::runner::run_clj_kondo
+pub fn run_clj_kondo(project_dir: &Path, files: &[String]) -> Option<LintResult>
+
+cljember::runner::run_clj_kondo_with_timeout
+pub fn run_clj_kondo_with_timeout( project_dir: &Path, files: &[String], timeout: Duration, ) -> Option<LintResult>
+
+cljember::runner::select_scoped_tests
+pub fn select_scoped_tests( scope: TestScope, direct: Vec<String>, indirect: Vec<String>, ) -> (Vec<String>, Vec<String>, Vec<String>)
+
+cljember::runner::strip_ansi
+pub fn strip_ansi(s: &str) -> String
+
+cljember::runner::test_wire_budget
+pub fn test_wire_budget(max_bytes: usize, ns_count: usize) -> usize
+
+cljember::runner::trim_stack_traces
+pub fn trim_stack_traces( text: &str, project_namespaces: &BTreeSet<String>, ) -> String
+
+cljember::runner::unquote_clojure_string
+pub fn unquote_clojure_string(s: &str) -> String
+
+cljember::runner::validate_namespace_list
+pub fn validate_namespace_list( namespaces: &[String], flag: &str, ) -> Result<(), String>
+
+cljember::runner
+
+cljember::runner::EvalOptions
+pub struct EvalOptions {pub project_dir: PathBuf, pub code: String, pub ns: Option<String>, pub no_sync: bool, pub explicit_aliases: Vec<String>, pub fresh_session: bool, pub port_override: Option<u16>, pub idle_ttl_sec: u64, pub timeout_ms: u64, pub max_length: u64, pub max_depth: u64, pub max_bytes: usize, pub strip_ansi: bool, pub full_trace: bool, }
+  impl Clone for EvalOptions
+  impl Debug for EvalOptions
+
+cljember::runner::EvalReport
+pub struct EvalReport { pub status: String, pub session: SessionSummary, pub ns: Option<String>, pub values: Vec<String>, pub stdout: String, pub stderr: String, pub exception: Option<String>, pub truncated: bool, pub reloaded_namespaces: Vec<String>, pub warnings: Vec<String>, pub elapsed_ms: u64, }
+  impl Clone for EvalReport
+  impl Debug for EvalReport
+  impl Serialize for EvalReport
+
+cljember::runner::LintFinding
+pub struct LintFinding { pub file: String, pub row: u64, pub col: u64, pub level: String, pub message: String, }
+  impl Clone for LintFinding
+  impl Debug for LintFinding
+  impl Serialize for LintFinding
+
+cljember::runner::LintResult
+pub struct LintResult { pub status: String, pub duration_ms: u64, pub errors: u64, pub warnings: u64, pub findings: Vec<LintFinding>, }
+  impl Clone for LintResult
+  impl Debug for LintResult
+  impl Serialize for LintResult
+
+cljember::runner::RunChangedOptions
+pub struct RunChangedOptions {pub project_dir: PathBuf, pub explicit_paths: Vec<String>, pub since: Option<String>, pub explicit_aliases: Vec<String>, pub exclude_namespaces: Vec<String>, pub run_lint: Option<bool>, pub fresh_session: bool, pub port_override: Option<u16>, pub idle_ttl_sec: u64, pub timeout_ms: u64, pub max_length: u64, pub max_depth: u64, pub max_bytes: usize, pub scope: Option<TestScope>, pub fail_fast: bool, pub strip_ansi: bool, pub full_trace: bool, }
+  impl Clone for RunChangedOptions
+  impl Debug for RunChangedOptions
+
+cljember::runner::RunChangedReport
+pub struct RunChangedReport {pub status: String, pub session: SessionSummary, pub changed_files: Vec<String>, pub changed_namespaces: Vec<String>, pub reloaded_namespaces: Vec<String>, pub unmapped_symbols: Vec<String>, pub affected_suites: BTreeMap<String, BTreeSet<String>>, pub affected_test_namespaces: Vec<String>, pub direct_test_namespaces: Vec<String>, pub skipped_test_namespaces: Vec<String>, pub reload_duration_ms: u64, pub test_duration_ms: u64, pub total_tests: u64, pub total_pass: u64, pub total_fail: u64, pub total_error: u64, pub test_results: Vec<TestNsResult>, pub lint: Option<LintResult>, pub warnings: Vec<String>, pub error_message: Option<String>, pub elapsed_ms: u64, }
+  impl Clone for RunChangedReport
+  impl Debug for RunChangedReport
+  impl Serialize for RunChangedReport
+
+cljember::runner::RunNamespacesOptions
+pub struct RunNamespacesOptions {pub project_dir: PathBuf, pub namespaces: Vec<String>, pub vars: Vec<String>, pub all: bool, pub exclude_namespaces: Vec<String>, pub explicit_aliases: Vec<String>, pub force_reload: bool, pub fresh_session: bool, pub port_override: Option<u16>, pub idle_ttl_sec: u64, pub timeout_ms: u64, pub max_length: u64, pub max_depth: u64, pub max_bytes: usize, pub strip_ansi: bool, pub full_trace: bool, }
+  impl Clone for RunNamespacesOptions
+  impl Debug for RunNamespacesOptions
+
+cljember::runner::TestNsResult
+pub struct TestNsResult { pub namespace: String, pub status: String, pub tests: u64, pub pass: u64, pub fail: u64, pub error: u64, pub output: String, pub failing_test_sources: Vec<FailingTestSnippet>, }
+  impl Clone for TestNsResult
+  impl Debug for TestNsResult
+  impl Serialize for TestNsResult
+
+cljember.agent
+json [x]
+truncate [^String s max-chars]
+format-throwable [^Throwable t max-chars]
+require-fresh! [sym]
+ensure-ns-json [sym max-chars]
+run-test-ns [tns max-chars]
+run-test-ns-json [tns max-chars]
+run-test-vars-json [tns syms max-chars]
+run-test-nses-parallel-json [nss threads timeout-ms max-chars]
+reload-ns! [ns-sym defs]
+reload-json [{:keys [removed cleanup broken order]} max-chars]
+eval-code [code print-length print-level]
+exception-prefix
+
+cljember --help
+Zero-config warm nREPL and changed-namespace test verification CLI for Clojure coding agents
+
+Usage: cljember [OPTIONS] <COMMAND>
+
+Commands:
+  test   Reload and run affected Clojure tests in the warm project nREPL
+  repl   Evaluate code and manage persistent project nREPL sessions
+  code   Tree-sitter code exploration (no JVM): call-graph slices with keyword dataflow
+  agent  Generate minimal 0-MCP-token instructions for coding agents
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+      --output <OUTPUT>
+          Output format (`json`, `table`, or `text`)
+
+          Possible values:
+          - json:  Structured report with `SchemaVersion`
+          - text:  Minimal tab-separated rows
+          - table: Column-aligned rows
+
+          [default: json]
+
+      --debug
+          Print resolved project, aliases, session port, and per-phase timings to stderr
+
+      --no-color
+          Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+
+      --color
+          Preserve ANSI color codes even when stdout is not a terminal
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
+
+Examples:
+  cljember code slice --query "validate :schema" --output text
+  cljember repl eval-code --code '(+ 1 2)' --output table
+  cljember test run-changed --output table
+  cljember test run-namespaces --namespaces my.app-test --output table
+
+Output formats:
+  json   Structured report with `SchemaVersion` (default); errors are a JSON object on stdout
+  table  Column-aligned rows for reading in a terminal or agent transcript
+  text   Minimal tab-separated rows for scripts
+
+Exit codes:
+  0    Success (all requested checks/evaluations passed)
+  252  CLI syntax or argument validation error
+  254  Target Clojure error (test failure, timeout, compile/eval error, lint error, or no slice match)
+  255  Host or environment error (missing project manifest, unreachable endpoint, daemon spawn failure)
+
+Environment variables:
+  XDG_RUNTIME_DIR           Private runtime directory for managed nREPL state, logs, and caches
+  CLJEMBER_FAST_BOOT=1      Enable C1-only JIT (-J-XX:TieredStopAtLevel=1) for faster cold boot
+  CLJEMBER_ALLOW_COLD_TEST=1 Allow cold Clojure test commands through `agent hook-pre-bash`
+  NO_COLOR                  Strip ANSI color codes from output when non-empty
+
+cljember agent --help
+Generate minimal 0-MCP-token instructions for coding agents
+
+Usage: cljember agent [OPTIONS] <COMMAND>
+
+Commands:
+  init-config     Emit concise 0-MCP-token CLI instructions for Claude Code, Codex, or Gemini CLI
+  hook-pre-bash   Claude Code PreToolUse(Bash) hook: redirect cold `clojure -M:test` runners to warm cljember
+  hook-post-edit  Claude Code PostToolUse(Write|Edit|Bash) hook: report paren/syntax errors in edited Clojure files
+  help            Print this message or the help of the given subcommand(s)
+
+Options:
+      --output <OUTPUT>
+          Output format (`json`, `table`, or `text`)
+
+          Possible values:
+          - json:  Structured report with `SchemaVersion`
+          - text:  Minimal tab-separated rows
+          - table: Column-aligned rows
+
+          [default: json]
+
+      --debug
+          Print resolved project, aliases, session port, and per-phase timings to stderr
+
+      --no-color
+          Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+
+      --color
+          Preserve ANSI color codes even when stdout is not a terminal
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+cljember agent init-config --help
+Emit concise 0-MCP-token CLI instructions for Claude Code, Codex, or Gemini CLI
+
+Usage: cljember agent init-config [OPTIONS]
+
+Options:
+      --output <OUTPUT>
+          Output format (`json`, `table`, or `text`)
+
+          Possible values:
+          - json:  Structured report with `SchemaVersion`
+          - text:  Minimal tab-separated rows
+          - table: Column-aligned rows
+
+          [default: json]
+
+      --target <TARGET>
+          Coding agent target (`claude`, `codex`, or `gemini`)
+
+          [default: claude]
+          [possible values: claude, codex, gemini]
+
+      --debug
+          Print resolved project, aliases, session port, and per-phase timings to stderr
+
+      --project-dir <PROJECT_DIR>
+          Project root directory whose `.claude/settings.json` receives the hooks with `--write`
+
+          [default: .]
+
+      --write
+          Merge the Claude Code hooks into `<project-dir>/.claude/settings.json`, keeping existing keys
+
+      --no-color
+          Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+
+      --color
+          Preserve ANSI color codes even when stdout is not a terminal
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Examples:
+  cljember agent init-config --target claude --output table
+  cljember agent init-config --target codex --output text
+  cljember agent init-config --target claude --write --output table
+
+cljember agent hook-pre-bash --help
+Claude Code PreToolUse(Bash) hook: redirect cold `clojure -M:test` runners to warm cljember
+
+Usage: cljember agent hook-pre-bash [OPTIONS]
+
+Options:
+      --output <OUTPUT>
+          Output format (`json`, `table`, or `text`)
+
+          Possible values:
+          - json:  Structured report with `SchemaVersion`
+          - text:  Minimal tab-separated rows
+          - table: Column-aligned rows
+
+          [default: json]
+
+      --debug
+          Print resolved project, aliases, session port, and per-phase timings to stderr
+
+      --no-color
+          Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+
+      --color
+          Preserve ANSI color codes even when stdout is not a terminal
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+cljember agent hook-post-edit --help
+Claude Code PostToolUse(Write|Edit|Bash) hook: report paren/syntax errors in edited Clojure files
+
+Usage: cljember agent hook-post-edit [OPTIONS]
+
+Options:
+      --output <OUTPUT>
+          Output format (`json`, `table`, or `text`)
+
+          Possible values:
+          - json:  Structured report with `SchemaVersion`
+          - text:  Minimal tab-separated rows
+          - table: Column-aligned rows
+
+          [default: json]
+
+      --debug
+          Print resolved project, aliases, session port, and per-phase timings to stderr
+
+      --no-color
+          Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+
+      --color
+          Preserve ANSI color codes even when stdout is not a terminal
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+cljember code --help
+Tree-sitter code exploration (no JVM): call-graph slices with keyword dataflow
+
+Usage: cljember code [OPTIONS] <COMMAND>
+
+Commands:
+  slice  Seed defs by --query/--symbols/--ns + call graph + `:kw` flow + line-numbered sources + tests
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+      --output <OUTPUT>
+          Output format (`json`, `table`, or `text`)
+
+          Possible values:
+          - json:  Structured report with `SchemaVersion`
+          - text:  Minimal tab-separated rows
+          - table: Column-aligned rows
+
+          [default: json]
+
+      --debug
+          Print resolved project, aliases, session port, and per-phase timings to stderr
+
+      --no-color
+          Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+
+      --color
+          Preserve ANSI color codes even when stdout is not a terminal
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+cljember code slice --help
+Seed defs by --query/--symbols/--ns + call graph + `:kw` flow + line-numbered sources + tests
+
+Usage: cljember code slice [OPTIONS]
+
+Options:
+      --output <OUTPUT>
+          Output format (`json`, `table`, or `text`)
+
+          Possible values:
+          - json:  Structured report with `SchemaVersion`
+          - text:  Minimal tab-separated rows
+          - table: Column-aligned rows
+
+          [default: json]
+
+      --query <QUERY>
+          Search terms (whitespace/comma separated; `:kw` tokens add a keyword write/read/dispatch flow)
+
+      --debug
+          Print resolved project, aliases, session port, and per-phase timings to stderr
+
+      --symbols <SYMBOLS>
+          Exact seeds: `ns/name`, `name`, or `ns/multi:dispatch` (comma-separated and/or repeated)
+
+      --ns <NS>
+          Namespace prefix: alone, the namespace's top definitions; otherwise scopes the search
+
+      --depth <DEPTH>
+          Callee hops whose sources are included after the seeds (0-2)
+
+          [default: 1]
+
+      --no-color
+          Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+
+      --color
+          Preserve ANSI color codes even when stdout is not a terminal
+
+      --max-defs <MAX_DEFS>
+          Maximum seed definitions returned before callee expansion
+
+          [default: 10]
+
+      --max-bytes <MAX_BYTES>
+          Total UTF-8 byte budget for the rendered slice output
+
+          [default: 10240]
+
+      --no-tests
+          Omit related deftests
+
+      --project-dir <PROJECT_DIR>
+          Project root directory containing deps.edn, project.clj or bb.edn (walks up from `.` when omitted)
+
+          [default: .]
+
+      --aliases <ALIASES>...
+          `deps.edn` alias names to activate (comma-separated or space-separated, e.g. `test,dev`)
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Examples:
+  cljember code slice --query "parse :kw" --output text
+  cljember code slice --symbols 'my.app/handle' --output text
+  cljember code slice --ns my.app --aliases test,dev --output text
+
+cljember test --help
+Reload and run affected Clojure tests in the warm project nREPL
+
+Usage: cljember test [OPTIONS] <COMMAND>
+
+Commands:
+  run-changed     Reload changed namespaces and reverse dependents, run affected deftest namespaces and clj-kondo
+  run-namespaces  Reload and run explicit test namespaces in the warm project nREPL
+  help            Print this message or the help of the given subcommand(s)
+
+Options:
+      --output <OUTPUT>
+          Output format (`json`, `table`, or `text`)
+
+          Possible values:
+          - json:  Structured report with `SchemaVersion`
+          - text:  Minimal tab-separated rows
+          - table: Column-aligned rows
+
+          [default: json]
+
+      --debug
+          Print resolved project, aliases, session port, and per-phase timings to stderr
+
+      --no-color
+          Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+
+      --color
+          Preserve ANSI color codes even when stdout is not a terminal
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+cljember test run-changed --help
+Reload changed namespaces and reverse dependents, run affected deftest namespaces and clj-kondo
+
+Usage: cljember test run-changed [OPTIONS]
+
+Options:
+      --output <OUTPUT>
+          Output format (`json`, `table`, or `text`)
+
+          Possible values:
+          - json:  Structured report with `SchemaVersion`
+          - text:  Minimal tab-separated rows
+          - table: Column-aligned rows
+
+          [default: json]
+
+      --project-dir <PROJECT_DIR>
+          Project root directory containing deps.edn, project.clj or bb.edn (walks up from `.` when omitted)
+
+          [default: .]
+
+      --aliases <ALIASES>...
+          `deps.edn` alias names to activate (comma-separated or space-separated, e.g. `test,dev`)
+
+      --debug
+          Print resolved project, aliases, session port, and per-phase timings to stderr
+
+      --paths <PATHS>...
+          Explicit file or directory paths to treat as changed instead of querying `git status`
+
+      --no-color
+          Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+
+      --since <SINCE>
+          Also treat files changed since this git revision (branch, tag, or commit) as changed
+
+      --color
+          Preserve ANSI color codes even when stdout is not a terminal
+
+      --exclude-namespaces <EXCLUDE_NAMESPACES>...
+          Test namespaces to skip during verification (comma-separated or space-separated)
+
+      --lint
+          Run `clj-kondo` on changed Clojure files when installed (default unless `.cljember.edn` sets `:lint false`)
+
+      --no-lint
+          Skip `clj-kondo` linting
+
+      --fresh-session
+          Discard any existing managed warm JVM and start a fresh background nREPL daemon
+
+      --port <PORT>
+          Connect to an explicit external nREPL TCP port instead of the managed daemon
+
+      --idle-ttl-sec <IDLE_TTL_SEC>
+          Idle timeout in seconds before a newly spawned managed nREPL daemon exits automatically
+
+          [default: 1800]
+
+      --timeout-ms <TIMEOUT_MS>
+          Per-namespace test execution and lint timeout in milliseconds
+
+          [default: 60000]
+
+      --max-bytes <MAX_BYTES>
+          Maximum UTF-8 bytes captured per test namespace report
+
+          [default: 16384]
+
+      --scope <SCOPE>
+          Which affected test namespaces to run (default `smart` unless `.cljember.edn` sets `:scope`)
+
+          Possible values:
+          - smart:    Direct tests only; falls back to every affected test namespace when there are none
+          - affected: Direct tests first, then (in parallel) every other affected test namespace
+          - direct:   Only test namespaces matching the changed namespaces (`<ns>` / `<ns>-test(s)`)
+
+      --no-fail-fast
+          Keep running indirect tests even when a direct test fails
+
+      --full-trace
+          Print full untrimmed stack traces instead of trimming to project frames
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Examples:
+  cljember test run-changed --output table
+  cljember test run-changed --paths src/my/app.clj --no-lint --output table
+  cljember test run-changed --scope affected --aliases test,dev --output table
+  cljember test run-changed --since origin/master --output table
+
+cljember test run-namespaces --help
+Reload and run explicit test namespaces in the warm project nREPL
+
+Usage: cljember test run-namespaces [OPTIONS]
+
+Options:
+      --namespaces <NAMESPACES>...
+          Test namespaces to run (comma-separated or space-separated)
+
+      --output <OUTPUT>
+          Output format (`json`, `table`, or `text`)
+
+          Possible values:
+          - json:  Structured report with `SchemaVersion`
+          - text:  Minimal tab-separated rows
+          - table: Column-aligned rows
+
+          [default: json]
+
+      --all
+          Run every JVM test namespace of the project (in parallel)
+
+      --debug
+          Print resolved project, aliases, session port, and per-phase timings to stderr
+
+      --exclude-namespaces <EXCLUDE_NAMESPACES>...
+          Test namespaces to skip with --all
+
+      --no-color
+          Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+
+      --vars <VARS>...
+          Run only these `deftest` vars (`ns/test-name`, comma-separated)
+
+      --color
+          Preserve ANSI color codes even when stdout is not a terminal
+
+      --project-dir <PROJECT_DIR>
+          Project root directory containing deps.edn, project.clj or bb.edn (walks up from `.` when omitted)
+
+          [default: .]
+
+      --aliases <ALIASES>...
+          `deps.edn` alias names to activate (comma-separated or space-separated, e.g. `test,dev`)
+
+      --force-reload
+          Force `:reload` of the target namespaces and their project dependencies in dependency order
+
+      --fresh-session
+          Discard any existing managed warm JVM and start a fresh background nREPL daemon
+
+      --port <PORT>
+          Connect to an explicit external nREPL TCP port instead of the managed daemon
+
+      --idle-ttl-sec <IDLE_TTL_SEC>
+          Idle timeout in seconds before a newly spawned managed nREPL daemon exits automatically
+
+          [default: 1800]
+
+      --timeout-ms <TIMEOUT_MS>
+          Per-namespace test execution and nREPL request timeout in milliseconds
+
+          [default: 60000]
+
+      --max-bytes <MAX_BYTES>
+          Maximum UTF-8 bytes captured per test namespace report
+
+          [default: 16384]
+
+      --full-trace
+          Print full untrimmed stack traces instead of trimming to project frames
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Examples:
+  cljember test run-namespaces --namespaces my.app-test --output table
+  cljember test run-namespaces --vars my.app-test/smoke-test --output table
+  cljember test run-namespaces --all --exclude-namespaces my.slow-test --output table
+
+cljember repl --help
+Evaluate code and manage persistent project nREPL sessions
+
+Usage: cljember repl [OPTIONS] <COMMAND>
+
+Commands:
+  eval-code      Evaluate Clojure code in the warm project nREPL with bounded output
+  list-sessions  List active managed nREPL sessions with their readiness
+  stop-session   Stop the managed background nREPL daemon for a project
+  warm-up        Start the managed nREPL daemon in the background and return immediately (SessionStart hook)
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
+      --output <OUTPUT>
+          Output format (`json`, `table`, or `text`)
+
+          Possible values:
+          - json:  Structured report with `SchemaVersion`
+          - text:  Minimal tab-separated rows
+          - table: Column-aligned rows
+
+          [default: json]
+
+      --debug
+          Print resolved project, aliases, session port, and per-phase timings to stderr
+
+      --no-color
+          Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+
+      --color
+          Preserve ANSI color codes even when stdout is not a terminal
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+cljember repl warm-up --help
+Start the managed nREPL daemon in the background and return immediately (SessionStart hook)
+
+Usage: cljember repl warm-up [OPTIONS]
+
+Options:
+      --output <OUTPUT>
+          Output format (`json`, `table`, or `text`)
+
+          Possible values:
+          - json:  Structured report with `SchemaVersion`
+          - text:  Minimal tab-separated rows
+          - table: Column-aligned rows
+
+          [default: json]
+
+      --project-dir <PROJECT_DIR>
+          Project root directory containing deps.edn, project.clj or bb.edn (walks up from `.` when omitted)
+
+          [default: .]
+
+      --aliases <ALIASES>...
+          `deps.edn` alias names to activate (comma-separated or space-separated, e.g. `test,dev`)
+
+      --debug
+          Print resolved project, aliases, session port, and per-phase timings to stderr
+
+      --idle-ttl-sec <IDLE_TTL_SEC>
+          Idle timeout in seconds before a newly spawned managed nREPL daemon exits automatically
+
+          [default: 1800]
+
+      --no-color
+          Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+
+      --quiet
+          Print nothing on success
+
+      --color
+          Preserve ANSI color codes even when stdout is not a terminal
+
+      --wait
+          Block until the nREPL daemon accepts connections
+
+      --timeout-ms <TIMEOUT_MS>
+          Startup timeout used with --wait
+
+          [default: 90000]
+
+      --context
+          Also print the compact project map (SessionStart context); JSON output is a Claude Code `hookSpecificOutput.additionalContext` object
+
+      --max-chars <MAX_CHARS>
+          Maximum characters of the project map printed with --context
+
+          [default: 4000]
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Examples:
+  cljember repl warm-up --context
+  cljember repl warm-up --wait --aliases test,dev --output table
+
+cljember repl eval-code --help
+Evaluate Clojure code in the warm project nREPL with bounded output
+
+Usage: cljember repl eval-code [OPTIONS] --code <CODE>
+
+Options:
+      --code <CODE>
+          Clojure expression, or file://<path> (use file:///dev/stdin for stdin)
+
+      --output <OUTPUT>
+          Output format (`json`, `table`, or `text`)
+
+          Possible values:
+          - json:  Structured report with `SchemaVersion`
+          - text:  Minimal tab-separated rows
+          - table: Column-aligned rows
+
+          [default: json]
+
+      --debug
+          Print resolved project, aliases, session port, and per-phase timings to stderr
+
+      --ns <NS>
+          Clojure namespace in which to evaluate `--code` (defaults to `user`); an unloaded project namespace is required first
+
+      --no-sync
+          Evaluate without reloading changed namespaces first (keeps the REPL usable while an unrelated file fails to compile)
+
+      --no-color
+          Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+
+      --project-dir <PROJECT_DIR>
+          Project root directory containing deps.edn, project.clj or bb.edn (walks up from `.` when omitted)
+
+          [default: .]
+
+      --aliases <ALIASES>...
+          `deps.edn` alias names to activate (comma-separated or space-separated, e.g. `test,dev`)
+
+      --color
+          Preserve ANSI color codes even when stdout is not a terminal
+
+      --fresh-session
+          Discard any existing managed warm JVM and start a fresh background nREPL daemon
+
+      --port <PORT>
+          Connect to an explicit external nREPL TCP port instead of the managed daemon
+
+      --idle-ttl-sec <IDLE_TTL_SEC>
+          Idle timeout in seconds before a newly spawned managed nREPL daemon exits automatically
+
+          [default: 1800]
+
+      --timeout-ms <TIMEOUT_MS>
+          nREPL evaluation timeout in milliseconds
+
+          [default: 30000]
+
+      --max-length <MAX_LENGTH>
+          Maximum elements printed per sequential Clojure collection (`*print-length*`)
+
+          [default: 25]
+
+      --max-depth <MAX_DEPTH>
+          Maximum nesting depth printed for Clojure values (`*print-level*`)
+
+          [default: 7]
+
+      --max-bytes <MAX_BYTES>
+          Maximum UTF-8 bytes captured per evaluation stream or test namespace report
+
+          [default: 16384]
+
+      --full-trace
+          Print full untrimmed stack traces instead of trimming to project frames
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Examples:
+  cljember repl eval-code --code '(+ 1 2)' --output table
+  cljember repl eval-code --ns my.app --code '(run-check)' --full-trace --output table
+  cljember repl eval-code --code file:///dev/stdin --output json
+  cljember repl eval-code --no-sync --code '(ns-publics (quote my.app))' --output table
+
+cljember repl list-sessions --help
+List active managed nREPL sessions with their readiness
+
+Usage: cljember repl list-sessions [OPTIONS]
+
+Options:
+      --detail
+          Add uptime, idle time, synced file count, runtime versions, and log path per session
+
+      --output <OUTPUT>
+          Output format (`json`, `table`, or `text`)
+
+          Possible values:
+          - json:  Structured report with `SchemaVersion`
+          - text:  Minimal tab-separated rows
+          - table: Column-aligned rows
+
+          [default: json]
+
+      --debug
+          Print resolved project, aliases, session port, and per-phase timings to stderr
+
+      --no-color
+          Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+
+      --color
+          Preserve ANSI color codes even when stdout is not a terminal
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+cljember repl stop-session --help
+Stop the managed background nREPL daemon for a project
+
+Usage: cljember repl stop-session [OPTIONS]
+
+Options:
+      --output <OUTPUT>
+          Output format (`json`, `table`, or `text`)
+
+          Possible values:
+          - json:  Structured report with `SchemaVersion`
+          - text:  Minimal tab-separated rows
+          - table: Column-aligned rows
+
+          [default: json]
+
+      --project-dir <PROJECT_DIR>
+          Project root directory whose managed nREPL daemon should be stopped
+
+          [default: .]
+
+      --debug
+          Print resolved project, aliases, session port, and per-phase timings to stderr
+
+      --no-color
+          Strip ANSI color codes from output (also disabled automatically when stdout is not a terminal or NO_COLOR is set)
+
+      --color
+          Preserve ANSI color codes even when stdout is not a terminal
+
+  -h, --help
+          Print help (see a summary with '-h')

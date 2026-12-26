@@ -1,0 +1,68 @@
+{
+  "base": "8f81e7dd6b636aa413cfca590661f94fcc60530b",
+  "stage": 1,
+  "status": "pending independent verification",
+  "fixture": {
+    "deps.edn": "{:paths [\"src\"]}",
+    "src/demo.clj": "(ns demo)\n(defn a [] 1) (defn b [] 2)\n(defn helper [] 42)\n(defn use-it [] [(helper) (let [helper 0] helper)])\n(defn control [] [(helper) (let [local 0] local)])\n"
+  },
+  "command": "cljember code slice --output text --project-dir <fixture> <arguments>",
+  "findings": [
+    {
+      "id": "A01",
+      "category": "bug",
+      "location": "src/code_intel/slice.rs:57-83,547-549,1141-1146",
+      "title": "Same-line definitions collide",
+      "evidence": "--symbols a,b matched only demo/a. Asking for b alone found demo/b. Both match_primary_defs and def_id identify forms by file and start line.",
+      "disproof_check": "Compare a,b and b,a with both definitions on line 2, then move b to line 3. Expect both distinct forms, while repeated a,a still deduplicates."
+    },
+    {
+      "id": "A02",
+      "category": "bug",
+      "location": "src/code_intel/slice.rs:287-371",
+      "title": "A nested local hides a call outside its scope",
+      "evidence": "--symbols use-it,control showed no callee for use-it and demo/helper for control. The definition-wide bound set removes the earlier helper reference.",
+      "disproof_check": "Rename only the inner binding. Both functions call helper before the let. A call through a genuinely shadowing local should still be excluded."
+    },
+    {
+      "id": "A03",
+      "category": "bug",
+      "location": "src/cli.rs:271-273,900-908 and src/code_intel/slice.rs:1259-1287,1476-1543",
+      "title": "Text output exceeds the advertised byte budget",
+      "evidence": "--symbols a --max-bytes 64 emitted 140 bytes including the final newline. The graph retains its last node and formatting adds headers outside the remaining body budget.",
+      "disproof_check": "Count UTF-8 bytes on stdout. Check tiny and normal caps with long names. Verify if a documented minimum supersedes the CLI help."
+    },
+    {
+      "id": "A04",
+      "category": "redundancy",
+      "location": "src/planner.rs:558-559,621-626",
+      "title": "Two sorted vectors are sorted again",
+      "evidence": "Both vectors come from BTreeSet<String> iteration. Filtering by membership and cloning preserve ascending order.",
+      "disproof_check": "Compare ID assignments with and without the sorts for reverse insertion and a subset containing unknown names."
+    },
+    {
+      "id": "A05",
+      "category": "redundancy",
+      "location": "src/planner.rs:17-24,587-588",
+      "title": "Reload planning computes reverse closure twice",
+      "evidence": "plan_reload calls reverse_closure, then affected_tests computes the same closure over identical nodes, edges and seeds before filtering test IDs.",
+      "disproof_check": "Compare affected IDs against filtering the first ordered closure by test membership, including cycles and empty changes. Retain the verified contract. This is separate from early termination within one call."
+    },
+    {
+      "id": "A06",
+      "category": "test reliability",
+      "location": "tests/integration.rs:5369-5404",
+      "title": "The timeout test can hang on a missing control connection",
+      "evidence": "The server makes two blocking accepts. A missing interrupt or close leaves server.join waiting before the assertion. Socket read timeouts only apply after accept.",
+      "disproof_check": "In isolation suppress one connection and enforce an outer deadline. Expect a bounded failure identifying the missing operation."
+    },
+    {
+      "id": "A07",
+      "category": "test sleep",
+      "location": "tests/integration.rs:699-704,743-794",
+      "title": "Two 300 ms delays fail to establish parallel execution",
+      "evidence": "Ordinary passing indirect tests sleep before arithmetic. Assertions check order, counts and isolated output. A serial implementation can satisfy all three. These are not cancellation targets. Static review only.",
+      "disproof_check": "Run the test with a serial executor. If overlap is required, use a bounded rendezvous between the two tasks with two workers. Preserve isolation checks. No timing saving claimed."
+    }
+  ]
+}
