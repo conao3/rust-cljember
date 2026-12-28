@@ -1,0 +1,3 @@
+/lock
+/rust/*
+!/rust/cache/

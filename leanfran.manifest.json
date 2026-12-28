@@ -1,0 +1,20 @@
+{
+  "format": "leanfran-manifest",
+  "version": 1,
+  "languages": {
+    "rust": {
+      "compiler": "8/4.37.1",
+      "require": [],
+      "inputs": "",
+      "blocks": [
+        {
+          "name": "cljember::planner::generated",
+          "source": "src/planner.rs",
+          "hash": "2968806d4b0945419d6e7807dc8fec8acae6ff1fd333853d24cb07671098ddbf",
+          "files": [".leanfran/rust/cache/2968806d4b0945419d6e7807dc8fec8acae6ff1fd333853d24cb07671098ddbf.rs"]
+        }
+      ],
+      "files": []
+    }
+  }
+}

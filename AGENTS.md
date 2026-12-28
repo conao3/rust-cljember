@@ -6,7 +6,7 @@ commits, and documentation in English. Default branch is `master`.
 
 ## Architecture & Responsibilities
 
-- **Lean 4 verified core (`src/planner.rs` -> `lean/` -> `.leanfran/cache/`)**:
+- **Lean 4 verified core (`src/planner.rs` -> `lean/` -> `.leanfran/rust/cache/`)**:
   Pure dependency-graph reverse-closure and topological reload-plan computation.
   Proved theorems cover soundness, completeness, and monotonicity of
   `affectedTests` and reverse-closure containment + dependency ordering of
@@ -47,8 +47,8 @@ commits, and documentation in English. Default branch is `master`.
 
 ## Verification
 
-- Stage generated `lean/` and `.leanfran/cache/` files alongside Lean changes.
-- Run `nix develop --command cargo build` after editing embedded Lean to regenerate artifacts.
+- Stage generated `lean/`, `.leanfran/rust/cache/`, and `leanfran.manifest.json` files alongside Lean changes.
+- Run `leanfran --lang rust sync` and `nix develop --command cargo build` after editing embedded Lean to regenerate artifacts.
 - Run `nix develop --command make check` and `nix build` before committing.
   `make check` builds the Lean proofs with `--wfail` and runs leankeel on
   `lean/LeanRustGen/Embed` using `leankeel.toml`.
