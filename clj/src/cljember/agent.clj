@@ -229,6 +229,20 @@
 (defn- raw-root [^clojure.lang.Var v]
   (when (.hasRoot v) (.getRawRoot v)))
 
+(defn- require-reload! [ns-sym]
+  (let [before (some-> (find-ns ns-sym) ns-interns)]
+    (try
+      (require ns-sym :reload)
+      (catch Throwable e
+        ;; A failed def can intern a var before the compiler installs its file metadata.
+        (when-let [n (find-ns ns-sym)]
+          (doseq [[s ^clojure.lang.Var v] (ns-interns n)
+                  :when (and (not (contains? before s))
+                             (not (.hasRoot v))
+                             (nil? (:file (meta v))))]
+            (ns-unmap n s)))
+        (throw e)))))
+
 (defn reload-ns!
   "Reload `ns-sym` and remove vars that its source no longer defines.
 
@@ -241,7 +255,7 @@
   [ns-sym defs]
   (let [n (find-ns ns-sym)]
     (if (or (nil? n) (nil? defs))
-      (do (require ns-sym :reload) [])
+      (do (require-reload! ns-sym) [])
       (let [source-names (set defs)
             candidates (into {}
                              (filter (fn [[s v]]
@@ -252,7 +266,7 @@
             _ (doseq [v (vals candidates)]
                 (alter-meta! v assoc ::stale true))
             stale (try
-                    (require ns-sym :reload)
+                    (require-reload! ns-sym)
                     (let [now (ns-interns (the-ns ns-sym))]
                       (vec (for [[s v] candidates
                                  :when (and (::stale (meta v))
@@ -265,7 +279,7 @@
         (when (seq stale)
           (doseq [s stale]
             (ns-unmap (the-ns ns-sym) s))
-          (require ns-sym :reload))
+          (require-reload! ns-sym))
         (mapv str stale)))))
 
 (defn- apply-cleanup! [{ns-sym :ns :keys [unmap remove-methods]}]

@@ -53,6 +53,17 @@
       (is (nil? (::agent/stale (meta (ns-resolve ns-sym 'kept)))))
       (remove-ns ns-sym))))
 
+(deftest failed-reload-removes-only-new-unbound-vars
+  (let [n (create-ns 'cljember.failed-reload-fixture)
+        existing (intern n 'existing)]
+    (try
+      (with-redefs [require (fn [& _]
+                              (intern n 'broken)
+                              (throw (ex-info "Compilation failed" {})))]
+        (is (thrown? clojure.lang.ExceptionInfo (agent/reload-ns! (ns-name n) ['broken]))))
+      (is (= {'existing existing} (ns-interns n)))
+      (finally (remove-ns (ns-name n))))))
+
 (deftest reload-json-reports-completed-prefix-and-failure
   (let [ok (agent/reload-json '{:removed [cljember.agent-never-loaded]
                                 :cleanup []

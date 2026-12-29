@@ -5760,6 +5760,7 @@ fn concurrent_session_attach() {
         ast_snapshots: BTreeMap::new(),
         git_head: Some("deadbeef".to_string()),
         file_hashes: BTreeMap::from([("src/a.clj".to_string(), "h1".to_string())]),
+        pending_reload: BTreeSet::new(),
         dirty_test_ns: BTreeSet::new(),
     };
     save_state(&state_path, &sample_state).unwrap();
@@ -5983,6 +5984,7 @@ fn daemon_lifecycle_cleanup() {
         ast_snapshots: BTreeMap::new(),
         git_head: None,
         file_hashes: BTreeMap::new(),
+        pending_reload: BTreeSet::new(),
         dirty_test_ns: BTreeSet::new(),
     };
     save_state(&state_path, &managed_st).unwrap();
@@ -7516,9 +7518,14 @@ fn runner_input_guards() {
                             ])
                         } else if code.contains("cljember.agent/reload-json") {
                             seen_reload_clone.lock().unwrap().push(code.to_string());
+                            let reply = if *test_mode_clone.lock().unwrap() == "reload_error" {
+                                serde_json::to_string(r#"{"ok":false,"current":"demo.a","error":"Unresolved symbol"}"#).unwrap()
+                            } else {
+                                agent_reload_ok()
+                            };
                             bencode_dict(&[
                                 ("id", Value::str_val(&id)),
-                                ("value", Value::str_val(agent_reload_ok())),
+                                ("value", Value::str_val(reply)),
                                 ("status", Value::List(vec![Value::str_val("done")])),
                             ])
                         } else if code.contains("cljember.agent/run-test-ns-json") {
@@ -7751,6 +7758,30 @@ fn runner_input_guards() {
         hash_after, hash_before,
         "assertion failure containing 'Syntax error' text must still advance file_hashes"
     );
+
+    // A failed reload can install earlier forms. Restoring the exact bytes must retry once.
+    let changed = || {
+        let out = Command::new(bin)
+            .current_dir(root)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env("PATH", &path_env)
+            .args(["test", "run-changed", "--no-lint"])
+            .output()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let source = root.join("src/demo/a.clj");
+    let good = fs::read(&source).unwrap();
+    fs::write(&source, "(ns demo.a) (defn boom [] 3) (def bad missing)").unwrap();
+    *test_mode.lock().unwrap() = "reload_error".into();
+    assert_eq!(changed()["Status"], "COMPILE_ERROR");
+    assert_eq!(read_a_hash(), hash_after);
+    fs::write(&source, good).unwrap();
+    *test_mode.lock().unwrap() = "ok".into();
+    let retry = changed();
+    assert_eq!(retry["Status"], "OK", "{retry}");
+    assert_eq!(retry["ChangedFiles"], serde_json::json!(["src/demo/a.clj"]));
+    assert_eq!(changed()["ChangedFiles"], serde_json::json!([]));
 
     // 5. `run_clj_kondo` prefixes `-`-leading paths with `./` and enforces timeout.
     fs::write(root.join("-dash.clj"), "(ns dash)\n").unwrap();

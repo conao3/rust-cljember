@@ -71,6 +71,9 @@ pub struct ManagedSessionState {
     /// workspace sync. Empty until the first command syncs a freshly spawned daemon.
     #[serde(default)]
     pub file_hashes: BTreeMap<String, String>,
+    /// Files whose failed reload may have changed JVM vars even if their bytes are restored.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_reload: BTreeSet<String>,
     /// Loaded test namespaces whose source changed while other tests ran: their reload (and AST
     /// snapshot advance) is deferred until a command runs them or a namespace requiring them.
     #[serde(default)]
@@ -1043,6 +1046,7 @@ fn spawn_daemon(
         ast_snapshots: BTreeMap::new(),
         git_head: None,
         file_hashes: BTreeMap::new(),
+        pending_reload: BTreeSet::new(),
         dirty_test_ns: BTreeSet::new(),
     };
     if let Err(e) = save_state(state_path, &state) {

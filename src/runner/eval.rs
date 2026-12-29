@@ -159,10 +159,21 @@ fn open_eval_session(
             if let Some(sync) = sync {
                 // Every loaded stale namespace (deferred tests included) was reloaded.
                 st.dirty_test_ns.clear();
-                record_sync(st, graph, sync.curr_hashes, sync.curr_head, &stale.removed);
+                record_sync(
+                    st,
+                    graph,
+                    sync.curr_hashes,
+                    sync.curr_head,
+                    &stale.removed,
+                    None,
+                );
                 let _ = save_state_if_current(project_dir, &state_path, st);
             }
         } else {
+            if let Some(sync) = sync {
+                st.pending_reload.extend(sync.diff.changed_files);
+                st.pending_reload.extend(sync.diff.deleted_files);
+            }
             advance_partial_snapshots(
                 st,
                 graph,
