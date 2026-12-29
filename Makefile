@@ -11,3 +11,7 @@ check:
 .PHONY: audit
 audit:
 	lake -d audit build --wfail
+
+.PHONY: check-stateful
+check-stateful:
+	cargo test --locked --test stateful_recovery -- --ignored

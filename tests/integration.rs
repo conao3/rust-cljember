@@ -5760,6 +5760,7 @@ fn concurrent_session_attach() {
         ast_snapshots: BTreeMap::new(),
         git_head: Some("deadbeef".to_string()),
         file_hashes: BTreeMap::from([("src/a.clj".to_string(), "h1".to_string())]),
+        pending_reload: BTreeSet::new(),
         dirty_test_ns: BTreeSet::new(),
     };
     save_state(&state_path, &sample_state).unwrap();
@@ -5983,6 +5984,7 @@ fn daemon_lifecycle_cleanup() {
         ast_snapshots: BTreeMap::new(),
         git_head: None,
         file_hashes: BTreeMap::new(),
+        pending_reload: BTreeSet::new(),
         dirty_test_ns: BTreeSet::new(),
     };
     save_state(&state_path, &managed_st).unwrap();

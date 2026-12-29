@@ -335,6 +335,25 @@ pub(super) struct WorkspaceSync {
     pub(super) diff: TreeSyncDiff,
 }
 
+// A failed require can install vars before throwing. Even restoring the exact
+// last synced bytes must reload those files.
+fn include_pending(diff: &mut TreeSyncDiff, pending: &BTreeSet<String>, graph: &ProjectNsGraph) {
+    if pending.is_empty() {
+        return;
+    }
+    for path in pending {
+        if graph.existing_file_hashes.contains_key(path) || graph.file_hashes.contains_key(path) {
+            diff.changed_files.push(path.clone());
+        } else {
+            diff.deleted_files.push(path.clone());
+        }
+    }
+    for paths in [&mut diff.changed_files, &mut diff.deleted_files] {
+        paths.sort();
+        paths.dedup();
+    }
+}
+
 type SyncedSession = (
     SessionSummary,
     Option<ManagedSessionState>,
@@ -379,6 +398,7 @@ pub(super) fn ensure_synced_session(
         // source files that were edited after the JVM was spawned. Those are stale; reloads
         // stay guarded by `find-ns`, so unloaded namespaces are untouched. Never recycles.
         diff.changed_files = files_modified_since(project_dir, graph, st.started_at_ms);
+        include_pending(&mut diff, &st.pending_reload, graph);
         return Ok((
             session,
             state_opt,
@@ -407,6 +427,7 @@ pub(super) fn ensure_synced_session(
             st.git_head.as_deref(),
             curr_head.as_deref(),
         );
+        include_pending(&mut diff, &st.pending_reload, graph);
         diff.protocol_or_type_changed = namespaces_for_files(graph, &diff.changed_files)
             .iter()
             .any(|ns| ns_ast_diff(st, graph, ns).is_some_and(|d| d.protocol_or_type_changed));
@@ -693,8 +714,18 @@ pub(super) fn record_sync(
     hashes: BTreeMap<String, String>,
     curr_head: Option<String>,
     removed_ns: &[String],
+    explicit_files: Option<(&[String], &[String])>,
 ) {
-    let full_sync = hashes == graph.file_hashes && graph.syntax_error_files.is_empty();
+    if let Some((changed, deleted)) = explicit_files {
+        for path in changed.iter().chain(deleted) {
+            st.pending_reload.remove(path);
+        }
+    } else {
+        st.pending_reload.clear();
+    }
+    let full_sync = st.pending_reload.is_empty()
+        && hashes == graph.file_hashes
+        && graph.syntax_error_files.is_empty();
     st.file_hashes = hashes;
     if full_sync {
         st.git_head = curr_head;
@@ -717,7 +748,9 @@ fn update_synced_snapshots(
             .retain(|ns, _| graph.files_by_ns.contains_key(ns));
     }
     for (rel, ns) in &graph.ns_by_rel_path {
-        if state.file_hashes.get(rel) != graph.file_hashes.get(rel) {
+        if state.pending_reload.contains(rel)
+            || state.file_hashes.get(rel) != graph.file_hashes.get(rel)
+        {
             continue;
         }
         if state.dirty_test_ns.contains(ns) && state.ast_snapshots.contains_key(ns) {
@@ -753,4 +786,15 @@ pub(super) fn advance_partial_snapshots(
             state.ast_snapshots.insert(ns.clone(), map);
         }
     }
+}
+
+#[test]
+fn restored_file_is_stale_after_partial_load() {
+    let mut graph = ProjectNsGraph::default();
+    graph
+        .file_hashes
+        .insert("core.clj".into(), "original".into());
+    let mut diff = diff_workspace_hashes(&graph.file_hashes, &graph.file_hashes, None, None);
+    include_pending(&mut diff, &BTreeSet::from(["core.clj".into()]), &graph);
+    assert_eq!(diff.changed_files, ["core.clj"]);
 }

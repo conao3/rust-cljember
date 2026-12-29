@@ -560,11 +560,15 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
                             &deleted_files,
                         )
                     };
-                    record_sync(st, &graph, hashes, sync.curr_head, &removed_ns);
+                    let explicit = (!opts.explicit_paths.is_empty())
+                        .then_some((changed_files.as_slice(), deleted_files.as_slice()));
+                    record_sync(st, &graph, hashes, sync.curr_head, &removed_ns, explicit);
                 }
                 None => advance_partial_snapshots(st, &graph, &removed_ns, &reload_order),
             }
-        } else if reload_err.is_some() {
+        } else {
+            st.pending_reload
+                .extend(changed_files.iter().chain(&deleted_files).cloned());
             advance_partial_snapshots(
                 st,
                 &graph,
@@ -818,9 +822,14 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
                     sync.curr_hashes,
                     sync.curr_head,
                     &reload.removed_namespaces,
+                    None,
                 );
             }
-        } else if reload_err.is_some() {
+        } else {
+            if let Some(sync) = sync {
+                st.pending_reload.extend(sync.diff.changed_files);
+                st.pending_reload.extend(sync.diff.deleted_files);
+            }
             advance_partial_snapshots(
                 st,
                 graph,
