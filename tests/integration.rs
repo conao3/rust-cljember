@@ -5760,6 +5760,7 @@ fn concurrent_session_attach() {
         ast_snapshots: BTreeMap::new(),
         git_head: Some("deadbeef".to_string()),
         file_hashes: BTreeMap::from([("src/a.clj".to_string(), "h1".to_string())]),
+        pending_reload: BTreeSet::new(),
         dirty_test_ns: BTreeSet::new(),
     };
     save_state(&state_path, &sample_state).unwrap();
@@ -5983,6 +5984,7 @@ fn daemon_lifecycle_cleanup() {
         ast_snapshots: BTreeMap::new(),
         git_head: None,
         file_hashes: BTreeMap::new(),
+        pending_reload: BTreeSet::new(),
         dirty_test_ns: BTreeSet::new(),
     };
     save_state(&state_path, &managed_st).unwrap();
@@ -9657,4 +9659,56 @@ fn slice_text_stays_within_max_bytes() {
     let t = slice_text(&src, &["--symbols", &missing, "--max-bytes", "1000"]);
     assert!(t.contains(";; not found: no.such/zzz-000"), "{t}");
     assert!(t.contains("+50 more"), "{t}");
+}
+
+#[test]
+fn end_to_end_live_restore_retries_partial_reload() {
+    if std::env::var_os("NIX_BUILD_TOP").is_some()
+        || Command::new("clojure").arg("--version").output().is_err()
+    {
+        return;
+    }
+    let project = TempDir::new().unwrap();
+    let runtime = TempDir::new().unwrap();
+    let root = project.path();
+    let _guard = StopGuard {
+        bin: env!("CARGO_BIN_EXE_cljember"),
+        runtime: runtime.path(),
+        pdir: root.to_str().unwrap(),
+    };
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::write(root.join("deps.edn"), r#"{:paths ["src"]}"#).unwrap();
+    let file = root.join("src/demo/core.clj");
+    let original = "(ns demo.core) (defn value [] 1)";
+    fs::write(&file, original).unwrap();
+    fs::write(
+        root.join("src/demo/core_test.clj"),
+        "(ns demo.core-test (:require [clojure.test :refer [deftest is]] [demo.core :as c]))
+         (deftest value-test (is (= 1 (c/value))))",
+    )
+    .unwrap();
+    init_git_repo(root);
+    let run = |args: &[&str], expected| {
+        let (code, stdout, stderr) = run_cli(root, runtime.path(), args);
+        assert_eq!(code, Some(expected), "{stdout} {stderr}");
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap()
+    };
+    let all = &["test", "run-namespaces", "--all"];
+    let changed = &["test", "run-changed", "--scope", "affected", "--no-lint"];
+    run(all, 0);
+    for (args, scope) in [
+        (changed.as_slice(), "affected"),
+        (all.as_slice(), "smart"),
+        (["repl", "eval-code", "--code", "1"].as_slice(), "direct"),
+    ] {
+        fs::write(&file, "(ns demo.core) (defn value [] 2) (def bad missing)").unwrap();
+        let error = run(args, 254);
+        assert_eq!(error["Status"], "COMPILE_ERROR", "{error}");
+        git(root, &["restore", "src/demo/core.clj"]);
+        let report = run(&["test", "run-changed", "--scope", scope, "--no-lint"], 0);
+        assert_eq!(report["TotalPass"], 1, "{report}");
+        let clean = run(changed, 0);
+        assert_eq!(clean["TotalTests"], 0, "{clean}");
+        run(all, 0);
+    }
 }

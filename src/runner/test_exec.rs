@@ -536,6 +536,8 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
     if let Some(st) = state_opt.as_mut() {
         if reload_err.is_none() && !load_failed {
             st.dirty_test_ns = next_dirty_tests(&st.dirty_test_ns, &deferred, &closure, &graph);
+            st.pending_reload
+                .retain(|p| !changed_files.contains(p) && !deleted_files.contains(p));
             match sync {
                 Some(sync) => {
                     let hashes = if opts.explicit_paths.is_empty() {
@@ -564,7 +566,9 @@ fn execute_run_changed_once(opts: &RunChangedOptions) -> Result<RunChangedReport
                 }
                 None => advance_partial_snapshots(st, &graph, &removed_ns, &reload_order),
             }
-        } else if reload_err.is_some() {
+        } else {
+            st.pending_reload
+                .extend(changed_files.iter().chain(&deleted_files).cloned());
             advance_partial_snapshots(
                 st,
                 &graph,
@@ -810,6 +814,7 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
     if let (Some(graph), Some(st)) = (&graph, state_opt.as_mut()) {
         if reload_err.is_none() && !has_load_error(&test_results) {
             if let (Some(sync), Some(closure)) = (sync, &closure) {
+                st.pending_reload.clear();
                 st.dirty_test_ns =
                     next_dirty_tests(&st.dirty_test_ns, &reload.deferred, closure, graph);
                 record_sync(
@@ -820,7 +825,11 @@ fn execute_run_namespaces_once(opts: &RunNamespacesOptions) -> Result<RunChanged
                     &reload.removed_namespaces,
                 );
             }
-        } else if reload_err.is_some() {
+        } else {
+            if let Some(sync) = sync {
+                st.pending_reload.extend(sync.diff.changed_files);
+                st.pending_reload.extend(sync.diff.deleted_files);
+            }
             advance_partial_snapshots(
                 st,
                 graph,

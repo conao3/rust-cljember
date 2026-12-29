@@ -372,27 +372,7 @@ pub(super) fn ensure_synced_session(
     let curr_hashes = graph.file_hashes.clone();
     let curr_head = current_git_head(project_dir);
     let mut diff = TreeSyncDiff::default();
-    if let Some(st) = &state_opt
-        && st.file_hashes.is_empty()
-    {
-        // First sync of a freshly spawned daemon: its background preload may have loaded
-        // source files that were edited after the JVM was spawned. Those are stale; reloads
-        // stay guarded by `find-ns`, so unloaded namespaces are untouched. Never recycles.
-        diff.changed_files = files_modified_since(project_dir, graph, st.started_at_ms);
-        return Ok((
-            session,
-            state_opt,
-            state_path,
-            Some(WorkspaceSync {
-                curr_hashes,
-                curr_head,
-                diff,
-            }),
-        ));
-    }
-    if let Some(st) = &state_opt
-        && !st.file_hashes.is_empty()
-    {
+    if let Some(st) = &state_opt {
         let mut diff_curr_hashes = curr_hashes.clone();
         for rel in st.file_hashes.keys().chain(graph.syntax_error_files.iter()) {
             if !diff_curr_hashes.contains_key(rel)
@@ -407,6 +387,21 @@ pub(super) fn ensure_synced_session(
             st.git_head.as_deref(),
             curr_head.as_deref(),
         );
+        if st.file_hashes.is_empty() {
+            // Preload may have read sources edited since spawn, before the first sync.
+            diff.changed_files = files_modified_since(project_dir, graph, st.started_at_ms);
+        }
+        for path in &st.pending_reload {
+            if graph.existing_file_hashes.contains_key(path) {
+                diff.changed_files.push(path.clone());
+            } else {
+                diff.deleted_files.push(path.clone());
+            }
+        }
+        diff.changed_files.sort();
+        diff.changed_files.dedup();
+        diff.deleted_files.sort();
+        diff.deleted_files.dedup();
         diff.protocol_or_type_changed = namespaces_for_files(graph, &diff.changed_files)
             .iter()
             .any(|ns| ns_ast_diff(st, graph, ns).is_some_and(|d| d.protocol_or_type_changed));
@@ -694,7 +689,9 @@ pub(super) fn record_sync(
     curr_head: Option<String>,
     removed_ns: &[String],
 ) {
-    let full_sync = hashes == graph.file_hashes && graph.syntax_error_files.is_empty();
+    let full_sync = st.pending_reload.is_empty()
+        && hashes == graph.file_hashes
+        && graph.syntax_error_files.is_empty();
     st.file_hashes = hashes;
     if full_sync {
         st.git_head = curr_head;
@@ -717,7 +714,9 @@ fn update_synced_snapshots(
             .retain(|ns, _| graph.files_by_ns.contains_key(ns));
     }
     for (rel, ns) in &graph.ns_by_rel_path {
-        if state.file_hashes.get(rel) != graph.file_hashes.get(rel) {
+        if state.pending_reload.contains(rel)
+            || state.file_hashes.get(rel) != graph.file_hashes.get(rel)
+        {
             continue;
         }
         if state.dirty_test_ns.contains(ns) && state.ast_snapshots.contains_key(ns) {

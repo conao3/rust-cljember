@@ -11,3 +11,7 @@ check:
 .PHONY: audit
 audit:
 	lake -d audit build --wfail
+
+.PHONY: check-stateful check-fuzz
+check-stateful check-fuzz:
+	env -u NIX_BUILD_TOP cargo test --locked --test stateful_recovery -- --ignored --nocapture --test-threads=2
