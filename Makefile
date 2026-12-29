@@ -14,4 +14,4 @@ audit:
 
 .PHONY: check-stateful
 check-stateful:
-	cargo test --locked --test stateful_recovery -- --ignored
+	env -u NIX_BUILD_TOP cargo test --locked --test stateful_recovery -- --ignored --test-threads=2
