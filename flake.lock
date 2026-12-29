@@ -216,11 +216,11 @@
         "wasm-tools": "wasm-tools"
       },
       "locked": {
-        "lastModified": 1798434239,
-        "narHash": "sha256-v+SDWBlyWJPcFtE/mZ1g35XMCdO3XNW6Cxd8gcfZrRg=",
+        "lastModified": 1798506843,
+        "narHash": "sha256-esXKZokxqB9lFifAIP6QZZXWbgmgGt+j/Iz2TTglJjs=",
         "owner": "conao3",
         "repo": "lean-leanfran",
-        "rev": "75ba89c200c18f51c5496ebfdd26b476c6e22a8e",
+        "rev": "96392e425ab310e7e9b83cb2ccf300ef396fb383",
         "type": "github"
       },
       "original": {
